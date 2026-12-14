@@ -5,7 +5,8 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -444,26 +445,44 @@ func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream
 	}
 }
 
-func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
-	trafficLogger := h.config.TrafficLogger
-	streamStats := &StreamStats{
-		AuthID:      authID,
-		ConnID:      h.connID,
-		InitialTime: time.Now(),
+type tcpRequestStream interface {
+	HyStream
+	Context() context.Context
+}
+
+func (h *h3sHandler) clientAddr() net.Addr {
+	if h.conn == nil {
+		return nil
 	}
-	streamStats.State.Store(StreamStateInitial)
-	streamStats.LastActiveTime.Store(time.Now())
-	// A logger that opted out of stream statistics (yue fork) is neither told
-	// about the stream nor charged the per-chunk upkeep; LogTraffic still runs.
-	traceStats := wantsStreamStats(trafficLogger)
-	if traceStats {
+	return h.conn.RemoteAddr()
+}
+
+func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
+	h.handleTCPStream(stream, authID)
+}
+
+func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
+	trafficLogger := h.config.TrafficLogger
+	// A logger that opted out of stream statistics (yue fork) — or a nil
+	// TrafficLogger — is neither told about the stream nor charged the
+	// StreamStats struct and atomic.Value boxing allocations; LogTraffic still runs.
+	var streamStats *StreamStats
+	if wantsStreamStats(trafficLogger) {
+		now := time.Now()
+		streamStats = &StreamStats{
+			AuthID:      authID,
+			ConnID:      h.connID,
+			InitialTime: now,
+		}
+		streamStats.State.Store(StreamStateInitial)
+		streamStats.LastActiveTime.Store(now)
 		trafficLogger.TraceStream(stream, streamStats)
 		defer trafficLogger.UntraceStream(stream)
+		// Set the final state before UntraceStream releases the logger's reference.
+		defer func() {
+			streamStats.State.Store(StreamStateClosed)
+		}()
 	}
-	// Set the final state before UntraceStream releases the logger's reference.
-	defer func() {
-		streamStats.State.Store(StreamStateClosed)
-	}()
 
 	// Read request
 	reqAddr, err := protocol.ReadTCPRequest(stream)
@@ -471,7 +490,9 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
 		_ = stream.Close()
 		return
 	}
-	streamStats.ReqAddr.Store(reqAddr)
+	if streamStats != nil {
+		streamStats.ReqAddr.Store(reqAddr)
+	}
 	// Call the hook if set
 	var putback []byte
 	var hooked bool
@@ -481,25 +502,32 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
 		// so that the client will send whatever request the hook wants to see.
 		// This is essentially a server-side fast-open.
 		if hooked {
-			streamStats.State.Store(StreamStateHooking)
+			if streamStats != nil {
+				streamStats.State.Store(StreamStateHooking)
+			}
 			_ = protocol.WriteTCPResponse(stream, true, "RequestHook enabled")
 			putback, err = h.config.RequestHook.TCP(stream, &reqAddr)
 			if err != nil {
 				_ = stream.Close()
 				return
 			}
-			streamStats.setHookedReqAddr(reqAddr)
+			if streamStats != nil {
+				streamStats.setHookedReqAddr(reqAddr)
+			}
 		}
 	}
+	clientAddr := h.clientAddr()
 	// Log the event
 	if h.config.EventLogger != nil {
-		h.config.EventLogger.TCPRequest(h.conn.RemoteAddr(), authID, reqAddr)
+		h.config.EventLogger.TCPRequest(clientAddr, authID, reqAddr)
 	}
 	// Dial target
-	streamStats.State.Store(StreamStateConnecting)
+	if streamStats != nil {
+		streamStats.State.Store(StreamStateConnecting)
+	}
 	tConn, err := dialOutboundTCP(h.config.Outbound, &RequestInfo{
 		AuthID:     authID,
-		ClientAddr: h.conn.RemoteAddr(),
+		ClientAddr: clientAddr,
 	}, reqAddr)
 	if err != nil {
 		if !hooked {
@@ -508,38 +536,38 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
 		_ = stream.Close()
 		// Log the error
 		if h.config.EventLogger != nil {
-			h.config.EventLogger.TCPError(h.conn.RemoteAddr(), authID, reqAddr, err)
+			h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
 		}
 		return
 	}
 	if !hooked {
 		_ = protocol.WriteTCPResponse(stream, true, "Connected")
 	}
-	streamStats.State.Store(StreamStateEstablished)
+	if streamStats != nil {
+		streamStats.State.Store(StreamStateEstablished)
+	}
 	// Put back the data if the hook requested
 	if len(putback) > 0 {
 		n, _ := tConn.Write(putback)
-		streamStats.Tx.Add(uint64(n))
+		if streamStats != nil {
+			streamStats.Tx.Add(uint64(n))
+		}
 	}
 	// Start proxying
 	if trafficLogger != nil {
-		chunkStats := streamStats
-		if !traceStats {
-			chunkStats = nil
-		}
-		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, chunkStats)
+		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
 	} else {
 		// Use the fast path if no traffic logger is set
 		err = copyTwoWay(stream, tConn)
 	}
 	if h.config.EventLogger != nil {
-		h.config.EventLogger.TCPError(h.conn.RemoteAddr(), authID, reqAddr, err)
+		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
 	}
 	// Cleanup
 	_ = tConn.Close()
 	_ = stream.Close()
 	// Disconnect the client if TrafficLogger requested
-	if err == errDisconnect {
+	if err == errDisconnect && h.conn != nil {
 		_ = h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 	}
 }

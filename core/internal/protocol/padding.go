@@ -1,7 +1,7 @@
 package protocol
 
 import (
-	"math/rand"
+	"math/rand/v2"
 )
 
 const (
@@ -15,10 +15,10 @@ type padding struct {
 }
 
 func (p padding) String() string {
-	n := p.Min + rand.Intn(p.Max-p.Min)
+	n := p.Min + rand.IntN(p.Max-p.Min)
 	bs := make([]byte, n)
 	for i := range bs {
-		bs[i] = paddingChars[rand.Intn(len(paddingChars))]
+		bs[i] = paddingChars[rand.IntN(len(paddingChars))]
 	}
 	return string(bs)
 }

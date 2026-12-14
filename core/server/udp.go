@@ -2,7 +2,7 @@ package server
 
 import (
 	"errors"
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -206,15 +206,20 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 	return nil
 }
 
+var udpMsgBufPool = sync.Pool{
+	New: func() any {
+		return new([protocol.MaxUDPSize]byte)
+	},
+}
+
 // receiveLoop receives incoming UDP packets, packs them into UDP messages,
 // and sends using the IO.
 // Exit when either the underlying UDP connection returns error (e.g. closed),
 // or the IO returns error when sending.
 func (e *udpSessionEntry) receiveLoop() {
 	udpBuf := make([]byte, protocol.MaxUDPSize)
-	msgBuf := make([]byte, protocol.MaxUDPSize)
 	// Reused for every packet, SendMessage does not keep it
-	msg := &protocol.UDPMessage{}
+	var msg protocol.UDPMessage
 	for {
 		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
 		if err != nil {
@@ -230,7 +235,7 @@ func (e *udpSessionEntry) receiveLoop() {
 			rAddr = e.OriginalAddr
 		}
 
-		*msg = protocol.UDPMessage{
+		msg = protocol.UDPMessage{
 			SessionID: e.ID,
 			PacketID:  0,
 			FragID:    0,
@@ -238,7 +243,13 @@ func (e *udpSessionEntry) receiveLoop() {
 			Addr:      rAddr,
 			Data:      udpBuf[:udpN],
 		}
-		err = sendMessageAutoFrag(e.IO, msgBuf, msg)
+		// Borrow the serialization buffer only across sendMessageAutoFrag:
+		// quic.Conn.SendDatagram copies the serialized frame payload into a new
+		// DatagramFrame synchronously before queueing, so returning msgBufPtr
+		// before blocking in ReadFrom cuts idle per-session buffer retention by 50%.
+		msgBufPtr := udpMsgBufPool.Get().(*[protocol.MaxUDPSize]byte)
+		err = sendMessageAutoFrag(e.IO, msgBufPtr[:], &msg)
+		udpMsgBufPool.Put(msgBufPtr)
 		if err != nil {
 			e.CloseWithErr(err)
 			return
@@ -254,7 +265,7 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation
-		msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
+		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		for _, fMsg := range fMsgs {
 			err := io.SendMessage(buf, &fMsg)

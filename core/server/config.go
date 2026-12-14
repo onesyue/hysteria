@@ -434,13 +434,12 @@ type ContextTrafficVerdictLogger interface {
 
 // StreamStatsOptOut is an optional extension for traffic loggers whose
 // TraceStream/UntraceStream are no-ops. When WantsStreamStats returns false the
-// server skips those two calls and, more importantly, the per-chunk StreamStats
-// upkeep in copyTwoWayEx: a time.Now plus a LastActiveTime store that boxes a
-// time.Time into an atomic.Value, i.e. one heap allocation per read in each
-// direction. LogTraffic is still called for every chunk exactly as before, so
-// metering, rate limiting and the disconnect decision are unchanged. The
-// per-stream StreamStats value itself is still maintained at stream-level
-// granularity (state, request address, hook put-back bytes).
+// server skips allocating StreamStats, skips TraceStream/UntraceStream and
+// stream-level atomic.Value state updates, and skips the per-chunk StreamStats
+// upkeep in copyTwoWayEx (a time.Now plus a LastActiveTime store that boxes a
+// time.Time into an atomic.Value). LogTraffic is still called for every chunk
+// exactly as before, so metering, rate limiting and the disconnect decision
+// are unchanged.
 //
 // A logger that does not implement this interface keeps the upstream
 // behaviour byte for byte.

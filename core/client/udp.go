@@ -3,7 +3,7 @@ package client
 import (
 	"errors"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 
 	"github.com/apernet/quic-go"
@@ -65,7 +65,7 @@ func (u *udpConn) Send(data []byte, addr string) error {
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation
-		msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
+		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		for _, fMsg := range fMsgs {
 			err := u.SendFunc(u.SendBuf, &fMsg)
