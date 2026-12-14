@@ -1,6 +1,8 @@
 package frag
 
 import (
+	"math"
+
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
 )
 
@@ -13,9 +15,14 @@ func FragUDPMessage(m *protocol.UDPMessage, maxSize int) []protocol.UDPMessage {
 	if maxPayloadSize <= 0 {
 		return nil
 	}
+	fragCountInt := (len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize // round up
+	if fragCountInt > math.MaxUint8 {
+		// Too many fragments to represent in uint8 FragCount; drop safely instead of overflowing.
+		return nil
+	}
 	off := 0
 	fragID := uint8(0)
-	fragCount := uint8((len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize) // round up
+	fragCount := uint8(fragCountInt)
 	frags := make([]protocol.UDPMessage, fragCount)
 	for off < len(fullPayload) {
 		payloadSize := len(fullPayload) - off

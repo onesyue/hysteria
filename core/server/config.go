@@ -94,6 +94,9 @@ func (c *Config) fill() error {
 	} else if c.QUICConfig.MaxIncomingStreams < 8 {
 		return errors.ConfigError{Field: "QUICConfig.MaxIncomingStreams", Reason: "must be at least 8"}
 	}
+	if size := c.QUICConfig.InitialPacketSize; size != 0 && (size < 1200 || size > 1452) {
+		return errors.ConfigError{Field: "QUICConfig.InitialPacketSize", Reason: "must be zero or between 1200 and 1452"}
+	}
 	c.QUICConfig.DisablePathMTUDiscovery = c.QUICConfig.DisablePathMTUDiscovery || pmtud.DisablePathMTUDiscovery
 	var err error
 	c.CongestionConfig.Type, err = congestion.NormalizeType(c.CongestionConfig.Type)
@@ -159,7 +162,8 @@ type QUICConfig struct {
 	MaxIdleTimeout                 time.Duration
 	KeepAlivePeriod                time.Duration // Zero disables server keepalive.
 	MaxIncomingStreams             int64
-	DisablePathMTUDiscovery        bool // The server may still override this to true on unsupported platforms.
+	InitialPacketSize              uint16 // Zero selects the encapsulated 1200-byte default.
+	DisablePathMTUDiscovery        bool   // The server may still override this to true on unsupported platforms.
 	DisableGSO                     bool
 	DisableStatelessReset          bool
 	// PreAuthReceiveLimit (yue fork) caps the received-but-unread bytes one

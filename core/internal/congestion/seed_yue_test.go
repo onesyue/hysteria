@@ -39,7 +39,8 @@ func TestSeedPacketSizeClampsToQUICInitial(t *testing.T) {
 		{"small MTU parrot conn clamps below address guess", smallInitialPacketSize, addrGuessPacketSize, smallInitialPacketSize},
 		{"quic size unknown falls back to address guess", 0, addrGuessPacketSize, addrGuessPacketSize},
 		{"negative quic size falls back to address guess", -1, addrGuessPacketSize, addrGuessPacketSize},
-		{"address guess stays a floor when quic starts higher", 1452, addrGuessPacketSize, addrGuessPacketSize},
+		{"explicit 1350 fixed-MTU conn preserves quic initial above address guess", 1350, addrGuessPacketSize, 1350},
+		{"larger explicit quic initial passes through", 1452, addrGuessPacketSize, 1452},
 		{"equal sizes pass through", addrGuessPacketSize, addrGuessPacketSize, addrGuessPacketSize},
 	}
 	for _, tt := range tests {

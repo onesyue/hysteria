@@ -60,19 +60,18 @@ func UseBBR(conn *quic.Conn, profile bbr.Profile) {
 }
 
 // seedPacketSize picks the datagram size to seed a replacement congestion
-// controller with, given the size QUIC itself starts at and the guess derived
-// from the remote address.
+// controller with, given the exact initial datagram size QUIC passes to
+// SetCongestionControlFactory and the address-family fallback guess.
 //
-// The seed must not exceed what QUIC actually starts at. If it does, the first
-// path MTU probe can land between the two: QUIC sees an increase and reports
-// it, but the controller sees a decrease, which it cannot represent. Taking the
-// smaller of the two keeps the address-based guess as a floor for connections
-// whose path we can't reason about, while never seeding above QUIC.
+// When quicSize > 0 it is already h.maxDatagramSize (the connection's real
+// starting datagram size, e.g. 1200 on encapsulated paths or 1350 on fixed
+// no-PMTUD relay paths), so using it directly never exceeds QUIC's actual size
+// while avoiding clamping fixed 1350-byte paths down to the 1280 UDP guess.
 func seedPacketSize(quicSize, byAddr congestion.ByteCount) congestion.ByteCount {
 	if quicSize <= 0 {
 		return byAddr
 	}
-	return min(quicSize, byAddr)
+	return quicSize
 }
 
 // UseBrutal installs Brutal as a factory for the same reason as UseBBR: a

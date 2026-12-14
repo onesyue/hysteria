@@ -52,8 +52,8 @@ func NewServer(config *Config) (Server, error) {
 	}
 	tlsConfig := convertToStdTLSConfig(config)
 	quicConfig := &quic.Config{
-		// The first server flight must also fit the peer's minimum-sized path.
-		// Native PMTUD grows data packets only after connectivity is established.
+		// The first server flight must also fit the peer's minimum-sized path unless
+		// the embedder configures an explicit tunnel-safe datagram size (e.g. 1350).
 		InitialPacketSize:              1200,
 		InitialStreamReceiveWindow:     config.QUICConfig.InitialStreamReceiveWindow,
 		MaxStreamReceiveWindow:         config.QUICConfig.MaxStreamReceiveWindow,
@@ -75,6 +75,9 @@ func NewServer(config *Config) (Server, error) {
 		MaxDatagramFrameSize:           protocol.MaxDatagramFrameSize,
 		AssumePeerMaxDatagramFrameSize: protocol.MaxDatagramFrameSize,
 		DisablePathManager:             true,
+	}
+	if config.QUICConfig.InitialPacketSize != 0 {
+		quicConfig.InitialPacketSize = config.QUICConfig.InitialPacketSize
 	}
 	preAuth := newPreAuthReceive(config.QUICConfig.PreAuthReceiveLimit)
 	preAuth.wrapQUICConfig(quicConfig)
@@ -542,6 +545,10 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
 }
 
 func (h *h3sHandler) masqHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	if h.config.MasqHandler != nil {
 		h.config.MasqHandler.ServeHTTP(w, r)
 	} else {

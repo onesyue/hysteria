@@ -38,7 +38,7 @@ require (
 	github.com/txthinking/runnergroup v0.0.0-20210608031112-152c7c4432bf // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/exp v0.0.0-20240506185415-9bf2ced13842 // indirect
+	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/mod v0.41.0 // indirect
 	golang.org/x/sync v0.23.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
@@ -48,4 +48,4 @@ require (
 
 replace github.com/apernet/hysteria/core/v2 => ../core
 
-replace github.com/apernet/quic-go => github.com/onesyue/quic-go v0.65.1-yue.1
+replace github.com/apernet/quic-go => github.com/onesyue/quic-go v0.65.1-yue.4
