@@ -25,7 +25,6 @@ type memTCPStream struct {
 	id     quic.StreamID
 	ctx    context.Context
 	r      bytes.Reader
-	rxData []byte
 	closed bool
 }
 

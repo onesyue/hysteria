@@ -17,10 +17,9 @@ import (
 
 // recordingOutbound records which entry point each TCP request used.
 type recordingOutbound struct {
-	mu      sync.Mutex
-	plain   []string
-	authed  [][2]string
-	withAPI bool
+	mu     sync.Mutex
+	plain  []string
+	authed [][2]string
 }
 
 func (o *recordingOutbound) dial() (net.Conn, error) {
