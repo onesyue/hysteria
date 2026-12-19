@@ -28,6 +28,9 @@ func TestListenAndDialWithDiagnostics(t *testing.T) {
 	if _, ok := l.(*net.TCPListener); !ok {
 		t.Fatalf("listener type = %T", l)
 	}
+	if caps := InspectCapabilities(l); caps != (SocketCapabilities{SyscallConn: true}) {
+		t.Errorf("listener capabilities = %+v", caps)
+	}
 
 	c, d, err := DialContextWithDiagnostics(t.Context(), nil, "tcp", l.Addr().String())
 	if err != nil {
@@ -81,12 +84,14 @@ func TestPacketDiagnosticsConcurrentClose(t *testing.T) {
 	if _, ok := c.(*net.UDPConn); !ok {
 		t.Fatalf("packet connection type = %T", c)
 	}
-	checkSocket(t, inspectSocket(c, nil), "")
-	addr := c.LocalAddr()
+	want := SocketCapabilities{SyscallConn: true, SetReadBuffer: true, SetWriteBuffer: true}
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			got := inspectSocket(c, addr)
+			if got := InspectCapabilities(c); got != want {
+				t.Errorf("packet capabilities = %+v", got)
+			}
+			got := InspectSocket(c)
 			if got != d && !errors.Is(got.Err, net.ErrClosed) {
 				t.Errorf("during close: %+v", got)
 			}
@@ -96,7 +101,62 @@ func TestPacketDiagnosticsConcurrentClose(t *testing.T) {
 		t.Error(err)
 	}
 	wg.Wait()
-	if got := inspectSocket(c, addr); !errors.Is(got.Err, net.ErrClosed) {
+	if got := InspectSocket(c); !errors.Is(got.Err, net.ErrClosed) {
 		t.Errorf("after close: %+v", got)
+	}
+}
+
+type readOnlyProbe struct{}
+
+func (readOnlyProbe) SetReadBuffer(int) error { panic("unexpected set") }
+func (readOnlyProbe) LocalAddr() net.Addr     { return (*net.UDPAddr)(nil) }
+
+type writeOnlyProbe struct{}
+
+func (writeOnlyProbe) SetWriteBuffer(int) error { panic("unexpected set") }
+func (writeOnlyProbe) SyscallConn() (syscall.RawConn, error) {
+	panic("unexpected syscall")
+}
+
+func TestInspectCapabilities(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		socket any
+		want   SocketCapabilities
+	}{
+		{"nil", nil, SocketCapabilities{}},
+		{"typed nil", (*net.UDPConn)(nil), SocketCapabilities{}},
+		{"read", readOnlyProbe{}, SocketCapabilities{SetReadBuffer: true}},
+		{"write", writeOnlyProbe{}, SocketCapabilities{SyscallConn: true, SetWriteBuffer: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := InspectCapabilities(tt.socket); got != tt.want {
+				t.Errorf("capabilities = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+type rawSocket struct {
+	raw syscall.RawConn
+	err error
+}
+
+func (s rawSocket) SyscallConn() (syscall.RawConn, error) { return s.raw, s.err }
+
+func TestInspectSocketUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, socket := range []any{nil, (*net.UDPConn)(nil), readOnlyProbe{}, rawSocket{}} {
+		d := InspectSocket(socket)
+		if !errors.Is(d.Err, errors.ErrUnsupported) || d.Network != "" || d.ReceiveBuffer != 0 || d.SendBuffer != 0 {
+			t.Errorf("InspectSocket(%T) = %+v", socket, d)
+		}
+	}
+	if d := InspectSocket(rawSocket{err: net.ErrClosed}); !errors.Is(d.Err, net.ErrClosed) {
+		t.Errorf("raw access failure: %+v", d)
+	}
+	if d := InspectSocket(&net.TCPListener{}); d.Err == nil {
+		t.Error("uninitialized listener reported success")
 	}
 }
