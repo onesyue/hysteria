@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
@@ -29,6 +30,22 @@ type Client interface {
 	Close() error
 }
 
+// StatsProvider is an optional interface implemented by both client constructors.
+// Calling Stats never initiates a connection, even on a lazy client.
+type StatsProvider interface {
+	Stats() ClientStats
+}
+
+// ClientStats is a point-in-time copy of existing client state.
+type ClientStats struct {
+	Connections      int // Successful handshakes, including the first.
+	Connected        bool
+	Connecting       bool
+	Closed           bool // Permanently closed, including for a reconnectable client.
+	BackoffRemaining time.Duration
+	UDPSessions      int // Open sessions on the current connection.
+}
+
 type HyUDPConn interface {
 	Receive() ([]byte, string, error)
 	Send([]byte, string) error
@@ -43,13 +60,17 @@ type HandshakeInfo struct {
 }
 
 func NewClient(config *Config) (Client, *HandshakeInfo, error) {
+	return newClient(context.Background(), config)
+}
+
+func newClient(ctx context.Context, config *Config) (Client, *HandshakeInfo, error) {
 	if err := config.verifyAndFill(); err != nil {
 		return nil, nil, err
 	}
 	c := &clientImpl{
 		config: config,
 	}
-	info, err := c.connect()
+	info, err := c.connect(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -63,10 +84,20 @@ type clientImpl struct {
 	tr      *quic.Transport
 	conn    *quic.Conn
 
-	udpSM *udpSessionManager
+	udpSM     *udpSessionManager
+	closeOnce sync.Once
 }
 
-func (c *clientImpl) connect() (*HandshakeInfo, error) {
+func (c *clientImpl) Stats() ClientStats {
+	closed := c.conn.Context().Err() != nil
+	stats := ClientStats{Connections: 1, Connected: !closed, Closed: closed}
+	if !closed && c.udpSM != nil {
+		stats.UDPSessions = c.udpSM.Count()
+	}
+	return stats
+}
+
+func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -132,9 +163,13 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		Auth: c.config.Auth,
 		Rx:   c.config.BandwidthConfig.MaxRx,
 	})
-	resp, err := rt.RoundTrip(req)
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
 	if err != nil {
-		if conn != nil {
+		if ctx.Err() != nil {
+			// A canceled RoundTrip can return while the transport is still dialing.
+			// Join that dial before tearing down its socket.
+			_ = rt.Close()
+		} else if conn != nil {
 			_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		}
 		_ = tr.Close()
@@ -202,7 +237,7 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	err = protocol.WriteTCPRequest(stream, addr)
 	if err != nil {
 		_ = stream.Close()
-		return nil, wrapIfConnectionClosed(err)
+		return nil, c.streamError(err)
 	}
 	if c.config.FastOpen {
 		// Don't wait for the response when fast open is enabled.
@@ -219,7 +254,7 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	ok, msg, err := protocol.ReadTCPResponse(stream)
 	if err != nil {
 		_ = stream.Close()
-		return nil, wrapIfConnectionClosed(err)
+		return nil, c.streamError(err)
 	}
 	if !ok {
 		_ = stream.Close()
@@ -233,6 +268,15 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	}, nil
 }
 
+// A peer can reject or reset just this stream. Keep other streams and UDP
+// sessions alive unless the underlying connection has also shut down.
+func (c *clientImpl) streamError(err error) error {
+	if c.conn.Context().Err() == nil {
+		return err
+	}
+	return wrapIfConnectionClosed(err)
+}
+
 func (c *clientImpl) UDP() (HyUDPConn, error) {
 	if c.udpSM == nil {
 		return nil, coreErrs.DialError{Message: "UDP not enabled"}
@@ -241,9 +285,14 @@ func (c *clientImpl) UDP() (HyUDPConn, error) {
 }
 
 func (c *clientImpl) Close() error {
-	_ = c.conn.CloseWithError(closeErrCodeOK, "")
-	_ = c.tr.Close()
-	_ = c.pktConn.Close()
+	c.closeOnce.Do(func() {
+		if c.udpSM != nil {
+			c.udpSM.closeCleanup()
+		}
+		_ = c.conn.CloseWithError(closeErrCodeOK, "")
+		_ = c.tr.Close()
+		_ = c.pktConn.Close()
+	})
 	return nil
 }
 
@@ -340,8 +389,7 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
 	msgN := msg.Serialize(buf)
 	if msgN < 0 {
-		// Message larger than buffer, silent drop
-		return nil
+		return coreErrs.ProtocolError{Message: "UDP message exceeds send buffer"}
 	}
 	return io.Conn.SendDatagram(buf[:msgN])
 }
