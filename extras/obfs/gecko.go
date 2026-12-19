@@ -202,6 +202,10 @@ func (g *geckoPacketConn) acceptChunk(addr net.Addr, h frameHeader, payload []by
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	// A read may have returned from the socket just before Close.
+	if g.reassembly == nil {
+		return nil, false
+	}
 	e, exists := g.reassembly[key]
 	if !exists {
 		// Per-source cap.
@@ -306,7 +310,13 @@ func (g *geckoPacketConn) evictOldestLocked() {
 // --- net.PacketConn boilerplate ---
 
 func (g *geckoPacketConn) Close() error {
-	g.closeOnce.Do(func() { close(g.closeCh) })
+	g.closeOnce.Do(func() {
+		close(g.closeCh)
+		g.mu.Lock()
+		g.reassembly = nil
+		g.perSource = nil
+		g.mu.Unlock()
+	})
 	return g.inner.Close()
 }
 

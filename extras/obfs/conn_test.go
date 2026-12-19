@@ -1,6 +1,7 @@
 package obfs
 
 import (
+	"io"
 	"net"
 	"syscall"
 	"testing"
@@ -61,4 +62,31 @@ func TestWrapPacketConnFallsBackForPlainPacketConn(t *testing.T) {
 	wrapped := wrapPacketConn(fakePlainConn{}, noopObfs{})
 	_, isUDP := wrapped.(*obfsPacketConnUDP)
 	assert.False(t, isUDP, "wrapping a plain net.PacketConn should not return *obfsPacketConnUDP")
+}
+
+func TestSalamanderRejectsOversizedWrite(t *testing.T) {
+	src, dst := makeAddrs()
+	a, b := newMemPipe(src, dst)
+	defer b.Close()
+	c, err := WrapPacketConnSalamander(a, []byte("test"))
+	require.NoError(t, err)
+	defer c.Close()
+
+	payload := make([]byte, udpBufferSize-smSaltLen+1)
+	n, err := c.WriteTo(payload, dst)
+	require.ErrorIs(t, err, io.ErrShortBuffer)
+	require.Zero(t, n)
+	require.Zero(t, a.writeCount.Load())
+
+	n, err = c.WriteTo(payload[:len(payload)-1], dst)
+	require.NoError(t, err)
+	require.Equal(t, len(payload)-1, n)
+	require.EqualValues(t, 1, a.writeCount.Load())
+}
+
+func TestObfsReportsShortDatagramWrite(t *testing.T) {
+	c := wrapPacketConn(fakePlainConn{}, noopObfs{})
+	n, err := c.WriteTo([]byte("data"), &net.UDPAddr{})
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	require.Zero(t, n)
 }

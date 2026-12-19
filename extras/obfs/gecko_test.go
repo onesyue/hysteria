@@ -717,3 +717,28 @@ func BenchmarkGeckoReadLongHeader(b *testing.B) {
 		}
 	}
 }
+
+func TestGeckoCloseReleasesIncompleteFragments(t *testing.T) {
+	g := newGeckoPacketConn(fakePlainConn{}, geckoDefaultMinPacket, geckoDefaultMaxPacket)
+	src := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}
+	feed := func(id uint8) {
+		g.acceptChunk(src, frameHeader{msgID: id, totalChunks: 2}, []byte("first"))
+	}
+	checkEntries := func(want int) {
+		t.Helper()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if len(g.reassembly) != want || len(g.perSource) != want {
+			t.Errorf("got %d incomplete messages and %d sources, want %d each", len(g.reassembly), len(g.perSource), want)
+		}
+	}
+	feed(1)
+	checkEntries(1)
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkEntries(0)
+	// A read that finished just before Close may still reach acceptChunk.
+	feed(2)
+	checkEntries(0)
+}
