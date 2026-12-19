@@ -6,12 +6,25 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 )
+
+func TestListenUDPControlPathTooLong(t *testing.T) {
+	// A filesystem socket name must leave room for the terminating NUL.
+	path := strings.Repeat("x", len(unix.RawSockaddrUnix{}.Path))
+	opts := SocketOptions{FdControlUnixSocket: &path}
+	conn, err := opts.ListenUDP()
+	if conn != nil {
+		defer conn.Close()
+	}
+	assert.Nil(t, conn)
+	assert.ErrorIs(t, err, unix.EINVAL)
+}
 
 func Test_fdControlUnixSocketImpl(t *testing.T) {
 	sockPath := "./fd_control_unix_socket_test.sock"
