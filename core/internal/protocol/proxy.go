@@ -36,6 +36,14 @@ const (
 // Padding (bytes)
 
 func ReadTCPRequest(r io.Reader) (string, error) {
+	addr, err := readTCPRequest(r)
+	if d := diagnostics.Load(); d != nil {
+		d.requests.record(err)
+	}
+	return addr, err
+}
+
+func readTCPRequest(r io.Reader) (string, error) {
 	bReader := quicvarint.NewReader(r)
 	addrLen, err := quicvarint.Read(bReader)
 	if err != nil {
@@ -78,8 +86,7 @@ func WriteTCPRequest(w io.Writer, addr string) error {
 	i += copy(buf[i:], addr)
 	i += varintPut(buf[i:], uint64(paddingLen))
 	copy(buf[i:], padding)
-	_, err := w.Write(buf)
-	return err
+	return writeFrame(w, buf)
 }
 
 // TCPResponse format:
@@ -90,6 +97,14 @@ func WriteTCPRequest(w io.Writer, addr string) error {
 // Padding (bytes)
 
 func ReadTCPResponse(r io.Reader) (bool, string, error) {
+	ok, msg, err := readTCPResponse(r)
+	if d := diagnostics.Load(); d != nil {
+		d.responses.record(err)
+	}
+	return ok, msg, err
+}
+
+func readTCPResponse(r io.Reader) (bool, string, error) {
 	var status [1]byte
 	if _, err := io.ReadFull(r, status[:]); err != nil {
 		return false, "", err
@@ -143,7 +158,14 @@ func WriteTCPResponse(w io.Writer, ok bool, msg string) error {
 	i += copy(buf[1+i:], msg)
 	i += varintPut(buf[1+i:], uint64(paddingLen))
 	copy(buf[1+i:], padding)
-	_, err := w.Write(buf)
+	return writeFrame(w, buf)
+}
+
+func writeFrame(w io.Writer, buf []byte) error {
+	n, err := w.Write(buf)
+	if err == nil && n != len(buf) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -176,7 +198,8 @@ func (m *UDPMessage) Size() int {
 
 func (m *UDPMessage) Serialize(buf []byte) int {
 	// Make sure the buffer is big enough
-	if len(buf) < m.Size() {
+	header := m.HeaderSize()
+	if len(buf) < header || len(buf)-header < len(m.Data) {
 		return -1
 	}
 	binary.BigEndian.PutUint32(buf, m.SessionID)
@@ -196,6 +219,14 @@ func ParseUDPMessage(msg []byte) (*UDPMessage, error) {
 // ParseUDPMessageReuseAddr is like ParseUDPMessage, but uses lastAddr as the
 // address when the two are equal, instead of allocating a new string.
 func ParseUDPMessageReuseAddr(msg []byte, lastAddr string) (*UDPMessage, error) {
+	m, err := parseUDPMessage(msg, lastAddr)
+	if d := diagnostics.Load(); d != nil {
+		d.udp.record(err)
+	}
+	return m, err
+}
+
+func parseUDPMessage(msg []byte, lastAddr string) (*UDPMessage, error) {
 	if len(msg) == 0 {
 		return nil, io.EOF
 	}
@@ -206,7 +237,7 @@ func ParseUDPMessageReuseAddr(msg []byte, lastAddr string) (*UDPMessage, error) 
 	if err != nil {
 		return nil, err
 	}
-	if lAddr == 0 || lAddr > MaxMessageLength {
+	if lAddr == 0 || lAddr > MaxAddressLength {
 		return nil, errors.ProtocolError{Message: "invalid address length"}
 	}
 	bs := msg[8+n:]

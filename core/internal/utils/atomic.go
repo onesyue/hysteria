@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -10,6 +12,11 @@ var atomicTimeBase = time.Now()
 // AtomicTime stores a time as an offset from atomicTimeBase, so that Set does not allocate.
 type AtomicTime struct {
 	v atomic.Int64
+
+	// Sub saturates at the duration limits. Reserve MinInt64 to indicate
+	// that the full instant (including time.Time{}) is stored under mu.
+	mu      sync.Mutex
+	extreme time.Time
 }
 
 func NewAtomicTime(t time.Time) *AtomicTime {
@@ -19,11 +26,25 @@ func NewAtomicTime(t time.Time) *AtomicTime {
 }
 
 func (t *AtomicTime) Set(new time.Time) {
-	t.v.Store(int64(new.Sub(atomicTimeBase)))
+	offset := new.Sub(atomicTimeBase)
+	if offset == math.MinInt64 || offset == math.MaxInt64 {
+		t.mu.Lock()
+		t.extreme = new
+		t.v.Store(math.MinInt64)
+		t.mu.Unlock()
+		return
+	}
+	t.v.Store(int64(offset))
 }
 
 func (t *AtomicTime) Get() time.Time {
-	return atomicTimeBase.Add(time.Duration(t.v.Load()))
+	offset := t.v.Load()
+	if offset == math.MinInt64 {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.extreme
+	}
+	return atomicTimeBase.Add(time.Duration(offset))
 }
 
 type Atomic[T any] struct {
