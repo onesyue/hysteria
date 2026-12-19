@@ -36,9 +36,6 @@ func NewReconnectableClient(configFunc func() (*Config, error), connectedFunc fu
 }
 
 func (rc *reconnectableClientImpl) reconnect() error {
-	if rc.client != nil {
-		_ = rc.client.Close()
-	}
 	var info *HandshakeInfo
 	config, err := rc.configFunc()
 	if err != nil {
@@ -78,11 +75,12 @@ func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error))
 
 	ret, err := f(client)
 	if _, ok := err.(coreErrs.ClosedError); ok {
-		// Connection closed, set client to nil for reconnect next time
+		// Only the caller detaching this client owns its transport and socket.
+		// Another request may already have replaced it or called Close.
 		rc.m.Lock()
 		if rc.client == client {
-			// This check is in case the client is already changed by another goroutine
 			rc.client = nil
+			_ = client.Close()
 		}
 		rc.m.Unlock()
 	}
@@ -114,7 +112,9 @@ func (rc *reconnectableClientImpl) Close() error {
 	defer rc.m.Unlock()
 	rc.closed = true
 	if rc.client != nil {
-		return rc.client.Close()
+		client := rc.client
+		rc.client = nil
+		return client.Close()
 	}
 	return nil
 }

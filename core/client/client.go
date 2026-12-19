@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -249,17 +250,22 @@ func (c *clientImpl) Close() error {
 
 var nonPermanentErrors = []error{
 	quic.StreamLimitReachedError{},
+	io.EOF,
+	io.ErrUnexpectedEOF,
 }
 
-// wrapIfConnectionClosed checks if the error returned by quic-go
-// is recoverable (listed in nonPermanentErrors) or permanent.
-// Recoverable errors are returned as-is,
-// permanent ones are wrapped as ClosedError.
+// A reset or invalid reply on a single request stream must not retire
+// the entire connection and tear down unrelated streams.
 func wrapIfConnectionClosed(err error) error {
 	for _, e := range nonPermanentErrors {
 		if errors.Is(err, e) {
 			return err
 		}
+	}
+	var streamErr *quic.StreamError
+	var protocolErr coreErrs.ProtocolError
+	if errors.As(err, &streamErr) || errors.As(err, &protocolErr) {
+		return err
 	}
 	return coreErrs.ClosedError{Err: err}
 }
