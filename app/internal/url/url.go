@@ -17,6 +17,7 @@ package url
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"path"
 	"sort"
 	"strconv"
@@ -483,6 +484,41 @@ func Parse(rawURL string) (*URL, error) {
 	return url, nil
 }
 
+// Diagnostic describes the shape of a Hysteria server URL. Even a username
+// alone can be an auth token, so no input strings or parse errors are retained.
+type Diagnostic struct {
+	Valid       bool
+	HasUserinfo bool
+	HasQuery    bool
+	IPv6        bool
+	HasPort     bool
+	PortHopping bool
+}
+
+// Diagnose checks a server URL without resolving the host or returning secrets.
+func Diagnose(rawURL string) Diagnostic {
+	u, err := Parse(rawURL)
+	if err != nil || !u.isServerURL() {
+		return Diagnostic{}
+	}
+	if _, err := ParseQuery(u.RawQuery); err != nil {
+		return Diagnostic{}
+	}
+	host, port := splitHostPort(u.Host)
+	return Diagnostic{
+		Valid:       true,
+		HasUserinfo: u.User != nil,
+		HasQuery:    u.RawQuery != "",
+		IPv6:        strings.Contains(host, ":"),
+		HasPort:     port != "",
+		PortHopping: strings.ContainsAny(port, ",-"),
+	}
+}
+
+func (u *URL) isServerURL() bool {
+	return u.Scheme == "hy2" || u.Scheme == "hysteria2"
+}
+
 // ParseRequestURI parses a raw url into a URL structure. It assumes that
 // url was received in an HTTP request, so the url is interpreted
 // only as an absolute URI or an absolute path.
@@ -524,6 +560,9 @@ func parse(rawURL string, viaRequest bool) (*URL, error) {
 		return nil, err
 	}
 	url.Scheme = strings.ToLower(url.Scheme)
+	if url.isServerURL() && !strings.HasPrefix(rest, "//") {
+		return nil, errors.New("missing server authority")
+	}
 
 	if strings.HasSuffix(rest, "?") && strings.Count(rest, "?") == 1 {
 		url.ForceQuery = true
@@ -563,6 +602,9 @@ func parse(rawURL string, viaRequest bool) (*URL, error) {
 		url.User, url.Host, err = parseAuthority(authority)
 		if err != nil {
 			return nil, err
+		}
+		if url.isServerURL() && url.Hostname() == "" {
+			return nil, errors.New("missing server host")
 		}
 	} else if url.Scheme != "" && strings.HasPrefix(rest, "/") {
 		// OmitHost is set to true when rawURL has an empty host (authority).
@@ -621,9 +663,13 @@ func parseHost(host string) (string, error) {
 	if strings.HasPrefix(host, "[") {
 		// Parse an IP-Literal in RFC 3986 and RFC 6874.
 		// E.g., "[fe80::1]", "[fe80::1%25en0]", "[fe80::1]:80".
-		i := strings.LastIndex(host, "]")
+		i := strings.IndexByte(host, ']')
 		if i < 0 {
 			return "", errors.New("missing ']' in host")
+		}
+		ip, _, _ := strings.Cut(host[1:i], "%25")
+		if addr, err := netip.ParseAddr(ip); err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", errors.New("invalid IPv6 literal")
 		}
 		colonPort := host[i+1:]
 		if !validOptionalPort(colonPort) {
@@ -646,12 +692,28 @@ func parseHost(host string) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			if len(host2) == 1 || strings.ContainsAny(host2, "[]") {
+				return "", errors.New("invalid IPv6 zone")
+			}
 			host3, err := unescape(host[i:], encodeHost)
 			if err != nil {
 				return "", err
 			}
 			return host1 + host2 + host3, nil
 		}
+	} else if strings.ContainsAny(host, "[]") {
+		return "", errors.New("unexpected bracket in host")
+	} else if strings.Count(host, ":") > 1 {
+		// Share links generated from a bare IPv6 server have no brackets
+		// or port. Never reinterpret the last hextet as a port.
+		decoded, err := unescape(host, encodeHost)
+		if err != nil {
+			return "", err
+		}
+		if addr, err := netip.ParseAddr(decoded); err != nil || !addr.Is6() {
+			return "", errors.New("invalid IPv6 literal")
+		}
+		return decoded, nil
 	} else if i := strings.LastIndex(host, ":"); i != -1 {
 		colonPort := host[i:]
 		if !validOptionalPort(colonPort) {
@@ -771,8 +833,8 @@ func (u *URL) EscapedFragment() string {
 	return escape(u.Fragment, encodeFragment)
 }
 
-// validOptionalPort reports whether port is either an empty string
-// or matches /^:\d*$/
+// validOptionalPort accepts an omitted port or a colon followed by a list
+// of uint16 ports and ranges. Port hopping also supports reversed ranges.
 func validOptionalPort(port string) bool {
 	if port == "" {
 		return true
@@ -780,10 +842,15 @@ func validOptionalPort(port string) bool {
 	if port[0] != ':' {
 		return false
 	}
-	for _, b := range port[1:] {
-		if (b < '0' || b > '9') && (b != '-' && b != ',') {
-			// Neither a digit nor a valid separator character.
+	for part := range strings.SplitSeq(port[1:], ",") {
+		start, end, hasRange := strings.Cut(part, "-")
+		if _, err := strconv.ParseUint(start, 10, 16); err != nil {
 			return false
+		}
+		if hasRange {
+			if _, err := strconv.ParseUint(end, 10, 16); err != nil {
+				return false
+			}
 		}
 	}
 	return true
@@ -1152,7 +1219,7 @@ func (u *URL) Hostname() string {
 
 // Port returns the port part of u.Host, without the leading colon.
 //
-// If u.Host doesn't contain a valid numeric port, Port returns an empty string.
+// If u.Host doesn't contain a valid port or port list, Port returns an empty string.
 func (u *URL) Port() string {
 	_, port := splitHostPort(u.Host)
 	return port
@@ -1160,13 +1227,15 @@ func (u *URL) Port() string {
 
 // splitHostPort separates host and port. If the port is not valid, it returns
 // the entire input as host, and it doesn't check the validity of the host.
-// Unlike net.SplitHostPort, but per RFC 3986, it requires ports to be numeric.
 func splitHostPort(hostPort string) (host, port string) {
 	host = hostPort
 
 	colon := strings.LastIndexByte(host, ':')
-	if colon != -1 && validOptionalPort(host[colon:]) {
-		host, port = host[:colon], host[colon+1:]
+	if colon != -1 {
+		prefix := host[:colon]
+		if (strings.HasSuffix(prefix, "]") || !strings.Contains(prefix, ":")) && validOptionalPort(host[colon:]) {
+			host, port = prefix, host[colon+1:]
+		}
 	}
 
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {

@@ -3,6 +3,7 @@ package utils
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -34,22 +35,27 @@ func StringToBps(s string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	unit := strings.TrimSpace(s[spl:])
-
-	switch strings.ToLower(unit) {
+	// All scaled units contain whole bytes. Divide the scale first so
+	// representable byte rates don't overflow an intermediate bit count.
+	var bytesPerUnit uint64
+	switch strings.TrimSpace(s[spl:]) {
 	case "b", "bps":
-		return v * Byte / 8, nil
+		return v / 8, nil
 	case "k", "kb", "kbps":
-		return v * Kilobyte / 8, nil
+		bytesPerUnit = Kilobyte / 8
 	case "m", "mb", "mbps":
-		return v * Megabyte / 8, nil
+		bytesPerUnit = Megabyte / 8
 	case "g", "gb", "gbps":
-		return v * Gigabyte / 8, nil
+		bytesPerUnit = Gigabyte / 8
 	case "t", "tb", "tbps":
-		return v * Terabyte / 8, nil
+		bytesPerUnit = Terabyte / 8
 	default:
 		return 0, errors.New("unsupported unit")
 	}
+	if v > math.MaxUint64/bytesPerUnit {
+		return 0, strconv.ErrRange
+	}
+	return v * bytesPerUnit, nil
 }
 
 // ConvBandwidth handles both string and int types for bandwidth.
@@ -61,8 +67,29 @@ func ConvBandwidth(bw interface{}) (uint64, error) {
 	case string:
 		return StringToBps(bwT)
 	case int:
+		if bwT < 0 {
+			return 0, errors.New("negative bandwidth")
+		}
 		return uint64(bwT), nil
 	default:
 		return 0, fmt.Errorf("invalid type %T for bandwidth", bwT)
+	}
+}
+
+// BandwidthDiagnostic distinguishes invalid input and overflow from a valid
+// zero rate. It never includes the input or the conversion error text.
+type BandwidthDiagnostic struct {
+	Valid          bool
+	Overflow       bool
+	BytesPerSecond uint64
+}
+
+// DiagnoseBandwidth uses the same units and rounding as ConvBandwidth.
+func DiagnoseBandwidth(bw any) BandwidthDiagnostic {
+	rate, err := ConvBandwidth(bw)
+	return BandwidthDiagnostic{
+		Valid:          err == nil,
+		Overflow:       errors.Is(err, strconv.ErrRange),
+		BytesPerSecond: rate,
 	}
 }
