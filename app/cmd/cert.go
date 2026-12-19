@@ -112,19 +112,11 @@ func runCert(options certOptions) (*certResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !options.Overwrite {
-		if err := checkCertOutputPaths(options.CertFile, options.KeyFile); err != nil {
-			return nil, err
-		}
-	}
 	certPEM, keyPEM, certDER, err := generateSelfSignedCert(hosts, options.ValidFor)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeCertFile(options.CertFile, certPEM, 0o644, options.Overwrite); err != nil {
-		return nil, err
-	}
-	if err := writeCertFile(options.KeyFile, keyPEM, 0o600, options.Overwrite); err != nil {
+	if err := writeCertPair(options, certPEM, keyPEM); err != nil {
 		return nil, err
 	}
 	result := &certResult{
@@ -132,7 +124,9 @@ func runCert(options certOptions) (*certResult, error) {
 		KeyFile:   options.KeyFile,
 		PinSHA256: certPinSHA256(certDER),
 	}
-	printCertResult(options.Out, result)
+	if err := printCertResult(options.Out, result); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -165,8 +159,8 @@ func parseCertHosts(hostList string) (certHosts, error) {
 			hosts.IPAddresses = append(hosts.IPAddresses, ip)
 			continue
 		}
-		if strings.Contains(host, ":") {
-			return certHosts{}, fmt.Errorf("host %q is not a valid IP address; omit ports from DNS names", host)
+		if !validEndpointHost(host, false) {
+			return certHosts{}, errors.New("证书主机名无效，请勿包含端口或路径")
 		}
 		hosts.DNSNames = append(hosts.DNSNames, host)
 	}
@@ -224,15 +218,88 @@ func firstCertHost(hosts certHosts) string {
 	return ""
 }
 
-func checkCertOutputPaths(paths ...string) error {
-	for _, path := range paths {
-		if _, err := os.Stat(path); err == nil {
-			return fmt.Errorf("%s already exists; use --overwrite to replace it", path)
-		} else if !errors.Is(err, os.ErrNotExist) {
+// Open both outputs without truncation. Different path strings may still
+// refer to the same file, including when the first open just created it.
+func writeCertPair(options certOptions, cert, key []byte) (retErr error) {
+	outputs := [...]struct {
+		path string
+		perm os.FileMode
+		data []byte
+	}{
+		{options.CertFile, 0o644, cert},
+		{options.KeyFile, 0o600, key},
+	}
+	var files [2]*os.File
+	var certInfo os.FileInfo
+	for i, out := range outputs {
+		f, created, err := openCertOutput(out.path, out.perm, options.Overwrite)
+		if err != nil {
+			return err
+		}
+		files[i] = f
+		info, statErr := f.Stat()
+		defer func() {
+			closeErr := f.Close()
+			if retErr == nil {
+				retErr = closeErr
+			}
+			if created && retErr != nil && info != nil {
+				if current, e := os.Lstat(out.path); e == nil && os.SameFile(info, current) {
+					_ = os.Remove(out.path)
+				}
+			}
+		}()
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("证书和私钥必须写入普通文件")
+		}
+		if i == 0 {
+			certInfo = info
+		} else if os.SameFile(certInfo, info) {
+			return errors.New("证书和私钥不能指向同一文件")
+		}
+	}
+	// Secure the key before touching the certificate. Never make existing
+	// certificate-path contents more readable before truncating them.
+	if err := files[1].Chmod(outputs[1].perm); err != nil {
+		return err
+	}
+	for i, f := range files {
+		if err := f.Truncate(0); err != nil {
+			return err
+		}
+		if i == 0 {
+			if err := f.Chmod(outputs[i].perm); err != nil {
+				return err
+			}
+		}
+		if _, err := f.Write(outputs[i].data); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func openCertOutput(path string, perm os.FileMode, overwrite bool) (*os.File, bool, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if !errors.Is(err, os.ErrExist) {
+		return f, err == nil, err
+	}
+	if !overwrite {
+		return nil, false, fmt.Errorf("%s already exists; use --overwrite to replace it", path)
+	}
+	// Reject special files before opening: a FIFO could block indefinitely.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, errors.New("证书和私钥必须写入普通文件")
+	}
+	f, err = os.OpenFile(path, os.O_WRONLY, perm)
+	return f, false, err
 }
 
 func writeCertFile(path string, data []byte, perm os.FileMode, overwrite bool) error {
@@ -270,7 +337,8 @@ func certPinSHA256(certDER []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func printCertResult(w io.Writer, result *certResult) {
+func printCertResult(out io.Writer, result *certResult) error {
+	w := new(strings.Builder)
 	fmt.Fprintf(w, "Generated self-signed certificate:\n")
 	fmt.Fprintf(w, "  Certificate: %s\n", result.CertFile)
 	fmt.Fprintf(w, "  Private key: %s\n", result.KeyFile)
@@ -286,4 +354,8 @@ func printCertResult(w io.Writer, result *certResult) {
 	fmt.Fprintf(w, "  insecure: true\n")
 	fmt.Fprintf(w, "  pinSHA256: %s\n\n", result.PinSHA256)
 	fmt.Fprintf(w, "WARNING: insecure: true is only MITM-resistant when paired with the shown pinSHA256.\n")
+	if n, err := io.WriteString(out, w.String()); err != nil || n != w.Len() {
+		return errors.New("证书和私钥已写入，但未能完整输出配置示例")
+	}
+	return nil
 }

@@ -52,7 +52,22 @@ func initSpeedtestFlags() {
 func runSpeedtestCmd(cmd *cobra.Command, args []string) {
 	logger.Info("speed test mode")
 	sizeBased := cmd.Flags().Changed("data-size")
+	if err := validateSpeedtest(sizeBased, dataSize, testDuration, skipDownload, skipUpload); err != nil {
+		logger.Fatal("测速参数无效", zap.Error(err))
+	}
 	runSpeedtest(defaultViper, sizeBased)
+}
+
+func validateSpeedtest(sizeBased bool, size uint32, duration time.Duration, skipDown, skipUp bool) error {
+	switch {
+	case skipDown && skipUp:
+		return errors.New("至少需要测试一个方向")
+	case sizeBased && size == 0:
+		return errors.New("测速数据量必须大于零")
+	case !sizeBased && duration <= 0:
+		return errors.New("测速时长必须大于零")
+	}
+	return nil
 }
 
 func runSpeedtest(v *viper.Viper, sizeBased bool) {
@@ -159,6 +174,9 @@ func runSingleTest(c client.Client, sizeBased, download bool) {
 }
 
 func formatSpeed(bytes uint64, duration time.Duration, useBytes bool) string {
+	if duration <= 0 {
+		return "无法计算"
+	}
 	speed := float64(bytes) / duration.Seconds()
 	var units []string
 	if useBytes {

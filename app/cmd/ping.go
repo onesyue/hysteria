@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"net"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -28,8 +31,19 @@ func runPingCmd(cmd *cobra.Command, args []string) {
 	if len(args) != 1 {
 		logger.Fatal("must specify one and only one address")
 	}
-	addr := args[0]
-	runPing(defaultViper, addr)
+	if !validPingAddress(args[0]) {
+		logger.Fatal("目标地址无效，请指定主机和端口")
+	}
+	runPing(defaultViper, args[0])
+}
+
+func validPingAddress(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || !validEndpointHost(host, strings.HasPrefix(addr, "[")) {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n != 0
 }
 
 func runPing(v *viper.Viper, addr string) {

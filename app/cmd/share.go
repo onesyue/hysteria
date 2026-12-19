@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/apernet/hysteria/app/v2/internal/utils"
 	"github.com/spf13/cobra"
@@ -51,9 +54,20 @@ func runShare(v *viper.Viper) {
 	u := config.URI()
 
 	if !noText {
-		fmt.Println(u)
+		if err := writeShareText(os.Stdout, u); err != nil {
+			logger.Fatal("分享链接输出失败", zap.Error(err))
+		}
 	}
 	if withQR {
 		utils.PrintQR(u)
 	}
+}
+
+func writeShareText(w io.Writer, uri string) error {
+	n, err := fmt.Fprintln(w, uri)
+	if err != nil || n != len(uri)+1 {
+		// A writer error can itself contain the URI.
+		return errors.New("未能完整写入分享链接")
+	}
+	return nil
 }
