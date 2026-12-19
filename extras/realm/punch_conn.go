@@ -3,6 +3,7 @@ package realm
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -37,10 +38,14 @@ type PunchPacketConn struct {
 	// optimizations even when sitting above us.
 	udp *net.UDPConn
 
-	mu       sync.RWMutex
-	attempts map[string]PunchMetadata
-	events   chan PunchPacketEvent
-	stun     chan STUNPacketEvent
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+	discovery chan struct{}
+	mu        sync.RWMutex
+	attempts  map[string]PunchMetadata
+	events    chan PunchPacketEvent
+	stun      chan STUNPacketEvent
 }
 
 func NewPunchPacketConn(conn net.PacketConn, eventBuffer int) (*PunchPacketConn, error) {
@@ -54,6 +59,8 @@ func NewPunchPacketConn(conn net.PacketConn, eventBuffer int) (*PunchPacketConn,
 	return &PunchPacketConn{
 		PacketConn: conn,
 		udp:        udp,
+		done:       make(chan struct{}),
+		discovery:  make(chan struct{}, 1),
 		attempts:   make(map[string]PunchMetadata),
 		events:     make(chan PunchPacketEvent, eventBuffer),
 		stun:       make(chan STUNPacketEvent, eventBuffer),
@@ -114,21 +121,53 @@ func (c *PunchPacketConn) RemovePunchAttempt(id string) {
 	c.mu.Unlock()
 }
 
-func (c *PunchPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	for {
-		n, addr, err := c.PacketConn.ReadFrom(p)
-		if err != nil {
-			return n, addr, err
+// Close unblocks the demultiplexed consumers. The event channels may still
+// have in-flight producers and must not be closed here.
+func (c *PunchPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		c.closeErr = c.PacketConn.Close()
+	})
+	return c.closeErr
+}
+
+func readPacket(conn net.PacketConn, buf []byte) (int, net.Addr, error) {
+	n, addr, err := conn.ReadFrom(buf)
+	if n < 0 || n > len(buf) {
+		if err == nil {
+			err = io.ErrShortBuffer
 		}
-		if ev, ok := c.decodeSTUNPacket(p[:n]); ok {
+		return 0, nil, err
+	}
+	return n, addr, err
+}
+
+func (c *PunchPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	// A short caller buffer must not turn a truncated prefix into a punch
+	// packet, or cause a valid control packet to escape the demultiplexer.
+	buf := p
+	if len(p) <= punchMaxWireLen {
+		buf = make([]byte, punchMaxWireLen+1)
+	}
+	for {
+		n, addr, err := readPacket(c.PacketConn, buf)
+		if err != nil {
+			if d := diagnostics.Load(); d != nil {
+				d.readErrors.Add(1)
+			}
+		} else if ev, ok := c.decodeSTUNPacket(buf[:n]); ok {
 			c.emitSTUN(ev)
 			continue
-		}
-		if ev, ok := c.decodePunchPacket(p[:n], addr); ok {
+		} else if ev, ok := c.decodePunchPacket(buf[:n], addr); ok {
 			c.emitPunch(ev)
 			continue
+		} else if d := diagnostics.Load(); d != nil {
+			d.forwarded.Add(1)
 		}
-		return n, addr, nil
+		if len(buf) != len(p) {
+			n = copy(p, buf[:n])
+		}
+		return n, addr, err
 	}
 }
 
@@ -165,15 +204,29 @@ func (c *PunchPacketConn) decodePunchPacket(packet []byte, from net.Addr) (Punch
 }
 
 func (c *PunchPacketConn) emitPunch(ev PunchPacketEvent) {
+	d := diagnostics.Load()
 	select {
 	case c.events <- ev:
+		if d != nil {
+			d.punchQueued.Add(1)
+		}
 	default:
+		if d != nil {
+			d.punchDropped.Add(1)
+		}
 	}
 }
 
 func (c *PunchPacketConn) emitSTUN(ev STUNPacketEvent) {
+	d := diagnostics.Load()
 	select {
 	case c.stun <- ev:
+		if d != nil {
+			d.stunQueued.Add(1)
+		}
 	default:
+		if d != nil {
+			d.stunDropped.Add(1)
+		}
 	}
 }

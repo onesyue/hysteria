@@ -69,7 +69,8 @@ func Punch(ctx context.Context, conn net.PacketConn, localAddrs, peerAddrs []net
 	defer conn.SetReadDeadline(time.Time{})
 
 	nextSend := time.Now()
-	buf := make([]byte, punchMaxWireLen)
+	// Read one byte past the limit to detect truncated oversized datagrams.
+	buf := make([]byte, punchMaxWireLen+1)
 	for {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -87,8 +88,10 @@ func Punch(ctx context.Context, conn net.PacketConn, localAddrs, peerAddrs []net
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}
-		_ = conn.SetReadDeadline(deadline)
-		n, addr, err := conn.ReadFrom(buf)
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			return PunchResult{}, err
+		}
+		n, addr, err := readPacket(conn, buf)
 		if err != nil {
 			if isTimeout(err) {
 				continue
@@ -121,10 +124,17 @@ func sendPunchPackets(conn net.PacketConn, addrs []netip.AddrPort, meta PunchMet
 
 func sendPunchPacket(conn net.PacketConn, addr netip.AddrPort, meta PunchMetadata, packetType PunchPacketType) {
 	packet, err := EncodePunchPacket(packetType, meta)
-	if err != nil {
-		return
+	if err == nil {
+		err = writePacket(conn, packet, udpAddrFromAddrPort(addr))
 	}
-	_, _ = conn.WriteTo(packet, udpAddrFromAddrPort(addr))
+	// A single failed candidate must not stop probes to other candidates.
+	if d := diagnostics.Load(); d != nil {
+		if err != nil {
+			d.punchSendErrors.Add(1)
+		} else {
+			d.punchSent.Add(1)
+		}
+	}
 }
 
 func candidatePunchAddrs(localAddrs, peerAddrs []netip.AddrPort, family AddrFamily) []netip.AddrPort {
@@ -256,7 +266,7 @@ func (s punchFamilySet) allows(addr netip.Addr) bool {
 
 func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
 	udpAddr, ok := addr.(*net.UDPAddr)
-	if !ok {
+	if !ok || udpAddr == nil {
 		return netip.AddrPort{}, false
 	}
 	ipAddr, ok := netip.AddrFromSlice(udpAddr.IP)

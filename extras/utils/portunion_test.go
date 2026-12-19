@@ -148,3 +148,34 @@ func TestPortUnion_Ports(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeSharedInput(t *testing.T) {
+	u := PortUnion{{65535, 65535}, {1, 3}, {3, 5}}
+	before := slices.Clone(u)
+	got := u.Normalize()
+	if !slices.Equal(before, u) || !slices.Equal(got, PortUnion{{1, 5}, {65535, 65535}}) {
+		t.Fatal("归并结果错误或修改了输入")
+	}
+	done := make(chan bool)
+	go func() { done <- u.Contains(3) }()
+	got = u.Normalize()
+	got[0].Start = 0
+	if !<-done || !slices.Equal(before, u) {
+		t.Fatal("并发读取的输入被修改")
+	}
+}
+
+func TestParseDiagnostics(t *testing.T) {
+	ParsePortUnion("1")
+	if Diagnostics() != (DiagnosticSnapshot{}) {
+		t.Fatal("默认应关闭计数")
+	}
+	SetDiagnosticsEnabled(true)
+	defer SetDiagnosticsEnabled(false)
+	for _, s := range []string{"*", "all", "65536", "1-3,2", "3,1"} {
+		ParsePortUnion(s)
+	}
+	if Diagnostics() != (DiagnosticSnapshot{Wildcard: 2, Invalid: 1, Single: 1, Multiple: 1}) {
+		t.Fatal("端口集合分类不匹配")
+	}
+}

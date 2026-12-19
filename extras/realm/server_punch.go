@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -80,6 +81,8 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 
 	for {
 		select {
+		case <-p.conn.done:
+			return PunchResult{}, net.ErrClosed
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return PunchResult{}, ErrPunchTimeout
@@ -102,6 +105,8 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 func (p *ServerPuncher) dispatch(ctx context.Context) {
 	for {
 		select {
+		case <-p.conn.done:
+			return
 		case <-ctx.Done():
 			return
 		case ev := <-p.conn.Events():

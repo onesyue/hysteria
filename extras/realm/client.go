@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 const maxErrorBodySize = 64 * 1024
@@ -274,7 +275,7 @@ func decodeStatusError(resp *http.Response) error {
 }
 
 type EventStream struct {
-	resp    *http.Response
+	close   func() error
 	scanner *bufio.Scanner
 }
 
@@ -282,13 +283,13 @@ func newEventStream(resp *http.Response) *EventStream {
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 1024), 1024*1024)
 	return &EventStream{
-		resp:    resp,
+		close:   sync.OnceValue(resp.Body.Close),
 		scanner: scanner,
 	}
 }
 
 func (s *EventStream) Close() error {
-	return s.resp.Body.Close()
+	return s.close()
 }
 
 func (s *EventStream) Next() (*PunchEvent, error) {
