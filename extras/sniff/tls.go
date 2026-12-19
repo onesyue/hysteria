@@ -1,7 +1,9 @@
 package sniff
 
 import (
+	"encoding/binary"
 	"io"
+	"slices"
 
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -10,20 +12,28 @@ import (
 // fragmented across records, and returns its body.
 func readClientHello(r io.Reader) []byte {
 	var stream []byte
-	header := make([]byte, 5)
-	for {
-		if _, err := io.ReadFull(r, header); err != nil || header[0] != 0x16 || header[1] != 0x03 {
+	var header [5]byte
+	remaining := sniffMaxTCPBytes
+	for remaining >= len(header) {
+		if _, err := io.ReadFull(r, header[:]); err != nil || header[0] != 0x16 || header[1] != 0x03 {
 			return nil
 		}
-		fragment := make([]byte, int(header[3])<<8|int(header[4]))
-		if _, err := io.ReadFull(r, fragment); err != nil {
+		// Validate the plaintext record and the wire budget before allocating.
+		n := int(binary.BigEndian.Uint16(header[3:]))
+		remaining -= len(header) + n
+		if n == 0 || n > 1<<14 || remaining < 0 {
 			return nil
 		}
-		stream = append(stream, fragment...)
+		start := len(stream)
+		stream = slices.Grow(stream, n)[:start+n]
+		if _, err := io.ReadFull(r, stream[start:]); err != nil {
+			return nil
+		}
 		if hello, more := clientHello(stream); !more {
 			return hello
 		}
 	}
+	return nil
 }
 
 // clientHello returns the body of the ClientHello message at the start of a TLS handshake stream.
@@ -47,12 +57,14 @@ func serverName(hello []byte) string {
 	s := cryptobyte.String(hello)
 	var skipped, exts cryptobyte.String
 	if !s.Skip(2+32) || // legacy_version, random
-		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_session_id
-		!s.ReadUint16LengthPrefixed(&skipped) || // cipher_suites
-		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_compression_methods
-		!s.ReadUint16LengthPrefixed(&exts) {
+		!s.ReadUint8LengthPrefixed(&skipped) || len(skipped) > 32 || // legacy_session_id
+		!s.ReadUint16LengthPrefixed(&skipped) || skipped.Empty() || len(skipped)%2 != 0 || // cipher_suites
+		!s.ReadUint8LengthPrefixed(&skipped) || skipped.Empty() || // legacy_compression_methods
+		!s.ReadUint16LengthPrefixed(&exts) || !s.Empty() {
 		return ""
 	}
+	var host string
+	var seenSNI bool
 	for !exts.Empty() {
 		var typ uint16
 		var ext, names cryptobyte.String
@@ -62,9 +74,10 @@ func serverName(hello []byte) string {
 		if typ != 0 { // server_name
 			continue
 		}
-		if !ext.ReadUint16LengthPrefixed(&names) {
+		if seenSNI || !ext.ReadUint16LengthPrefixed(&names) || !ext.Empty() {
 			return ""
 		}
+		seenSNI = true
 		for !names.Empty() {
 			var nameType uint8
 			var name cryptobyte.String
@@ -72,10 +85,12 @@ func serverName(hello []byte) string {
 				return ""
 			}
 			if nameType == 0 { // host_name
-				return string(name)
+				if host != "" || !isDomain(string(name)) {
+					return ""
+				}
+				host = string(name)
 			}
 		}
-		return ""
 	}
-	return ""
+	return host
 }

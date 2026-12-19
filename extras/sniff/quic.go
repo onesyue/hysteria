@@ -90,7 +90,8 @@ func (c *quicCrypto) feed(b []byte) bool {
 }
 
 // stream returns the contiguous start of the CRYPTO stream.
-func (c *quicCrypto) stream() []byte {
+// Conflicting retransmissions cannot identify a unique ClientHello.
+func (c *quicCrypto) stream() ([]byte, bool) {
 	slices.SortFunc(c.frames, func(a, b quicCryptoFrame) int { return cmp.Compare(a.offset, b.offset) })
 	var stream []byte
 	for _, f := range c.frames {
@@ -98,11 +99,13 @@ func (c *quicCrypto) stream() []byte {
 		if f.offset > n {
 			break
 		}
-		if f.offset+uint64(len(f.data)) > n {
-			stream = append(stream, f.data[n-f.offset:]...)
+		overlap := min(n-f.offset, uint64(len(f.data)))
+		if !bytes.Equal(stream[f.offset:f.offset+overlap], f.data[:overlap]) {
+			return nil, false
 		}
+		stream = append(stream, f.data[overlap:]...)
 	}
-	return stream
+	return stream, true
 }
 
 // decryptInitial removes the protection of a client Initial packet (RFC 9001, Section 5),
@@ -158,7 +161,9 @@ func appendCryptoFrames(frames []quicCryptoFrame, payload []byte) []quicCryptoFr
 			if !readVarint(&s, &offset) || !readVarintPrefixed(&s, &data) {
 				return frames
 			}
-			frames = append(frames, quicCryptoFrame{offset, data})
+			if len(data) != 0 {
+				frames = append(frames, quicCryptoFrame{offset, data})
+			}
 		default:
 			return frames
 		}

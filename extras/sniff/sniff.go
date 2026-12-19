@@ -46,8 +46,8 @@ func (h *Sniffer) Check(isUDP bool, reqAddr string) bool {
 		// Is a domain and domain rewriting is disabled
 		return false
 	}
-	portNum, err := strconv.Atoi(port)
-	if err != nil {
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNum == 0 {
 		return false
 	}
 	if isUDP {
@@ -78,13 +78,20 @@ func (h *Sniffer) TCP(stream server.HyStream, reqAddr *string) ([]byte, error) {
 // UDP looks for a QUIC ClientHello, which can span multiple packets.
 func (h *Sniffer) UDP(packets [][]byte, reqAddr *string) (bool, error) {
 	var c quicCrypto
-	for i, p := range packets {
+	for i, p := range packets[:min(len(packets), sniffMaxUDPPackets)] {
+		if len(p) > 65535 {
+			return true, nil
+		}
 		if !c.feed(p) && i == 0 {
 			// Not QUIC
 			return true, nil
 		}
 	}
-	hello, more := clientHello(c.stream())
+	stream, ok := c.stream()
+	if !ok {
+		return true, nil
+	}
+	hello, more := clientHello(stream)
 	if more && len(packets) < sniffMaxUDPPackets {
 		return false, nil
 	}
