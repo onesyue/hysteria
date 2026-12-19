@@ -9,8 +9,9 @@ import (
 var errInvalidResolverRequest = errors.New("missing DNS host or outbound")
 
 type dnsResolver struct {
-	next   PluggableOutbound
-	lookup func(string) *ResolveInfo
+	next        PluggableOutbound
+	lookup      func(string) *ResolveInfo
+	diagnostics *Diagnostics
 }
 
 func newDNSResolver(next PluggableOutbound, lookup func(string) *ResolveInfo) *dnsResolver {
@@ -48,11 +49,20 @@ func lookupBoth(host string, lookup4, lookup6 func(string) (net.IP, error), atte
 // DNS errors travel with the request so the next stage can still use the host.
 func (r *dnsResolver) resolve(addr *AddrEx) (*AddrEx, error) {
 	if addr == nil || addr.Host == "" || r.next == nil {
+		if d := r.diagnostics; d != nil {
+			d.mu.Lock()
+			d.totals.DNSInvalid++
+			d.mu.Unlock()
+		}
 		return nil, errInvalidResolverRequest
 	}
 	req := *addr
-	if !tryParseIP(&req) {
+	literal := tryParseIP(&req)
+	if !literal {
 		req.ResolveInfo = r.lookup(req.Host)
+	}
+	if d := r.diagnostics; d != nil {
+		d.recordDNS(literal, req.ResolveInfo)
 	}
 	return &req, nil
 }

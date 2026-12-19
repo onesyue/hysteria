@@ -24,8 +24,9 @@ var errRejected = errors.New("rejected")
 // If the user-defined outbounds contain any of the above names, they will
 // override the built-in outbounds.
 type aclEngine struct {
-	RuleSet acl.CompiledRuleSet[PluggableOutbound]
-	Default PluggableOutbound
+	RuleSet     acl.CompiledRuleSet[PluggableOutbound]
+	Default     PluggableOutbound
+	diagnostics *Diagnostics
 }
 
 type OutboundEntry struct {
@@ -53,7 +54,7 @@ func NewACLEngine(rules []acl.Rule, outbounds []OutboundEntry, geoLoader acl.Geo
 	if err != nil {
 		return nil, err
 	}
-	return &aclEngine{rs, obMap["default"]}, nil
+	return &aclEngine{RuleSet: rs, Default: obMap["default"]}, nil
 }
 
 func outboundsToMap(outbounds []OutboundEntry) map[string]PluggableOutbound {
@@ -80,6 +81,11 @@ func outboundsToMap(outbounds []OutboundEntry) map[string]PluggableOutbound {
 
 func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) (PluggableOutbound, *AddrEx) {
 	if reqAddr == nil {
+		if d := a.diagnostics; d != nil {
+			d.mu.Lock()
+			d.totals.ACLInvalid++
+			d.mu.Unlock()
+		}
 		return &aclRejectOutbound{}, nil
 	}
 	target := *reqAddr
@@ -98,9 +104,13 @@ func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) (PluggableOutbou
 		req.ClientAddr = reqAddr.Info.ClientAddr
 	}
 	ob, hijackIP := a.RuleSet.Match(&req)
-	if ob == nil {
-		// No match, use default outbound
-		return a.Default, reqAddr
+	matched := ob != nil
+	if !matched {
+		ob = a.Default
+	}
+	if d := a.diagnostics; d != nil {
+		_, rejected := ob.(*aclRejectOutbound)
+		d.recordACL(matched, rejected, hijackIP != nil)
 	}
 	if hijackIP != nil {
 		// We must rewrite both Host & ResolveInfo,

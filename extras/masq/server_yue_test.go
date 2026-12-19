@@ -3,6 +3,7 @@ package masq
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -64,4 +65,29 @@ func TestMasqInvalidRequests(t *testing.T) {
 	broken := nilHeaderWriter{httptest.NewRecorder()}
 	newAltSvcHijackResponseWriter(broken, 443).WriteHeader(http.StatusOK)
 	require.Equal(t, http.StatusOK, broken.Code)
+}
+
+func TestMasqDiagnostics(t *testing.T) {
+	var d Diagnostics
+	s := &MasqTCPServer{Handler: http.NotFoundHandler(), Diagnostics: &d}
+	serve, redirect := s.handler(false), s.handler(true)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			r := httptest.NewRequest(http.MethodGet, "/private?token=secret", nil)
+			r.Header.Set("Authorization", "private")
+			serve(httptest.NewRecorder(), r)
+			redirect(httptest.NewRecorder(), r)
+			redirect(httptest.NewRecorder(), httptest.NewRequest(http.MethodConnect, "example.test:443", nil))
+			serve(httptest.NewRecorder(), nil)
+			_ = d.Snapshot()
+		})
+	}
+	wg.Wait()
+	got := d.Snapshot()
+	want := Snapshot{Handled: 16, Redirected: 16, ConnectRejected: 16, Invalid: 16}
+	require.Equal(t, want, got)
+	got.Handled = 0
+	require.NotEqual(t, got, d.Snapshot())
+	require.Equal(t, want, d.Snapshot())
 }

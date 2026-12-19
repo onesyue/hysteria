@@ -14,31 +14,48 @@ import (
 // We provide this as an option for masquerading, as some may consider a server
 // "suspicious" if it only serves the QUIC protocol and not standard HTTP/HTTPS.
 type MasqTCPServer struct {
-	QUICPort   int
-	HTTPSPort  int
-	Handler    http.Handler
-	TLSConfig  *tls.Config
-	ForceHTTPS bool // Always 301 redirect from HTTP to HTTPS
+	QUICPort    int
+	HTTPSPort   int
+	Handler     http.Handler
+	TLSConfig   *tls.Config
+	ForceHTTPS  bool         // Always 301 redirect from HTTP to HTTPS
+	Diagnostics *Diagnostics // Optional aggregate dispatch counters
 }
 
 func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
+	d := s.Diagnostics
 	return func(w http.ResponseWriter, r *http.Request) {
 		if w == nil {
+			if d != nil {
+				d.invalid.Add(1)
+			}
 			return
 		}
 		if r != nil && r.Method == http.MethodConnect {
+			if d != nil {
+				d.connectRejected.Add(1)
+			}
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 		if r == nil || r.URL == nil {
+			if d != nil {
+				d.invalid.Add(1)
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		if w.Header() == nil || (!redirect && s.Handler == nil) {
+			if d != nil {
+				d.invalid.Add(1)
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		if redirect {
+			if d != nil {
+				d.redirected.Add(1)
+			}
 			if s.HTTPSPort == 0 || s.HTTPSPort == 443 {
 				// Omit port if it's the default
 				http.Redirect(w, r, "https://"+r.Host+r.RequestURI, http.StatusMovedPermanently)
@@ -50,6 +67,9 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 		if r.Header == nil {
 			r = r.WithContext(r.Context())
 			r.Header = make(http.Header)
+		}
+		if d != nil {
+			d.handled.Add(1)
 		}
 		s.Handler.ServeHTTP(newAltSvcHijackResponseWriter(w, s.QUICPort), r)
 	}
