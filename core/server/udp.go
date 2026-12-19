@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"math/rand/v2"
+	"net"
 	"sync"
 	"time"
 
@@ -40,7 +41,8 @@ type udpSessionEntry struct {
 	IO           udpIO
 
 	DialFunc func(addr string) (UDPConn, error)
-	ExitFunc func(err error)
+	ExitFunc func(err error, idle bool)
+	workers  *sync.WaitGroup
 
 	held     []*protocol.UDPMessage // Messages held back until the hook is done with them
 	conn     UDPConn
@@ -53,7 +55,8 @@ type udpSessionEntry struct {
 func newUDPSessionEntry(
 	id uint32, io udpIO,
 	dialFunc func(string) (UDPConn, error),
-	exitFunc func(error),
+	exitFunc func(error, bool),
+	workers *sync.WaitGroup,
 ) (e *udpSessionEntry) {
 	e = &udpSessionEntry{
 		ID:   id,
@@ -63,30 +66,47 @@ func newUDPSessionEntry(
 
 		DialFunc: dialFunc,
 		ExitFunc: exitFunc,
+		workers:  workers,
 	}
 
 	return e
 }
 
 // CloseWithErr closes the session and calls ExitFunc with the given error.
-// A nil error indicates the session is cleaned up due to timeout.
+// A nil error indicates manager shutdown.
 func (e *udpSessionEntry) CloseWithErr(err error) {
+	e.closeBefore(err, time.Time{})
+}
+
+func (e *udpSessionEntry) closeBefore(err error, cutoff time.Time) {
 	// We need this lock to ensure not to create conn after session exit
 	e.connLock.Lock()
 
-	if e.closed {
-		// Already closed
+	idle := !cutoff.IsZero()
+	if e.closed || (idle && !e.Last.Get().Before(cutoff)) {
+		// Already closed, or active again since the idle scan.
 		e.connLock.Unlock()
 		return
 	}
 
 	e.closed = true
-	if e.conn != nil {
-		_ = e.conn.Close()
-	}
+	conn := e.conn
 	e.connLock.Unlock()
 
-	e.ExitFunc(err)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	e.ExitFunc(err, idle)
+}
+
+func (e *udpSessionEntry) touch() bool {
+	e.connLock.Lock()
+	defer e.connLock.Unlock()
+	if e.closed {
+		return false
+	}
+	e.Last.Set(time.Now())
+	return true
 }
 
 // Feed feeds a UDP message to the session.
@@ -96,7 +116,9 @@ func (e *udpSessionEntry) CloseWithErr(err error) {
 // Until the connection is established, messages are held back instead, and are
 // written together once the hook is done with them.
 func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
-	e.Last.Set(time.Now())
+	if !e.touch() {
+		return 0, net.ErrClosed
+	}
 	dfMsg := e.D.Feed(msg)
 	if dfMsg == nil {
 		return 0, nil
@@ -200,7 +222,7 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 		e.OverrideAddr = addr
 		e.OriginalAddr = firstAddr
 	}
-	go e.receiveLoop()
+	e.workers.Go(e.receiveLoop)
 
 	e.connLock.Unlock()
 	return nil
@@ -226,7 +248,9 @@ func (e *udpSessionEntry) receiveLoop() {
 			e.CloseWithErr(err)
 			return
 		}
-		e.Last.Set(time.Now())
+		if !e.touch() {
+			return
+		}
 
 		if e.OriginalAddr != "" {
 			// Use the original address in the opposite direction,
@@ -285,6 +309,7 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 // Similar to standard NAT, a UDP session is destroyed when no UDP message is received
 // for a certain period of time (specified by idleTimeout).
 type udpSessionManager struct {
+	workers     sync.WaitGroup
 	io          udpIO
 	eventLogger udpEventLogger
 	idleTimeout time.Duration
@@ -320,8 +345,12 @@ func (m *udpSessionManager) Run() error {
 	m.mutex.Lock()
 	m.stopCh = stopCh
 	m.mutex.Unlock()
-	defer close(stopCh)
-	defer m.cleanup(false)
+	defer func() {
+		close(stopCh)
+		m.cleanup(false)
+		// No more feed calls can add workers after the receive loop exits.
+		m.workers.Wait()
+	}()
 
 	for {
 		msg, err := m.io.ReceiveMessage()
@@ -339,7 +368,8 @@ func (m *udpSessionManager) startIdleCleanupLocked() {
 		return
 	}
 	m.cleanupRunning = true
-	go m.idleCleanupLoop(m.stopCh)
+	stop := m.stopCh
+	m.workers.Go(func() { m.idleCleanupLoop(stop) })
 }
 
 func (m *udpSessionManager) idleCleanupLoop(stopCh <-chan struct{}) {
@@ -378,9 +408,12 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 	// We use RLock here as we are only scanning the map, not deleting from it.
 	m.mutex.RLock()
 	timeoutEntry := make([]*udpSessionEntry, 0, len(m.m))
-	now := time.Now()
+	var cutoff time.Time
+	if idleOnly {
+		cutoff = time.Now().Add(-m.idleTimeout)
+	}
 	for _, entry := range m.m {
-		if !idleOnly || now.Sub(entry.Last.Get()) > m.idleTimeout {
+		if !idleOnly || entry.Last.Get().Before(cutoff) {
 			timeoutEntry = append(timeoutEntry, entry)
 		}
 	}
@@ -389,7 +422,7 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 	for _, entry := range timeoutEntry {
 		// This eventually calls entry.ExitFunc,
 		// where the m.mutex will be locked again to remove the entry from the map.
-		entry.CloseWithErr(nil)
+		entry.closeBefore(nil, cutoff)
 	}
 }
 
@@ -423,19 +456,17 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			// Dial target
 			return m.io.UDP(addr)
 		}
-		exitFunc := func(err error) {
-			// Log the event
-			m.eventLogger.Close(entry.ID, err)
-
-			// Remove the session from the map
+		exitFunc := func(err error, idle bool) {
+			// Release capacity before calling an external logger.
 			m.mutex.Lock()
 			if m.m[entry.ID] == entry {
 				delete(m.m, entry.ID)
 			}
 			m.mutex.Unlock()
+			m.eventLogger.Close(entry.ID, err)
 		}
 
-		entry = newUDPSessionEntry(msg.SessionID, m.io, dialFunc, exitFunc)
+		entry = newUDPSessionEntry(msg.SessionID, m.io, dialFunc, exitFunc, &m.workers)
 
 		// Insert the session into the map
 		m.m[msg.SessionID] = entry

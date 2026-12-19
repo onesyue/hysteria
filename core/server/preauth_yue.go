@@ -86,7 +86,11 @@ func (p *preAuthReceive) markAuthenticated(conn *quic.Conn) {
 	if p == nil || conn == nil {
 		return
 	}
-	p.state(conn).authenticated.Store(true)
+	// The auth request itself passed through allow. If the close notification
+	// already removed its entry, a late result must not recreate it.
+	if v, ok := p.conns.Load(conn); ok {
+		v.(*preAuthConn).authenticated.Store(true)
+	}
 }
 
 func (p *preAuthReceive) forget(conn *quic.Conn) {

@@ -84,6 +84,47 @@ func udpMsg(id uint32) *protocol.UDPMessage {
 	return &protocol.UDPMessage{SessionID: id, FragCount: 1, Addr: "example.com:53", Data: []byte("x")}
 }
 
+type idleCloseCallback struct {
+	idleTestEvents
+	onClose func(uint32)
+}
+
+func (e *idleCloseCallback) Close(id uint32, err error) {
+	e.idleTestEvents.Close(id, err)
+	if e.onClose != nil {
+		e.onClose(id)
+	}
+}
+
+// Both entries are idle when the scan starts. During the first close a new
+// datagram for each ID must be able to replace one and refresh the other.
+func TestUDPIdleScanReusesSlotAndPreservesRefresh(t *testing.T) {
+	events := &idleCloseCallback{}
+	sm := newUDPSessionManager(&idleTestIO{}, events, time.Minute, 2)
+	defer sm.cleanup(false)
+	fragment := func(id uint32) *protocol.UDPMessage {
+		msg := udpMsg(id)
+		msg.FragCount = 2
+		return msg
+	}
+	for _, id := range []uint32{1, 2} {
+		sm.feed(fragment(id))
+		sm.m[id].Last.Set(time.Now().Add(-2 * time.Minute))
+	}
+	events.onClose = func(id uint32) {
+		events.onClose = nil
+		if !sm.canAdmit(3) {
+			t.Error("closed session still occupies a slot during notification")
+		}
+		sm.feed(fragment(id))
+		sm.feed(fragment(3 - id))
+	}
+	sm.cleanup(true)
+	if sm.Count() != 2 || events.closedCount() != 1 || sm.canAdmit(3) {
+		t.Fatalf("stale idle scan lost a live session: sessions=%d closed=%d", sm.Count(), events.closedCount())
+	}
+}
+
 func TestUDPIdleCleanupRunsOnlyWhileSessionsExist(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
