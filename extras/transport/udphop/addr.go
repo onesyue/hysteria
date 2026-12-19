@@ -32,6 +32,12 @@ func (a *UDPHopAddr) String() string {
 
 // addrs returns a list of net.Addr's, one for each port.
 func (a *UDPHopAddr) addrs() ([]net.Addr, error) {
+	if a == nil {
+		return nil, fmt.Errorf("missing UDP hop address")
+	}
+	if len(a.Ports) == 0 {
+		return nil, InvalidPortError{a.PortStr}
+	}
 	var addrs []net.Addr
 	for _, port := range a.Ports {
 		addr := &net.UDPAddr{

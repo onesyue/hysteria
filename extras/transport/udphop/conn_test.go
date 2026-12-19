@@ -93,7 +93,7 @@ func TestRecvLoopTimeoutIsNotFatal(t *testing.T) {
 		}},
 	}
 
-	go u.recvLoop(conn)
+	go u.recvLoop(conn, u.closeChan)
 
 	first := <-u.recvQueue
 	require.Error(t, first.Err)
@@ -120,6 +120,7 @@ func TestHopReappliesStoredDeadlines(t *testing.T) {
 			return nil, errors.New("unexpected extra listen")
 		},
 		currentConn: firstConn,
+		currentStop: make(chan struct{}),
 		closeChan:   make(chan struct{}),
 		bufPool: sync.Pool{New: func() any {
 			return make([]byte, udpBufferSize)
@@ -178,4 +179,119 @@ func TestNextHopIntervalWithinRange(t *testing.T) {
 		require.GreaterOrEqual(t, d, 10*time.Second)
 		require.LessOrEqual(t, d, 30*time.Second)
 	}
+}
+
+func TestInvalidHopAddressDoesNotListen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		addr *UDPHopAddr
+	}{
+		{"empty ports", &UDPHopAddr{IP: net.IPv4(127, 0, 0, 1)}},
+		{"nil address", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := NewUDPHopPacketConn(tc.addr, HopIntervalConfig{}, func() (net.PacketConn, error) {
+				t.Fatal("opened a socket for an invalid destination")
+				return nil, nil
+			})
+			require.Error(t, err)
+			require.Nil(t, conn)
+		})
+	}
+}
+
+type signaledTimeout struct {
+	timeoutError
+	seen chan struct{}
+}
+
+func (e signaledTimeout) Timeout() bool {
+	close(e.seen)
+	return true
+}
+
+func TestFullQueueDoesNotStrandTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		retire bool
+	}{
+		{"close", false},
+		{"retire after two hops", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(chan struct{})
+			first := &stubPacketConn{readResults: []readResult{{err: signaledTimeout{seen: seen}}}}
+			u := &udpHopPacketConn{
+				currentConn:   first,
+				currentStop:   make(chan struct{}),
+				Addrs:         []net.Addr{&net.UDPAddr{Port: 1}},
+				ListenUDPFunc: func() (net.PacketConn, error) { return &stubPacketConn{}, nil },
+				closeChan:     make(chan struct{}),
+				recvQueue:     make(chan *udpPacket, 1),
+				bufPool:       sync.Pool{New: func() any { return make([]byte, udpBufferSize) }},
+			}
+			defer u.Close()
+			u.recvQueue <- &udpPacket{}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				u.recvLoop(first, u.currentStop)
+			}()
+			<-seen
+			if tc.retire {
+				u.hop(time.Second)
+				u.hop(time.Second)
+			} else {
+				require.NoError(t, u.Close())
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				<-u.recvQueue
+				<-done
+				t.Fatal("receive loop still waiting for queue space")
+			}
+		})
+	}
+}
+
+type blockedWriter struct {
+	stubPacketConn
+	started, closedCh chan struct{}
+	once              sync.Once
+}
+
+func (c *blockedWriter) WriteTo([]byte, net.Addr) (int, error) {
+	close(c.started)
+	<-c.closedCh
+	return 0, net.ErrClosed
+}
+
+func (c *blockedWriter) Close() error {
+	c.once.Do(func() { close(c.closedCh) })
+	return nil
+}
+
+func TestHopCloseUnblocksWrite(t *testing.T) {
+	sock := &blockedWriter{started: make(chan struct{}), closedCh: make(chan struct{})}
+	defer sock.Close()
+	conn, err := NewUDPHopPacketConn(&UDPHopAddr{IP: net.IPv4(127, 0, 0, 1), Ports: []uint16{1}}, HopIntervalConfig{}, func() (net.PacketConn, error) { return sock, nil })
+	require.NoError(t, err)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := conn.WriteTo([]byte("payload"), nil)
+		writeDone <- err
+	}()
+	<-sock.started
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- conn.Close() }()
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		_ = sock.Close()
+		<-closeDone
+		t.Fatal("wrapper Close could not interrupt WriteTo")
+	}
+	require.ErrorIs(t, <-writeDone, net.ErrClosed)
 }
