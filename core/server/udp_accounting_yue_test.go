@@ -26,12 +26,14 @@ import (
 
 type fakeUDPConn struct {
 	maxDatagram int
+	attempts    int
 	sent        [][]byte
 	sendErr     error
 	closed      bool
 }
 
 func (c *fakeUDPConn) SendDatagram(b []byte) error {
+	c.attempts++
 	if c.sendErr != nil {
 		return c.sendErr
 	}
@@ -247,4 +249,31 @@ func (c *receiveOnceUDPConn) ReceiveDatagram(context.Context) ([]byte, error) {
 	d := c.datagram
 	c.datagram = nil
 	return d, nil
+}
+
+func TestUDPInvalidFragmentLimit(t *testing.T) {
+	msg := msgOfSize(256)
+	header := int64(msg.HeaderSize())
+	for _, tc := range []struct {
+		name  string
+		limit int64
+	}{
+		{"negative", -1},
+		{"zero", 0},
+		{"header only", header},
+		{"count overflow", header + 1},
+		{"no reduction", int64(msg.Size())},
+		{"oversized", 1<<63 - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tooLarge := &quic.DatagramTooLargeError{MaxDatagramPayloadSize: tc.limit}
+			conn := &fakeUDPConn{sendErr: tooLarge}
+			logger := &countingTrafficLogger{allow: true}
+			msg := msgOfSize(256)
+			err := sendMessageAutoFrag(newAccountingIO(conn, logger), make([]byte, msg.Size()), msg)
+			if !errors.Is(err, tooLarge) || logger.calls != 0 || conn.attempts != 1 {
+				t.Fatalf("err=%v billed=%d attempts=%d", err, logger.calls, conn.attempts)
+			}
+		})
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
@@ -63,7 +64,8 @@ type clientImpl struct {
 	tr      *quic.Transport
 	conn    *quic.Conn
 
-	udpSM *udpSessionManager
+	udpSM     *udpSessionManager
+	closeOnce sync.Once
 }
 
 func (c *clientImpl) connect() (*HandshakeInfo, error) {
@@ -241,9 +243,14 @@ func (c *clientImpl) UDP() (HyUDPConn, error) {
 }
 
 func (c *clientImpl) Close() error {
-	_ = c.conn.CloseWithError(closeErrCodeOK, "")
-	_ = c.tr.Close()
-	_ = c.pktConn.Close()
+	c.closeOnce.Do(func() {
+		if c.udpSM != nil {
+			c.udpSM.closeCleanup()
+		}
+		_ = c.conn.CloseWithError(closeErrCodeOK, "")
+		_ = c.tr.Close()
+		_ = c.pktConn.Close()
+	})
 	return nil
 }
 
@@ -340,8 +347,7 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
 	msgN := msg.Serialize(buf)
 	if msgN < 0 {
-		// Message larger than buffer, silent drop
-		return nil
+		return coreErrs.ProtocolError{Message: "UDP message exceeds send buffer"}
 	}
 	return io.Conn.SendDatagram(buf[:msgN])
 }

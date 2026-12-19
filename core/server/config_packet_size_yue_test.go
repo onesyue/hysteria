@@ -38,9 +38,11 @@ func TestConfigInitialPacketSizeBounds(t *testing.T) {
 	require.NoError(t, cfgZero.fill())
 	require.Equal(t, uint16(0), cfgZero.QUICConfig.InitialPacketSize)
 
-	cfg1350 := base(1350)
-	require.NoError(t, cfg1350.fill())
-	require.Equal(t, uint16(1350), cfg1350.QUICConfig.InitialPacketSize)
+	for _, size := range []uint16{1200, 1350, 1452} {
+		cfg := base(size)
+		require.NoError(t, cfg.fill())
+		require.Equal(t, size, cfg.QUICConfig.InitialPacketSize)
+	}
 
 	cfgLow := base(1199)
 	require.Error(t, cfgLow.fill())

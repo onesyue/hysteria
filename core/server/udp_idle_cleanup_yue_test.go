@@ -2,10 +2,12 @@ package server
 
 import (
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"go.uber.org/goleak"
 
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
@@ -84,6 +86,47 @@ func udpMsg(id uint32) *protocol.UDPMessage {
 	return &protocol.UDPMessage{SessionID: id, FragCount: 1, Addr: "example.com:53", Data: []byte("x")}
 }
 
+type idleCloseCallback struct {
+	idleTestEvents
+	onClose func(uint32)
+}
+
+func (e *idleCloseCallback) Close(id uint32, err error) {
+	e.idleTestEvents.Close(id, err)
+	if e.onClose != nil {
+		e.onClose(id)
+	}
+}
+
+// Both entries are idle when the scan starts. During the first close a new
+// datagram for each ID must be able to replace one and refresh the other.
+func TestUDPIdleScanReusesSlotAndPreservesRefresh(t *testing.T) {
+	events := &idleCloseCallback{}
+	sm := newUDPSessionManager(&idleTestIO{}, events, time.Minute, 2)
+	defer sm.cleanup(false)
+	fragment := func(id uint32) *protocol.UDPMessage {
+		msg := udpMsg(id)
+		msg.FragCount = 2
+		return msg
+	}
+	for _, id := range []uint32{1, 2} {
+		sm.feed(fragment(id))
+		sm.m[id].Last.Set(time.Now().Add(-2 * time.Minute))
+	}
+	events.onClose = func(id uint32) {
+		events.onClose = nil
+		if !sm.canAdmit(3) {
+			t.Error("closed session still occupies a slot during notification")
+		}
+		sm.feed(fragment(id))
+		sm.feed(fragment(3 - id))
+	}
+	sm.cleanup(true)
+	if sm.Count() != 2 || events.closedCount() != 1 || sm.canAdmit(3) {
+		t.Fatalf("stale idle scan lost a live session: sessions=%d closed=%d", sm.Count(), events.closedCount())
+	}
+}
+
 func TestUDPIdleCleanupRunsOnlyWhileSessionsExist(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -155,4 +198,55 @@ func TestUDPIdleCleanupKeepsRunningForActiveSessions(t *testing.T) {
 	}
 	close(io.msgs)
 	<-done
+}
+
+func TestUDPNilLoggerConcurrentCleanup(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	sm := newUDPSessionManager(&idleTestIO{}, nil, time.Minute, 1)
+	sm.feed(udpMsg(1))
+	entry := sm.m[1]
+	entry.Last.Set(time.Now().Add(-2 * time.Minute))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { sm.cleanup(true) })
+		wg.Go(func() { sm.cleanup(false) })
+		wg.Go(func() { entry.CloseWithErr(nil) })
+	}
+	wg.Wait()
+	if n, err := entry.Feed(udpMsg(1)); n != 0 || err == nil || sm.Count() != 0 {
+		t.Fatalf("stale feed returned %d, %v with %d sessions", n, err, sm.Count())
+	}
+}
+
+func TestUDPReceiveLengthBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{"negative", -1},
+		{"zero", 0},
+		{"overflow", protocol.MaxUDPSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newMockUDPConn(t)
+			io := newMockUDPIO(t)
+			conn.EXPECT().ReadFrom(mock.Anything).Return(tc.n, "test:53", nil).Once()
+			if tc.n == 0 {
+				// Skip an empty datagram without closing a working socket.
+				conn.EXPECT().ReadFrom(mock.Anything).Return(1, "test:53", nil).Once()
+				conn.EXPECT().ReadFrom(mock.Anything).Return(0, "", net.ErrClosed).Once()
+				io.EXPECT().SendMessage(mock.Anything, mock.MatchedBy(func(m *protocol.UDPMessage) bool {
+					return len(m.Data) == 1
+				})).Return(nil).Once()
+			}
+			conn.EXPECT().Close().Return(nil).Once()
+			entry := newUDPSessionEntry(1, io, nil, func(err error, idle bool) {
+				if err == nil || idle {
+					t.Errorf("unexpected close: err=%v idle=%v", err, idle)
+				}
+			}, nil)
+			entry.conn = conn
+			entry.receiveLoop()
+		})
+	}
 }
