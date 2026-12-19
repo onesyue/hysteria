@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,19 +60,19 @@ func ParsePortUnion(s string) PortUnion {
 	return result.Normalize()
 }
 
-// Normalize normalizes a PortUnion.
-// No overlapping ranges, ranges are sorted from low to high.
+// Normalize returns sorted, non-overlapping ranges without modifying u.
 func (u PortUnion) Normalize() PortUnion {
 	if len(u) == 0 {
 		return u
 	}
+	u = slices.Clone(u)
 	sort.Slice(u, func(i, j int) bool {
 		if u[i].Start == u[j].Start {
 			return u[i].End < u[j].End
 		}
 		return u[i].Start < u[j].Start
 	})
-	normalized := PortUnion{u[0]}
+	normalized := u[:1]
 	for _, current := range u[1:] {
 		last := &normalized[len(normalized)-1]
 		if uint32(current.Start) <= uint32(last.End)+1 {

@@ -285,22 +285,29 @@ func TestRewrite(t *testing.T) {
 // after exactly n packets, with the address rewritten to want.
 func assertSniffUDP(t *testing.T, packets [][]byte, want string, n int) {
 	t.Helper()
-	sniffer := &Sniffer{}
+	sniffer := &DiagnosticSniffer{}
 	for i := 1; i <= n; i++ {
 		held := make([][]byte, i)
 		for j := range held {
 			held[j] = slices.Clone(packets[j])
 		}
 		reqAddr := "1.2.3.4:443"
+		original := reqAddr
 		done, err := sniffer.UDP(held, &reqAddr)
 		require.NoError(t, err)
 		if i < n {
+			require.Equal(t, Diagnostics{}, sniffer.Snapshot())
 			require.False(t, done, "done after %d packets", i)
 			require.Equal(t, "1.2.3.4:443", reqAddr)
 			continue
 		}
 		require.True(t, done, "not done after %d packets", i)
 		require.Equal(t, want, reqAddr)
+		outcome := Diagnostics{Misses: 1}
+		if want != original {
+			outcome = Diagnostics{Matches: 1}
+		}
+		require.Equal(t, outcome, sniffer.Snapshot())
 		for j := range held {
 			require.Equal(t, packets[j], held[j], "packet %d was modified", j)
 		}

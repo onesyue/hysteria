@@ -50,9 +50,13 @@ func serverName(hello []byte) string {
 		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_session_id
 		!s.ReadUint16LengthPrefixed(&skipped) || // cipher_suites
 		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_compression_methods
-		!s.ReadUint16LengthPrefixed(&exts) {
+		!s.ReadUint16LengthPrefixed(&exts) || !s.Empty() {
 		return ""
 	}
+	// Keep the first host name, but validate the rest of the vectors before
+	// using it. A truncated trailing field invalidates the ClientHello.
+	var host cryptobyte.String
+	var seenSNI bool
 	for !exts.Empty() {
 		var typ uint16
 		var ext, names cryptobyte.String
@@ -62,7 +66,7 @@ func serverName(hello []byte) string {
 		if typ != 0 { // server_name
 			continue
 		}
-		if !ext.ReadUint16LengthPrefixed(&names) {
+		if !ext.ReadUint16LengthPrefixed(&names) || !ext.Empty() {
 			return ""
 		}
 		for !names.Empty() {
@@ -71,11 +75,11 @@ func serverName(hello []byte) string {
 			if !names.ReadUint8(&nameType) || !names.ReadUint16LengthPrefixed(&name) {
 				return ""
 			}
-			if nameType == 0 { // host_name
-				return string(name)
+			if nameType == 0 && !seenSNI && host == nil { // host_name
+				host = name
 			}
 		}
-		return ""
+		seenSNI = true
 	}
-	return ""
+	return string(host)
 }

@@ -2,9 +2,11 @@ package sniff
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,8 @@ const (
 
 var _ server.RequestHook = (*Sniffer)(nil)
 
+var errInvalidInput = errors.New("嗅探参数无效")
+
 // Sniffer is a server core RequestHook that performs packet inspection and possibly
 // rewrites the request address based on what's in the protocol header.
 // This is mainly for inbounds that inherently cannot get domain information (e.g. TUN),
@@ -35,7 +39,7 @@ type Sniffer struct {
 
 func (h *Sniffer) Check(isUDP bool, reqAddr string) bool {
 	// @ means it's internal (e.g. speed test)
-	if strings.HasPrefix(reqAddr, "@") {
+	if h == nil || strings.HasPrefix(reqAddr, "@") {
 		return false
 	}
 	host, port, err := net.SplitHostPort(reqAddr)
@@ -47,7 +51,7 @@ func (h *Sniffer) Check(isUDP bool, reqAddr string) bool {
 		return false
 	}
 	portNum, err := strconv.Atoi(port)
-	if err != nil {
+	if err != nil || portNum < 0 || portNum > 65535 {
 		return false
 	}
 	if isUDP {
@@ -60,27 +64,47 @@ func (h *Sniffer) Check(isUDP bool, reqAddr string) bool {
 // TCP reads from the stream until it has an HTTP request header or a TLS ClientHello,
 // or can tell it's neither, and returns everything read.
 func (h *Sniffer) TCP(stream server.HyStream, reqAddr *string) ([]byte, error) {
+	return h.tcp(stream, reqAddr, nil)
+}
+
+func (h *Sniffer) tcp(stream server.HyStream, reqAddr *string, d *DiagnosticSniffer) ([]byte, error) {
+	v := reflect.ValueOf(stream)
+	if h == nil || reqAddr == nil || stream == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		d.record(false, errInvalidInput)
+		return nil, errInvalidInput
+	}
 	timeout := h.Timeout
 	if timeout == 0 {
 		timeout = sniffDefaultTimeout
 	}
 	if err := stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		d.record(false, err)
 		return nil, err
 	}
 	// Make sure to reset the deadline after sniffing
 	defer stream.SetReadDeadline(time.Time{})
 
 	rec := &recorder{r: io.LimitReader(stream, sniffMaxTCPBytes)}
-	rewrite(reqAddr, sniffStream(bufio.NewReader(rec)))
+	matched := rewrite(reqAddr, sniffStream(bufio.NewReader(rec)))
+	d.record(matched, rec.err)
 	return rec.buf, nil
 }
 
 // UDP looks for a QUIC ClientHello, which can span multiple packets.
 func (h *Sniffer) UDP(packets [][]byte, reqAddr *string) (bool, error) {
+	return h.udp(packets, reqAddr, nil)
+}
+
+func (h *Sniffer) udp(packets [][]byte, reqAddr *string, d *DiagnosticSniffer) (bool, error) {
+	if h == nil || reqAddr == nil {
+		d.record(false, errInvalidInput)
+		return true, errInvalidInput
+	}
 	var c quicCrypto
 	for i, p := range packets {
 		if !c.feed(p) && i == 0 {
 			// Not QUIC
+			d.record(false, nil)
 			return true, nil
 		}
 	}
@@ -88,7 +112,7 @@ func (h *Sniffer) UDP(packets [][]byte, reqAddr *string) (bool, error) {
 	if more && len(packets) < sniffMaxUDPPackets {
 		return false, nil
 	}
-	rewrite(reqAddr, serverName(hello))
+	d.record(rewrite(reqAddr, serverName(hello)), nil)
 	return true, nil
 }
 
@@ -126,17 +150,18 @@ func isHTTP(r *bufio.Reader) bool {
 	}
 }
 
-// rewrite replaces the host of reqAddr with a sniffed domain, keeping the port.
-func rewrite(reqAddr *string, host string) {
+// rewrite reports whether it applied a sniffed domain, keeping the port.
+func rewrite(reqAddr *string, host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		// HTTP Host can have a port
 		host = h
 	}
 	_, port, err := net.SplitHostPort(*reqAddr)
 	if err != nil || !isDomain(host) {
-		return
+		return false
 	}
 	*reqAddr = net.JoinHostPort(host, port)
+	return true
 }
 
 func isDomain(s string) bool {
@@ -155,10 +180,12 @@ func isDomain(s string) bool {
 type recorder struct {
 	r   io.Reader
 	buf []byte
+	err error
 }
 
 func (r *recorder) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.buf = append(r.buf, p[:n]...)
+	r.err = err
 	return n, err
 }

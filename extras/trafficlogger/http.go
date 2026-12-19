@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,12 +37,13 @@ func NewTrafficStatsServer(secret string) TrafficStatsServer {
 }
 
 type trafficStatsServerImpl struct {
-	Mutex     sync.RWMutex
-	StatsMap  map[string]*trafficStatsEntry
-	OnlineMap map[string]int
-	StreamMap map[server.HyStream]*server.StreamStats
-	KickMap   map[string]struct{}
-	Secret    string
+	Mutex       sync.RWMutex
+	StatsMap    map[string]*trafficStatsEntry
+	OnlineMap   map[string]int
+	StreamMap   map[server.HyStream]*server.StreamStats
+	KickMap     map[string]struct{}
+	Secret      string
+	diagnostics Diagnostics // protected by Mutex, independent of traffic clears
 }
 
 type trafficStatsEntry struct {
@@ -66,6 +68,9 @@ func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) 
 	}
 	entry.Tx += tx
 	entry.Rx += rx
+	if entry.Tx < tx || entry.Rx < rx {
+		s.diagnostics.TrafficOverflows++
+	}
 
 	return true
 }
@@ -77,6 +82,8 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 
 	if online {
 		s.OnlineMap[id]++
+	} else if s.OnlineMap[id] == 0 {
+		s.diagnostics.UnmatchedOffline++
 	} else {
 		s.OnlineMap[id]--
 		if s.OnlineMap[id] <= 0 {
@@ -85,10 +92,23 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 	}
 }
 
+// A HyStream interface may contain a typed nil or an unhashable value.
+func validStreamKey(stream server.HyStream) bool {
+	v := reflect.ValueOf(stream)
+	return v.IsValid() && v.Comparable() && !(v.Kind() == reflect.Pointer && v.IsNil())
+}
+
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
+	if stats == nil || !validStreamKey(stream) {
+		s.diagnostics.InvalidTraces++
+		return
+	}
+	if _, exists := s.StreamMap[stream]; exists {
+		s.diagnostics.DuplicateTraces++
+	}
 	s.StreamMap[stream] = stats
 }
 
@@ -96,6 +116,14 @@ func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
+	if !validStreamKey(stream) {
+		s.diagnostics.InvalidUntraces++
+		return
+	}
+	if _, exists := s.StreamMap[stream]; !exists {
+		s.diagnostics.UnmatchedUntraces++
+		return
+	}
 	delete(s.StreamMap, stream)
 }
 
@@ -151,9 +179,8 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
 	s.Mutex.RLock()
-	defer s.Mutex.RUnlock()
-
 	jb, err := json.Marshal(s.OnlineMap)
+	s.Mutex.RUnlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

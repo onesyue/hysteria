@@ -3,6 +3,7 @@ package utils
 import (
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -146,5 +147,29 @@ func TestPortUnion_Ports(t *testing.T) {
 				t.Errorf("PortUnion.Ports() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPortUnionNormalizeShared(t *testing.T) {
+	u := PortUnion{{65535, 65535}, {2, 3}, {1, 2}, {65534, 65534}}
+	before := slices.Clone(u)
+	want := PortUnion{{1, 3}, {65534, 65535}}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			normalized := u.Normalize()
+			if !slices.Equal(normalized, want) || !u.Contains(65535) {
+				t.Error("invalid shared ranges")
+				return
+			}
+			normalized[0].End = 0
+		})
+	}
+	wg.Wait()
+	if !slices.Equal(u, before) {
+		t.Fatal("Normalize modified the original ranges")
+	}
+	if PortUnion(nil).Normalize() != nil {
+		t.Fatal("nil ranges changed")
 	}
 }
