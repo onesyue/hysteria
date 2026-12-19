@@ -10,6 +10,13 @@ import (
 	"testing"
 )
 
+func TestStartWithoutAddresses(t *testing.T) {
+	inst, err := Start(Config{Enabled: true, Path: "/missing/mimic"}, RoleClient, nil, nil, nil)
+	if inst != nil || err == nil || err.Error() != "mimic needs at least one address to filter" {
+		t.Fatalf("Start returned (%v, %v), want nil and a missing-address error", inst, err)
+	}
+}
+
 func TestFiltersFor(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -85,6 +92,16 @@ func TestFiltersFor(t *testing.T) {
 				{IP: net.ParseIP("192.0.2.1"), Port: 58000},
 			},
 			want: []string{"remote=192.0.2.1:58000"},
+		},
+		{
+			name: "client keeps distinct ports on the same IPv4 address",
+			role: RoleClient,
+			addrs: []*net.UDPAddr{
+				{IP: net.IP{192, 0, 2, 1}, Port: 1},
+				{IP: net.ParseIP("::ffff:192.0.2.1"), Port: 1},
+				{IP: net.ParseIP("192.0.2.1"), Port: 65535},
+			},
+			want: []string{"remote=192.0.2.1:1", "remote=192.0.2.1:65535"},
 		},
 	}
 
