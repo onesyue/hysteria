@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -181,17 +182,28 @@ func TestSnifferTCP(t *testing.T) {
 }
 
 func TestSnifferTCPTimeout(t *testing.T) {
-	stream, client := newPipeStream()
-	defer client.Close()
-	go client.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n"))
+	synctest.Test(t, func(t *testing.T) {
+		stream, client := newPipeStream()
+		defer client.Close()
+		const partial = "GET / HTTP/1.1\r\nHost: partial.test\r\n"
+		go client.Write([]byte(partial))
 
-	reqAddr := "66.66.66.66:80"
-	start := time.Now()
-	putback, err := (&Sniffer{Timeout: 500 * time.Millisecond}).TCP(stream, &reqAddr)
-	assert.NoError(t, err)
-	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.Equal(t, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n"), putback)
-	assert.Equal(t, "66.66.66.66:80", reqAddr)
+		reqAddr := "original.test:80"
+		want := Snapshot()
+		start := time.Now()
+		putback, err := (&Sniffer{Timeout: 500 * time.Millisecond}).TCP(stream, &reqAddr)
+		require.NoError(t, err)
+		require.Equal(t, 500*time.Millisecond, time.Since(start))
+		require.Equal(t, partial, string(putback))
+		require.Equal(t, "original.test:80", reqAddr)
+		want.Timeouts++
+		require.Equal(t, want, Snapshot())
+
+		// A stale deadline would break the first read following inspection.
+		go client.Write([]byte("x"))
+		_, err = io.ReadFull(stream, make([]byte, 1))
+		require.NoError(t, err)
+	})
 }
 
 func TestSnifferTCPMaxBytes(t *testing.T) {
@@ -201,7 +213,10 @@ func TestSnifferTCPMaxBytes(t *testing.T) {
 	go client.Write(data)
 
 	reqAddr := "66.66.66.66:80"
+	want := Snapshot()
 	putback, err := (&Sniffer{Timeout: 3 * time.Second}).TCP(stream, &reqAddr)
+	want.Limited++
+	require.Equal(t, want, Snapshot())
 	assert.NoError(t, err)
 	assert.Equal(t, data[:sniffMaxTCPBytes], putback)
 	assert.Equal(t, "66.66.66.66:80", reqAddr)
