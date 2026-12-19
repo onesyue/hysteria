@@ -5,6 +5,7 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -313,10 +314,18 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
 		h.authMutex.Lock()
-		defer h.authMutex.Unlock()
+		// Keep the entire authentication decision atomic, but never let a
+		// slow masquerade backend block the unauthenticated timeout.
+		masquerade := false
+		defer func() {
+			h.authMutex.Unlock()
+			if masquerade {
+				h.masqHandler(w, r)
+			}
+		}()
 		if h.authExpired {
 			// AuthTimeout already closed this connection (yue fork).
-			h.masqHandler(w, r)
+			masquerade = true
 			return
 		}
 		if h.authenticated {
@@ -341,7 +350,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if !accepted {
 					// Authorization changed between Authenticate and registration.
 					// Never publish a successful response for that stale result.
-					h.masqHandler(w, r)
+					masquerade = true
 					return
 				}
 			}
@@ -409,7 +418,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// Auth failed, pretend to be a normal HTTP server
-			h.masqHandler(w, r)
+			masquerade = true
 		}
 	} else {
 		// Not an auth request, pretend to be a normal HTTP server
@@ -505,7 +514,10 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 			if streamStats != nil {
 				streamStats.State.Store(StreamStateHooking)
 			}
-			_ = protocol.WriteTCPResponse(stream, true, "RequestHook enabled")
+			if err := protocol.WriteTCPResponse(stream, true, "RequestHook enabled"); err != nil {
+				_ = stream.Close()
+				return
+			}
 			putback, err = h.config.RequestHook.TCP(stream, &reqAddr)
 			if err != nil {
 				_ = stream.Close()
@@ -540,31 +552,40 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 		}
 		return
 	}
+	// Both copy directions can be blocked on the outbound socket, as can
+	// the initial hook write. Stream cancellation must interrupt that I/O.
+	closeTarget := sync.OnceFunc(func() { _ = tConn.Close() })
+	stopClose := context.AfterFunc(stream.Context(), closeTarget)
 	if !hooked {
-		_ = protocol.WriteTCPResponse(stream, true, "Connected")
+		err = protocol.WriteTCPResponse(stream, true, "Connected")
 	}
-	if streamStats != nil {
+	if err == nil && streamStats != nil {
 		streamStats.State.Store(StreamStateEstablished)
 	}
-	// Put back the data if the hook requested
+	// Never proxy subsequent bytes after a truncated request prefix.
 	if len(putback) > 0 {
-		n, _ := tConn.Write(putback)
+		var n int
+		n, err = tConn.Write(putback)
 		if streamStats != nil {
 			streamStats.Tx.Add(uint64(n))
 		}
+		if err == nil && n != len(putback) {
+			err = io.ErrShortWrite
+		}
 	}
-	// Start proxying
-	if trafficLogger != nil {
-		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
-	} else {
-		// Use the fast path if no traffic logger is set
-		err = copyTwoWay(stream, tConn)
+	if err == nil {
+		if trafficLogger != nil {
+			err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
+		} else {
+			err = copyTwoWay(stream, tConn)
+		}
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
 	}
 	// Cleanup
-	_ = tConn.Close()
+	stopClose()
+	closeTarget()
 	_ = stream.Close()
 	// Disconnect the client if TrafficLogger requested
 	if err == errDisconnect && h.conn != nil {

@@ -134,3 +134,54 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 		})
 	}
 }
+
+// A rejected login may reach a slow HTTP backend. It must not keep the
+// connection alive by blocking the authentication timeout decision.
+func TestAuthTimeoutDuringRejectedRequest(t *testing.T) {
+	cert, err := tls.LoadX509KeyPair("../internal/integration_tests/test.crt", "../internal/integration_tests/test.key")
+	require.NoError(t, err)
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv, err := NewServer(&Config{
+		Conn:          udp,
+		TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
+		Authenticator: noopAuthenticator{},
+		AuthTimeout:   time.Second,
+		MasqHandler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(entered)
+			<-release
+		}),
+	})
+	require.NoError(t, err)
+	defer srv.Close()
+	defer close(release)
+	go srv.Serve()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, udp.LocalAddr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	defer conn.CloseWithError(0, "")
+	tr := &http3.Transport{EnableDatagrams: true}
+	httpClient := tr.NewClientConn(conn)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := httpClient.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	expectTrafficSignal(t, entered, "rejected request in masquerade handler")
+	select {
+	case <-conn.Context().Done():
+		expectTrafficSignal(t, done, "rejected request shutdown")
+	case <-ctx.Done():
+		t.Fatal("masquerade handler blocked the authentication timeout")
+	}
+}
