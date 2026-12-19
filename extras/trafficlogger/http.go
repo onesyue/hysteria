@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -47,6 +49,17 @@ type trafficStatsServerImpl struct {
 type trafficStatsEntry struct {
 	Tx uint64 `json:"tx"`
 	Rx uint64 `json:"rx"`
+
+	overflow bool
+}
+
+// Saturate each direction independently. An exact maximum is not an overflow.
+func (e *trafficStatsEntry) add(tx, rx uint64) {
+	dtx := min(tx, math.MaxUint64-e.Tx)
+	drx := min(rx, math.MaxUint64-e.Rx)
+	e.Tx += dtx
+	e.Rx += drx
+	e.overflow = e.overflow || dtx != tx || drx != rx
 }
 
 func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) {
@@ -64,8 +77,7 @@ func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) 
 		entry = &trafficStatsEntry{}
 		s.StatsMap[id] = entry
 	}
-	entry.Tx += tx
-	entry.Rx += rx
+	entry.add(tx, rx)
 
 	return true
 }
@@ -75,13 +87,15 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
+	n := s.OnlineMap[id]
 	if online {
-		s.OnlineMap[id]++
-	} else {
-		s.OnlineMap[id]--
-		if s.OnlineMap[id] <= 0 {
-			delete(s.OnlineMap, id)
+		if n < math.MaxInt {
+			s.OnlineMap[id] = n + 1
 		}
+	} else if n > 1 {
+		s.OnlineMap[id] = n - 1
+	} else {
+		delete(s.OnlineMap, id)
 	}
 }
 
@@ -133,9 +147,11 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 	var err error
 	if bClear {
 		s.Mutex.Lock()
-		jb, err = json.Marshal(s.StatsMap)
+		// Writers only access entries under Mutex. The detached map is now private.
+		stats := s.StatsMap
 		s.StatsMap = make(map[string]*trafficStatsEntry)
 		s.Mutex.Unlock()
+		jb, err = json.Marshal(stats)
 	} else {
 		s.Mutex.RLock()
 		jb, err = json.Marshal(s.StatsMap)
@@ -151,9 +167,8 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
 	s.Mutex.RLock()
-	defer s.Mutex.RUnlock()
-
 	jb, err := json.Marshal(s.OnlineMap)
+	s.Mutex.RUnlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -283,15 +298,17 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 }
 
 func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
-	var ids []string
-	err := json.NewDecoder(r.Body).Decode(&ids)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	// Decode null separately from an empty string and validate the entire batch
+	// before scheduling any disconnects.
+	var ids []*string
+	dec := json.NewDecoder(r.Body)
+	if dec.Decode(&ids) != nil || ids == nil || slices.Contains(ids, nil) || dec.Decode(&struct{}{}) != io.EOF {
+		http.Error(w, "请求体必须是一个字符串数组", http.StatusBadRequest)
 		return
 	}
 	s.Mutex.Lock()
 	for _, id := range ids {
-		s.KickMap[id] = struct{}{}
+		s.KickMap[*id] = struct{}{}
 	}
 	s.Mutex.Unlock()
 
