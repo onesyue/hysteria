@@ -11,6 +11,7 @@ func TestWrappedErrors(t *testing.T) {
 	cause := errors.New("refused")
 	wrapped := fmt.Errorf("dial: %w", cause)
 	var absent *ConnectError
+	joined := errors.Join(cause, absent)
 	for _, tt := range []struct {
 		name    string
 		err     error
@@ -21,6 +22,8 @@ func TestWrappedErrors(t *testing.T) {
 		{"empty closed", ClosedError{}, "connection closed", nil},
 		{"typed nil connect", ConnectError{Err: absent}, "connect error", nil},
 		{"typed nil closed", ClosedError{Err: absent}, "connection closed", nil},
+		{"joined typed nil connect", ConnectError{Err: joined}, "connect error", joined},
+		{"joined typed nil closed", ClosedError{Err: joined}, "connection closed", joined},
 		{"connect", ConnectError{Err: wrapped}, "connect error: dial: refused", wrapped},
 		{"closed", ClosedError{Err: wrapped}, "connection closed: dial: refused", wrapped},
 	} {

@@ -15,6 +15,20 @@ func nonNil(err error) error {
 	return err
 }
 
+func formatCause(prefix string, cause error) (message string) {
+	if cause == nil {
+		return prefix
+	}
+	// A wrapper such as errors.Join can still call Error on a typed nil.
+	// Keep the outer message without replacing the original cause in Unwrap.
+	defer func() {
+		if recover() != nil {
+			message = prefix
+		}
+	}()
+	return prefix + ": " + cause.Error()
+}
+
 // ConfigError is returned when a configuration field is invalid.
 type ConfigError struct {
 	Field  string
@@ -31,10 +45,7 @@ type ConnectError struct {
 }
 
 func (c ConnectError) Error() string {
-	if err := c.Unwrap(); err != nil {
-		return "connect error: " + err.Error()
-	}
-	return "connect error"
+	return formatCause("connect error", c.Unwrap())
 }
 
 func (c ConnectError) Unwrap() error {
@@ -66,10 +77,7 @@ type ClosedError struct {
 }
 
 func (c ClosedError) Error() string {
-	if err := c.Unwrap(); err != nil {
-		return "connection closed: " + err.Error()
-	}
-	return "connection closed"
+	return formatCause("connection closed", c.Unwrap())
 }
 
 func (c ClosedError) Unwrap() error {

@@ -14,15 +14,17 @@ func socketBuffers(fd uintptr) (int, int, error) {
 
 // GetsockoptInt takes an int on Unix and a syscall.Handle on Windows.
 func readBuffers[FD ~int | ~uintptr](fd uintptr, get func(FD, int, int) (int, error)) (int, int, error) {
-	receive, rerr := get(FD(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
-	if rerr != nil {
-		receive = 0
-		rerr = fmt.Errorf("get SO_RCVBUF: %w", rerr)
+	read := func(opt int, name string) (int, error) {
+		size, err := get(FD(fd), syscall.SOL_SOCKET, opt)
+		if err != nil {
+			return 0, fmt.Errorf("get %s: %w", name, err)
+		}
+		if size <= 0 {
+			return 0, fmt.Errorf("get %s: invalid buffer size %d", name, size)
+		}
+		return size, nil
 	}
-	send, serr := get(FD(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
-	if serr != nil {
-		send = 0
-		serr = fmt.Errorf("get SO_SNDBUF: %w", serr)
-	}
+	receive, rerr := read(syscall.SO_RCVBUF, "SO_RCVBUF")
+	send, serr := read(syscall.SO_SNDBUF, "SO_SNDBUF")
 	return receive, send, errors.Join(rerr, serr)
 }

@@ -4,6 +4,7 @@ package correctnet
 
 import (
 	"errors"
+	"math"
 	"syscall"
 	"testing"
 )
@@ -40,6 +41,33 @@ func TestReadBuffers(t *testing.T) {
 			if receive != tt.receive || send != tt.send ||
 				errors.Is(err, receiveErr) != (tt.rerr != nil) || errors.Is(err, sendErr) != (tt.serr != nil) {
 				t.Errorf("readBuffers = %d, %d, %v", receive, send, err)
+			}
+		})
+	}
+}
+
+func TestBufferSizeBounds(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name          string
+		receive, send int
+		wantR, wantS  int
+	}{
+		{"zero receive", 0, 1, 0, 1},
+		{"negative send", 1, -1, 1, 0},
+		{"both invalid", math.MinInt, 0, 0, 0},
+		{"positive limits", math.MaxInt, 1, math.MaxInt, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, s, err := readBuffers(0, func(_ uintptr, _, opt int) (int, error) {
+				if opt == syscall.SO_RCVBUF {
+					return tt.receive, nil
+				}
+				return tt.send, nil
+			})
+			wantErr := tt.receive <= 0 || tt.send <= 0
+			if r != tt.wantR || s != tt.wantS || (err != nil) != wantErr {
+				t.Errorf("readBuffers = %d, %d, %v", r, s, err)
 			}
 		})
 	}
