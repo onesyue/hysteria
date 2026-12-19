@@ -2,8 +2,18 @@ package errors
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 )
+
+// A nil pointer stored in an error interface is non-nil. Calling a value
+// receiver through such a pointer panics before the method is entered.
+func nonNil(err error) error {
+	if v := reflect.ValueOf(err); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	return err
+}
 
 // ConfigError is returned when a configuration field is invalid.
 type ConfigError struct {
@@ -21,11 +31,14 @@ type ConnectError struct {
 }
 
 func (c ConnectError) Error() string {
-	return "connect error: " + c.Err.Error()
+	if err := c.Unwrap(); err != nil {
+		return "connect error: " + err.Error()
+	}
+	return "connect error"
 }
 
 func (c ConnectError) Unwrap() error {
-	return c.Err
+	return nonNil(c.Err)
 }
 
 // AuthError is returned when the client fails to authenticate with the server.
@@ -53,15 +66,14 @@ type ClosedError struct {
 }
 
 func (c ClosedError) Error() string {
-	if c.Err == nil {
-		return "connection closed"
-	} else {
-		return "connection closed: " + c.Err.Error()
+	if err := c.Unwrap(); err != nil {
+		return "connection closed: " + err.Error()
 	}
+	return "connection closed"
 }
 
 func (c ClosedError) Unwrap() error {
-	return c.Err
+	return nonNil(c.Err)
 }
 
 // ProtocolError is returned when the server/client runs into an unexpected

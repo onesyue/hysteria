@@ -44,7 +44,11 @@ func Listen(network, address string) (net.Listener, error) {
 		if err != nil {
 			return nil, err
 		}
-		return ListenTCP(network, tcpAddr)
+		conn, err := ListenTCP(network, tcpAddr)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	}
 	return net.Listen(network, address)
 }
@@ -62,7 +66,11 @@ func ListenPacket(network, address string) (listener net.PacketConn, err error) 
 		if err != nil {
 			return nil, err
 		}
-		return ListenUDP(network, udpAddr)
+		conn, err := ListenUDP(network, udpAddr)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	}
 	if strings.HasPrefix(network, "ip:") {
 		proto := network[3:]
@@ -70,7 +78,11 @@ func ListenPacket(network, address string) (listener net.PacketConn, err error) 
 		if err != nil {
 			return nil, err
 		}
-		return net.ListenIP(ipAddrNetwork(ipAddr)+":"+proto, ipAddr)
+		conn, err := net.ListenIP(ipAddrNetwork(ipAddr)+":"+proto, ipAddr)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	}
 	return net.ListenPacket(network, address)
 }
