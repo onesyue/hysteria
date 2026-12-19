@@ -56,16 +56,10 @@ func runSpeedtestCmd(cmd *cobra.Command, args []string) {
 }
 
 func runSpeedtest(v *viper.Viper, sizeBased bool) {
-	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read client config", zap.Error(err))
-	}
-	var config clientConfig
-	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse client config", zap.Error(err))
-	}
+	config := readDiagnosticConfig(v)
 	hyConfig, err := config.Config()
 	if err != nil {
-		logger.Fatal("failed to load client config", zap.Error(err))
+		logger.Fatal("加载客户端配置失败", zap.Error(diagnosticConfigError(err)))
 	}
 
 	mimicInst := config.startMimic()
@@ -121,22 +115,16 @@ func runSingleTest(c client.Client, sizeBased, download bool) {
 	defer conn.Close()
 
 	sc := &speedtest.Client{Conn: conn}
-	var currentTotal uint64
-	var elapsed time.Duration
+	var total speedtestStats
 	dur := testDuration
 	if sizeBased {
 		dur = 0
 	}
 	cb := func(d time.Duration, b uint64, done bool) {
 		if !done {
-			currentTotal += b
-			elapsed += d
-			var progress float64
-			if sizeBased {
-				progress = float64(currentTotal) / float64(dataSize) * 100
-			} else {
-				progress = float64(elapsed) / float64(testDuration) * 100
-			}
+			total.Bytes += b
+			total.Elapsed += d
+			progress := total.progress(sizeBased, dataSize, testDuration)
 			logger.Info(name+"ing",
 				zap.Uint64("bytes", b),
 				zap.String("progress", fmt.Sprintf("%.2f%%", progress)),
@@ -158,8 +146,31 @@ func runSingleTest(c client.Client, sizeBased, download bool) {
 	logger.Info(name + " test complete")
 }
 
+type speedtestStats struct {
+	Bytes   uint64
+	Elapsed time.Duration
+}
+
+func (s speedtestStats) bytesPerSecond() float64 {
+	if s.Elapsed <= 0 {
+		return 0
+	}
+	return float64(s.Bytes) / s.Elapsed.Seconds()
+}
+
+func (s speedtestStats) progress(sizeBased bool, size uint32, duration time.Duration) float64 {
+	current, target := float64(s.Elapsed), float64(duration)
+	if sizeBased {
+		current, target = float64(s.Bytes), float64(size)
+	}
+	if target <= 0 || current <= 0 {
+		return 0
+	}
+	return min(current/target*100, 100)
+}
+
 func formatSpeed(bytes uint64, duration time.Duration, useBytes bool) string {
-	speed := float64(bytes) / duration.Seconds()
+	speed := (speedtestStats{Bytes: bytes, Elapsed: duration}).bytesPerSecond()
 	var units []string
 	if useBytes {
 		units = []string{"B/s", "KB/s", "MB/s", "GB/s"}
