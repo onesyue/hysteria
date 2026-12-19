@@ -48,14 +48,19 @@ func NormalizeBBRProfile(profile string) (string, error) {
 // Registering a factory lets the migration rebuild BBR in its initial state,
 // which is what RFC 9000 section 9.4 actually asks for.
 func UseBBR(conn *quic.Conn, profile bbr.Profile) {
+	UseBBRWithDiagnostics(conn, profile, nil)
+}
+
+// UseBBRWithDiagnostics optionally observes send decisions across path changes.
+func UseBBRWithDiagnostics(conn *quic.Conn, profile bbr.Profile, d *Diagnostics) {
 	conn.SetCongestionControlFactory(func(initialPacketSize congestion.ByteCount) congestion.CongestionControl {
 		// Re-read the remote address on every build: after a migration it is the
 		// new path's, and it is what the address-based size guess is derived from.
-		return bbr.NewBbrSender(
+		return d.wrap(bbr.NewBbrSender(
 			bbr.DefaultClock{},
 			seedPacketSize(initialPacketSize, bbr.GetInitialPacketSize(conn.RemoteAddr())),
 			profile,
-		)
+		))
 	})
 }
 
@@ -78,10 +83,15 @@ func seedPacketSize(quicSize, byAddr congestion.ByteCount) congestion.ByteCount 
 // migration must not be able to quietly replace the operator's choice of
 // congestion control with the QUIC stack's built-in sender.
 func UseBrutal(conn *quic.Conn, tx uint64, disableLossCompensation bool) {
+	UseBrutalWithDiagnostics(conn, tx, disableLossCompensation, nil)
+}
+
+// UseBrutalWithDiagnostics optionally observes send decisions across path changes.
+func UseBrutalWithDiagnostics(conn *quic.Conn, tx uint64, disableLossCompensation bool, d *Diagnostics) {
 	conn.SetCongestionControlFactory(func(congestion.ByteCount) congestion.CongestionControl {
 		// Brutal is a fixed-rate sender: it seeds its own datagram size and the
 		// path's initial size tells it nothing it can use.
-		return brutal.NewBrutalSender(tx, disableLossCompensation)
+		return d.wrap(brutal.NewBrutalSender(tx, disableLossCompensation))
 	})
 }
 

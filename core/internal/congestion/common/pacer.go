@@ -1,6 +1,7 @@
 package common
 
 import (
+	"math"
 	"time"
 
 	"github.com/apernet/quic-go/congestion"
@@ -17,6 +18,7 @@ type Pacer struct {
 	budgetAtLastSent congestion.ByteCount
 	maxDatagramSize  congestion.ByteCount
 	lastSentTime     monotime.Time
+	sent             bool
 	getBandwidth     func() congestion.ByteCount // in bytes/s
 }
 
@@ -30,51 +32,60 @@ func NewPacer(getBandwidth func() congestion.ByteCount) *Pacer {
 }
 
 func (p *Pacer) SentPacket(sendTime monotime.Time, size congestion.ByteCount) {
-	budget := p.Budget(sendTime)
-	if size > budget {
-		p.budgetAtLastSent = 0
-	} else {
-		p.budgetAtLastSent = budget - size
+	if size <= 0 {
+		return
 	}
+	if p.sent && sendTime < p.lastSentTime {
+		sendTime = p.lastSentTime
+	}
+	p.budgetAtLastSent = max(0, p.Budget(sendTime)-size)
 	p.lastSentTime = sendTime
+	p.sent = true
 }
 
 func (p *Pacer) Budget(now monotime.Time) congestion.ByteCount {
-	if p.lastSentTime.IsZero() {
-		return p.maxBurstSize()
+	rate := p.getBandwidth()
+	if rate <= 0 {
+		return 0
 	}
-	budget := p.budgetAtLastSent + (p.getBandwidth()*congestion.ByteCount(now.Sub(p.lastSentTime).Nanoseconds()))/1e9
-	if budget < 0 { // protect against overflows
-		budget = congestion.ByteCount(1<<62 - 1)
+	const burstDelay = maxBurstPacingDelayMultiplier * congestion.MinPacingDelay
+	burst := max(maxBurstPackets*p.maxDatagramSize,
+		congestion.ByteCount(MulDiv(uint64(rate), uint64(burstDelay), uint64(time.Second))))
+	if !p.sent {
+		return burst
 	}
-	return min(p.maxBurstSize(), budget)
-}
-
-func (p *Pacer) maxBurstSize() congestion.ByteCount {
-	return max(
-		congestion.ByteCount((maxBurstPacingDelayMultiplier*congestion.MinPacingDelay).Nanoseconds())*p.getBandwidth()/1e9,
-		maxBurstPackets*p.maxDatagramSize,
-	)
+	if now <= p.lastSentTime || p.budgetAtLastSent >= burst {
+		return min(burst, p.budgetAtLastSent)
+	}
+	// Limit the refill before adding it, even after a long idle period.
+	elapsed := uint64(now) - uint64(p.lastSentTime)
+	refill := MulDiv(uint64(rate), elapsed, uint64(time.Second))
+	return p.budgetAtLastSent + congestion.ByteCount(min(refill, uint64(burst-p.budgetAtLastSent)))
 }
 
 // TimeUntilSend returns when the next packet should be sent.
 // It returns the zero value if a packet can be sent immediately.
 func (p *Pacer) TimeUntilSend() monotime.Time {
-	if p.budgetAtLastSent >= p.maxDatagramSize {
+	bw := p.getBandwidth()
+	if bw <= 0 {
+		// No positive rate means no finite refill deadline.
+		return math.MaxInt64
+	}
+	if !p.sent || p.budgetAtLastSent >= p.maxDatagramSize {
 		return 0
 	}
-	diff := 1e9 * uint64(p.maxDatagramSize-p.budgetAtLastSent)
-	bw := uint64(p.getBandwidth())
-	// We might need to round up this value.
-	// Otherwise, we might have a budget (slightly) smaller than the datagram size when the timer expires.
-	d := diff / bw
-	// this is effectively a math.Ceil, but using only integer math
-	if diff%bw > 0 {
-		d++
+	// The deficit is at most one UDP datagram. Round up so the entire
+	// datagram fits when the timer fires.
+	diff := int64(p.maxDatagramSize-p.budgetAtLastSent) * int64(time.Second)
+	delay := max(congestion.MinPacingDelay, time.Duration(1+(diff-1)/int64(bw)))
+	if p.lastSentTime > math.MaxInt64-monotime.Time(delay) {
+		return math.MaxInt64
 	}
-	return p.lastSentTime.Add(max(congestion.MinPacingDelay, time.Duration(d)*time.Nanosecond))
+	return p.lastSentTime.Add(delay)
 }
 
 func (p *Pacer) SetMaxDatagramSize(s congestion.ByteCount) {
-	p.maxDatagramSize = s
+	if ValidDatagramSize(s) {
+		p.maxDatagramSize = s
+	}
 }

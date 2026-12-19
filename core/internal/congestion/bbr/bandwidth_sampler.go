@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/apernet/hysteria/core/v2/internal/congestion/common"
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 )
@@ -186,7 +187,7 @@ func (m *maxAckHeightTracker) Update(
 	expectedBytesAcked := bytesFromBandwidthAndTimeDelta(bandwidthEstimate, aggregationDelta)
 	// Reset the current aggregation epoch as soon as the ack arrival rate is less
 	// than or equal to the max bandwidth.
-	if m.aggregationEpochBytes <= congestion.ByteCount(m.ackAggregationBandwidthThreshold*float64(expectedBytesAcked)) {
+	if m.aggregationEpochBytes <= common.ByteCount(m.ackAggregationBandwidthThreshold*float64(expectedBytesAcked)) {
 		// Reset to start measuring a new aggregation epoch.
 		m.aggregationEpochBytes = bytesAcked
 		m.aggregationEpochStartTime = ackTime
@@ -631,7 +632,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 
 		lastAckedPacketSendState = sample.stateAtSend
 
-		if sample.rtt != 0 {
+		if sample.rtt > 0 {
 			eventSample.sampleRtt = min(eventSample.sampleRtt, sample.rtt)
 		}
 		if sample.bandwidth > eventSample.sampleMaxBandwidth {
@@ -868,10 +869,17 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	if delta <= 0 {
+		return 0
+	}
+	n := common.MulDiv(uint64(bandwidth), uint64(delta), uint64(time.Second)*8)
+	return congestion.ByteCount(min(n, math.MaxInt64))
 }
 
 func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {
-	return time.Duration(bytes*8) * time.Second / time.Duration(bandwidth)
+	if bytes <= 0 || bandwidth == 0 {
+		return 0
+	}
+	ns := common.MulDiv(uint64(bytes), uint64(time.Second)*8, uint64(bandwidth))
+	return time.Duration(min(ns, math.MaxInt64))
 }
