@@ -4,7 +4,6 @@ import (
 	"errors"
 	io2 "io"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -15,6 +14,7 @@ import (
 )
 
 func TestUDPSessionManager(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	io := newMockUDPIO(t)
 	receiveCh := make(chan *protocol.UDPMessage, 4)
 	io.EXPECT().ReceiveMessage().RunAndReturn(func() (*protocol.UDPMessage, error) {
@@ -115,8 +115,6 @@ func TestUDPSessionManager(t *testing.T) {
 	_, err = sm.NewUDP()
 	assert.Equal(t, err, coreErrs.ClosedError{})
 
-	// Leak checks
-	time.Sleep(1 * time.Second)
+	// NewUDP observed the closed manager under the cleanup lock.
 	assert.Zero(t, sm.Count(), "session count should be 0")
-	goleak.VerifyNone(t)
 }
