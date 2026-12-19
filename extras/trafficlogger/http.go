@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,21 @@ const (
 type TrafficStatsServer interface {
 	server.TrafficLogger
 	http.Handler
+}
+
+// TrafficSnapshotter is an optional capability of NewTrafficStatsServer.
+// Snapshot returns aggregate values without clearing traffic or consuming kicks.
+type TrafficSnapshotter interface {
+	Snapshot() TrafficSnapshot
+}
+
+// TrafficSnapshot contains no user identifiers or references to live state.
+// TrafficUsers, Tx and Rx cover the period since the last traffic clear.
+// The other fields are current gauges.
+type TrafficSnapshot struct {
+	TrafficUsers, OnlineUsers, OnlineConnections int
+	Streams, PendingKicks                        int
+	Tx, Rx                                       uint64
 }
 
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
@@ -47,6 +63,25 @@ type trafficStatsServerImpl struct {
 type trafficStatsEntry struct {
 	Tx uint64 `json:"tx"`
 	Rx uint64 `json:"rx"`
+}
+
+func (s *trafficStatsServerImpl) Snapshot() TrafficSnapshot {
+	s.Mutex.RLock()
+	defer s.Mutex.RUnlock()
+	snapshot := TrafficSnapshot{
+		TrafficUsers: len(s.StatsMap),
+		OnlineUsers:  len(s.OnlineMap),
+		Streams:      len(s.StreamMap),
+		PendingKicks: len(s.KickMap),
+	}
+	for _, entry := range s.StatsMap {
+		snapshot.Tx += entry.Tx
+		snapshot.Rx += entry.Rx
+	}
+	for _, count := range s.OnlineMap {
+		snapshot.OnlineConnections += count
+	}
+	return snapshot
 }
 
 func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) {
@@ -85,7 +120,15 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 	}
 }
 
+func validStreamKey(stream server.HyStream) bool {
+	v := reflect.ValueOf(stream)
+	return v.Comparable() && (v.Kind() != reflect.Pointer || !v.IsNil())
+}
+
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
+	if stats == nil || !validStreamKey(stream) {
+		return
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
@@ -93,6 +136,9 @@ func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *serv
 }
 
 func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
+	if !validStreamKey(stream) {
+		return
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
@@ -151,9 +197,8 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
 	s.Mutex.RLock()
-	defer s.Mutex.RUnlock()
-
 	jb, err := json.Marshal(s.OnlineMap)
+	s.Mutex.RUnlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -232,18 +277,20 @@ func (e *dumpStreamEntry) String() string {
 	return formatDumpStreamLine(stateText, e.Auth, connectionText, streamText, reqAddrText, hookedReqAddrText, txText, rxText, lifetime.String(), lastActive.String())
 }
 
-func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
-	var entries []dumpStreamEntry
-
+func (s *trafficStatsServerImpl) streamEntries() []dumpStreamEntry {
 	s.Mutex.RLock()
-	entries = make([]dumpStreamEntry, len(s.StreamMap))
+	defer s.Mutex.RUnlock()
+	entries := make([]dumpStreamEntry, len(s.StreamMap))
 	index := 0
 	for stream, stats := range s.StreamMap {
 		entries[index].fromStreamStats(stream, stats)
 		index++
 	}
-	s.Mutex.RUnlock()
+	return entries
+}
 
+func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
+	entries := s.streamEntries()
 	slices.SortFunc(entries, func(lhs, rhs dumpStreamEntry) int {
 		if ret := cmp.Compare(lhs.Auth, rhs.Auth); ret != 0 {
 			return ret
