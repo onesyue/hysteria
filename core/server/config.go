@@ -53,6 +53,53 @@ type Config struct {
 	// unauthenticated connection lives until the QUIC idle timeout, however
 	// many HTTP/3 requests it keeps sending to the masquerade handler.
 	AuthTimeout time.Duration
+	// Diagnostics optionally collects aggregate pre-auth and UDP session
+	// counters. Leave nil to disable collection.
+	Diagnostics *Diagnostics
+}
+
+// Diagnostics collects counters across the servers configured to use it.
+// Its zero value is ready for use. Do not copy it after first use.
+type Diagnostics struct {
+	preAuthReceiveRefusals atomic.Uint64
+	authTimeouts           atomic.Uint64
+	authSuccesses          atomic.Uint64
+	authRejections         atomic.Uint64
+	udpSessionsOpened      atomic.Uint64
+	udpSessionsClosed      atomic.Uint64
+	udpIdleCloses          atomic.Uint64
+	udpSessionLimitDrops   atomic.Uint64
+}
+
+// DiagnosticsSnapshot holds cumulative counts without client or session identifiers.
+type DiagnosticsSnapshot struct {
+	PreAuthReceiveRefusals uint64 // Local unread-byte cap only, excluding embedder refusals.
+	AuthTimeouts           uint64 // Connections expired before authentication.
+	AuthSuccesses          uint64 // Once per authenticated connection.
+	AuthRejections         uint64 // Attempts rejected by the authenticator or connection tracker.
+	UDPSessionsOpened      uint64 // Slot reservations, including incomplete fragments.
+	UDPSessionsClosed      uint64 // Released slots, including shutdown and dial errors.
+	UDPIdleCloses          uint64 // Subset of closed sessions expired by idle cleanup.
+	UDPSessionLimitDrops   uint64 // Datagrams dropped because the session limit was reached.
+}
+
+// Snapshot returns a detached copy. Each counter is sampled independently
+// and may advance during the read. A nil receiver returns zero counts.
+func (d *Diagnostics) Snapshot() DiagnosticsSnapshot {
+	if d == nil {
+		return DiagnosticsSnapshot{}
+	}
+	return DiagnosticsSnapshot{
+		PreAuthReceiveRefusals: d.preAuthReceiveRefusals.Load(),
+		AuthTimeouts:           d.authTimeouts.Load(),
+		AuthSuccesses:          d.authSuccesses.Load(),
+		AuthRejections:         d.authRejections.Load(),
+		// Read subsets first to preserve idle <= closed <= opened during churn.
+		UDPIdleCloses:        d.udpIdleCloses.Load(),
+		UDPSessionsClosed:    d.udpSessionsClosed.Load(),
+		UDPSessionsOpened:    d.udpSessionsOpened.Load(),
+		UDPSessionLimitDrops: d.udpSessionLimitDrops.Load(),
+	}
 }
 
 // fill fills the fields that are not set by the user with default values when possible,

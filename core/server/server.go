@@ -81,6 +81,9 @@ func NewServer(config *Config) (Server, error) {
 		quicConfig.InitialPacketSize = config.QUICConfig.InitialPacketSize
 	}
 	preAuth := newPreAuthReceive(config.QUICConfig.PreAuthReceiveLimit)
+	if preAuth != nil {
+		preAuth.diagnostics = config.Diagnostics
+	}
 	preAuth.wrapQUICConfig(quicConfig)
 	tr := &quic.Transport{
 		Conn:       config.Conn,
@@ -317,6 +320,9 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 		h.authTimer = time.AfterFunc(time.Until(h.authDeadline), func() {
 			defer h.backgroundWG.Done()
 			if conn.Context().Err() == nil {
+				if d := config.Diagnostics; d != nil {
+					d.authTimeouts.Add(1)
+				}
 				_ = conn.CloseWithError(closeErrCodeOK, "")
 			}
 		})
@@ -349,34 +355,28 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.authTimedOut() {
 			return
 		}
+		var untrack func()
+		if tracker, tracking := h.config.TrafficLogger.(ConnectionTracker); ok && tracking {
+			// Authorization can change between Authenticate and registration.
+			untrack, ok = tracker.TrackConnection(id, func() error {
+				return h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
+			})
+		}
+		if h.authTimedOut() || (ok && !h.stopAuthTimer()) {
+			if untrack != nil {
+				untrack()
+			}
+			return
+		}
 		if ok {
-			var untrack func()
-			if tracker, ok := h.config.TrafficLogger.(ConnectionTracker); ok {
-				var accepted bool
-				untrack, accepted = tracker.TrackConnection(id, func() error {
-					return h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
-				})
-				if !accepted {
-					if untrack != nil {
-						untrack()
-					}
-					// Authorization changed between Authenticate and registration.
-					// Never publish a successful response for that stale result.
-					h.masqHandler(w, r)
-					return
-				}
-			}
-			if h.authTimedOut() || !h.stopAuthTimer() {
-				if untrack != nil {
-					untrack()
-				}
-				return
-			}
 			// Publish the authenticated state only after registration succeeds.
 			h.untrack = untrack
 			h.authenticated = true
 			h.authID = id
 			h.preAuth.markAuthenticated(h.conn)
+			if d := h.config.Diagnostics; d != nil {
+				d.authSuccesses.Add(1)
+			}
 			if h.config.IgnoreClientBandwidth {
 				// Ignore client bandwidth and use the configured congestion controller.
 				congestion.UseConfigured(h.conn, h.config.CongestionConfig.Type, h.config.CongestionConfig.BBRProfile)
@@ -431,12 +431,19 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						h.config.UDPIdleTimeout,
 						h.config.MaxUDPSessions,
 					)
+					sm.diagnostics = h.config.Diagnostics
 					udpIO.CanAdmitSession = sm.canAdmit
 					_ = sm.Run()
 				}()
 			}
 		} else {
 			// Auth failed, pretend to be a normal HTTP server
+			if untrack != nil {
+				untrack()
+			}
+			if d := h.config.Diagnostics; d != nil {
+				d.authRejections.Add(1)
+			}
 			h.masqHandler(w, r)
 		}
 	} else {

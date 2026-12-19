@@ -309,6 +309,7 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 // Similar to standard NAT, a UDP session is destroyed when no UDP message is received
 // for a certain period of time (specified by idleTimeout).
 type udpSessionManager struct {
+	diagnostics *Diagnostics
 	workers     sync.WaitGroup
 	io          udpIO
 	eventLogger udpEventLogger
@@ -426,14 +427,25 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 	}
 }
 
-// canAdmit is checked before receive accounting. Run is the only producer of
+// canAdmit decides admission for one datagram before receive accounting.
+// Rejected datagrams never reach feed. Run is the only producer of
 // sessions, so between this check and feed no other goroutine can consume a
 // free slot; concurrent cleanup can only release one. feed keeps its own cap
 // for non-network callers and reserves before allocating fragment state.
 func (m *udpSessionManager) canAdmit(id uint32) bool {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
-	return m.m[id] != nil || len(m.m) < m.maxSessions
+	if m.m[id] != nil || len(m.m) < m.maxSessions {
+		return true
+	}
+	m.recordLimitDrop()
+	return false
+}
+
+func (m *udpSessionManager) recordLimitDrop() {
+	if d := m.diagnostics; d != nil {
+		d.udpSessionLimitDrops.Add(1)
+	}
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
@@ -448,6 +460,7 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 		// cap. A later datagram may retry after idle/error cleanup frees space.
 		if len(m.m) >= m.maxSessions {
 			m.mutex.Unlock()
+			m.recordLimitDrop()
 			return
 		}
 		dialFunc := func(addr string) (UDPConn, error) {
@@ -461,6 +474,12 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			m.mutex.Lock()
 			if m.m[entry.ID] == entry {
 				delete(m.m, entry.ID)
+				if d := m.diagnostics; d != nil {
+					d.udpSessionsClosed.Add(1)
+					if idle {
+						d.udpIdleCloses.Add(1)
+					}
+				}
 			}
 			m.mutex.Unlock()
 			m.eventLogger.Close(entry.ID, err)
@@ -470,6 +489,9 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 
 		// Insert the session into the map
 		m.m[msg.SessionID] = entry
+		if d := m.diagnostics; d != nil {
+			d.udpSessionsOpened.Add(1)
+		}
 		m.startIdleCleanupLocked()
 	}
 	m.mutex.Unlock()
