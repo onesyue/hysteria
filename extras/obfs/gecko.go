@@ -197,13 +197,22 @@ func (g *geckoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (g *geckoPacketConn) acceptChunk(addr net.Addr, h frameHeader, payload []byte) ([]byte, bool) {
+	if addr == nil {
+		return nil, false
+	}
 	key := reassemblyKey{addr: addr.String(), msgID: h.msgID}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	e, exists := g.reassembly[key]
-	if !exists {
+	// Message IDs can be reused between sweeps. Never splice in expired chunks.
+	now := time.Now()
+	e := g.reassembly[key]
+	if e != nil && !now.Before(e.deadline) {
+		g.dropEntryLocked(key)
+		e = nil
+	}
+	if e == nil {
 		// Per-source cap.
 		if g.perSource[key.addr] >= geckoMaxPerSource {
 			return nil, false
@@ -215,7 +224,7 @@ func (g *geckoPacketConn) acceptChunk(addr net.Addr, h frameHeader, payload []by
 		e = &reassemblyEntry{
 			chunks:   make([][]byte, h.totalChunks),
 			total:    h.totalChunks,
-			deadline: time.Now().Add(geckoReassemblyTTL),
+			deadline: now.Add(geckoReassemblyTTL),
 		}
 		g.reassembly[key] = e
 		g.perSource[key.addr]++
@@ -267,7 +276,7 @@ func (g *geckoPacketConn) gcExpired(now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for k, e := range g.reassembly {
-		if now.After(e.deadline) {
+		if !now.Before(e.deadline) {
 			g.dropEntryLocked(k)
 		}
 	}

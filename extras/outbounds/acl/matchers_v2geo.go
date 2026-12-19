@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -64,16 +65,19 @@ func newGeoIPMatcher(list *v2geo.GeoIP) (*geoipMatcher, error) {
 	n4 := make([]*net.IPNet, 0)
 	n6 := make([]*net.IPNet, 0)
 	for _, cidr := range list.Cidr {
+		if cidr == nil || cidr.Prefix > uint32(len(cidr.Ip)*8) {
+			return nil, errors.New("无效的地址前缀")
+		}
 		if len(cidr.Ip) == 4 {
 			// IPv4
 			n4 = append(n4, &net.IPNet{
-				IP:   cidr.Ip,
+				IP:   slices.Clone(cidr.Ip),
 				Mask: net.CIDRMask(int(cidr.Prefix), 32),
 			})
 		} else if len(cidr.Ip) == 16 {
 			// IPv6
 			n6 = append(n6, &net.IPNet{
-				IP:   cidr.Ip,
+				IP:   slices.Clone(cidr.Ip),
 				Mask: net.CIDRMask(int(cidr.Prefix), 128),
 			})
 		} else {
@@ -259,6 +263,9 @@ func (m *geositeMatcher) Match(host HostInfo) bool {
 func newGeositeMatcher(list *v2geo.GeoSite, attrs []string) (*geositeMatcher, error) {
 	domains := make([]geositeDomain, len(list.Domain))
 	for i, domain := range list.Domain {
+		if domain == nil || slices.Contains(domain.Attribute, nil) {
+			return nil, errors.New("域名记录或属性不能为空")
+		}
 		switch domain.Type {
 		case v2geo.Domain_Plain:
 			domains[i] = geositeDomain{
@@ -294,7 +301,7 @@ func newGeositeMatcher(list *v2geo.GeoSite, attrs []string) (*geositeMatcher, er
 	}
 	return &geositeMatcher{
 		Domains: domains,
-		Attrs:   attrs,
+		Attrs:   slices.Clone(attrs),
 	}, nil
 }
 

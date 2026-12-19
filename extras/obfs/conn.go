@@ -1,6 +1,7 @@
 package obfs
 
 import (
+	"io"
 	"net"
 	"sync"
 	"syscall"
@@ -87,15 +88,21 @@ func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	}
 }
 
-func (c *obfsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+func (c *obfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
 	nn := c.Obfs.Obfuscate(p, c.writeBuf)
-	_, err = c.Conn.WriteTo(c.writeBuf[:nn], addr)
-	c.writeMutex.Unlock()
-	if err == nil {
-		n = len(p)
+	if nn <= 0 || nn > len(c.writeBuf) {
+		return 0, io.ErrShortBuffer
 	}
-	return n, err
+	n, err := c.Conn.WriteTo(c.writeBuf[:nn], addr)
+	if err != nil {
+		return 0, err
+	}
+	if n != nn {
+		return 0, io.ErrShortWrite
+	}
+	return len(p), nil
 }
 
 func (c *obfsPacketConn) Close() error {

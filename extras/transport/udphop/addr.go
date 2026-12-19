@@ -1,8 +1,10 @@
 package udphop
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/apernet/hysteria/extras/v2/utils"
 )
@@ -32,10 +34,15 @@ func (a *UDPHopAddr) String() string {
 
 // addrs returns a list of net.Addr's, one for each port.
 func (a *UDPHopAddr) addrs() ([]net.Addr, error) {
-	var addrs []net.Addr
+	if a == nil || len(a.Ports) == 0 {
+		return nil, errors.New("跳端口地址和端口列表不能为空")
+	}
+	// Keep the write targets separate from the address returned by ReadFrom.
+	ip := slices.Clone(a.IP)
+	addrs := make([]net.Addr, 0, len(a.Ports))
 	for _, port := range a.Ports {
 		addr := &net.UDPAddr{
-			IP:   a.IP,
+			IP:   ip,
 			Port: int(port),
 		}
 		addrs = append(addrs, addr)

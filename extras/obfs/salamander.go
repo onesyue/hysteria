@@ -54,6 +54,9 @@ func WrapPacketConnSalamander(conn net.PacketConn, psk []byte) (net.PacketConn, 
 	if err != nil {
 		return nil, err
 	}
+	if conn == nil {
+		return nil, fmt.Errorf("混淆连接不能为空")
+	}
 	return wrapPacketConn(conn, ob), nil
 }
 

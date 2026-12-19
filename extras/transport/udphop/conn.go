@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -35,6 +36,8 @@ type udpHopPacketConn struct {
 	connMutex   sync.RWMutex
 	prevConn    net.PacketConn
 	currentConn net.PacketConn
+	prevStop    chan struct{}
+	currentStop chan struct{}
 	addrIndex   int
 
 	readBufferSize  int
@@ -74,18 +77,25 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 	if err != nil {
 		return nil, err
 	}
+	peer := *addr
+	peer.IP = slices.Clone(addr.IP)
+	peer.Ports = slices.Clone(addr.Ports)
 	curConn, err := listenUDPFunc()
 	if err != nil {
 		return nil, err
 	}
+	if curConn == nil {
+		return nil, errors.New("未创建 UDP 连接")
+	}
 	debug, _ := strconv.ParseBool(os.Getenv(debugEnv))
 	hConn := &udpHopPacketConn{
-		Addr:          addr,
+		Addr:          &peer,
 		Addrs:         addrs,
 		HopInterval:   hopInterval,
 		ListenUDPFunc: listenUDPFunc,
 		prevConn:      nil,
 		currentConn:   curConn,
+		currentStop:   make(chan struct{}),
 		addrIndex:     rand.Intn(len(addrs)),
 		recvQueue:     make(chan *udpPacket, packetQueueSize),
 		closeChan:     make(chan struct{}),
@@ -99,7 +109,7 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 	if hConn.debug {
 		hConn.debugPrint("Initialized: local=%s target=%s interval=%s", curConn.LocalAddr(), addr, hopInterval)
 	}
-	go hConn.recvLoop(curConn)
+	go hConn.recvLoop(curConn, hConn.currentStop)
 	go hConn.hopLoop()
 	return hConn, nil
 }
@@ -120,7 +130,7 @@ func (c HopIntervalConfig) normalized() (HopIntervalConfig, error) {
 	return c, nil
 }
 
-func (u *udpHopPacketConn) recvLoop(conn net.PacketConn) {
+func (u *udpHopPacketConn) recvLoop(conn net.PacketConn, stop <-chan struct{}) {
 	for {
 		buf := u.bufPool.Get().([]byte)
 		n, addr, err := conn.ReadFrom(buf)
@@ -130,7 +140,12 @@ func (u *udpHopPacketConn) recvLoop(conn net.PacketConn) {
 			if errors.As(err, &netErr) && netErr.Timeout() {
 				// Pass through timeout errors, but not permanent errors such as connection closed.
 				// Connection close is normal as we close the old connection to exit this loop every time we hop.
-				u.recvQueue <- &udpPacket{nil, 0, nil, netErr}
+				// Closing the socket alone cannot unblock a full queue.
+				select {
+				case u.recvQueue <- &udpPacket{Err: netErr}:
+				case <-stop:
+					return
+				}
 				continue
 			}
 			return
@@ -170,19 +185,27 @@ func (u *udpHopPacketConn) nextHopInterval() time.Duration {
 }
 
 func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
-	u.connMutex.Lock()
-	defer u.connMutex.Unlock()
-	if u.closed {
+	select {
+	case <-u.closeChan:
 		return
+	default:
 	}
+	// A custom listener can block. Keep the current socket usable meanwhile.
 	newConn, err := u.ListenUDPFunc()
-	if err != nil {
+	if err != nil || newConn == nil {
 		// Could be temporary, just skip this hop
 		if u.debug {
 			u.debugPrint("Hop skipped: listen failed: %v", err)
 		}
 		return
 	}
+	u.connMutex.Lock()
+	if u.closed {
+		u.connMutex.Unlock()
+		_ = newConn.Close()
+		return
+	}
+	defer u.connMutex.Unlock()
 	// We need to keep receiving packets from the previous connection,
 	// because otherwise there will be packet loss due to the time gap
 	// between we hop to a new port and the server acknowledges this change.
@@ -192,10 +215,13 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	// set newConn as currentConn,
 	// start recvLoop on newConn.
 	if u.prevConn != nil {
+		close(u.prevStop)
 		_ = u.prevConn.Close() // recvLoop for this conn will exit
 	}
 	u.prevConn = u.currentConn
+	u.prevStop = u.currentStop
 	u.currentConn = newConn
+	u.currentStop = make(chan struct{})
 	// Set buffer sizes if previously set
 	if u.readBufferSize > 0 {
 		_ = trySetReadBuffer(u.currentConn, u.readBufferSize)
@@ -212,7 +238,7 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	if !u.writeDeadline.IsZero() {
 		_ = u.currentConn.SetWriteDeadline(u.writeDeadline)
 	}
-	go u.recvLoop(newConn)
+	go u.recvLoop(newConn, u.currentStop)
 	// Update addrIndex to a new random value
 	prevRemote := u.Addrs[u.addrIndex]
 	u.addrIndex = rand.Intn(len(u.Addrs))
@@ -244,13 +270,14 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 
 func (u *udpHopPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	u.connMutex.RLock()
-	defer u.connMutex.RUnlock()
 	if u.closed {
+		u.connMutex.RUnlock()
 		return 0, net.ErrClosed
 	}
-	// Skip the check for now, always write to the server,
-	// for the same reason as in ReadFrom.
-	return u.currentConn.WriteTo(b, u.Addrs[u.addrIndex])
+	// Snapshot the pair so Close and SetWriteDeadline can interrupt a blocked write.
+	conn, target := u.currentConn, u.Addrs[u.addrIndex]
+	u.connMutex.RUnlock()
+	return conn.WriteTo(b, target)
 }
 
 func (u *udpHopPacketConn) Close() error {
@@ -263,8 +290,10 @@ func (u *udpHopPacketConn) Close() error {
 	// Close closeChan to unblock ReadFrom & hopLoop
 	// Set closed flag to true to prevent double close
 	if u.prevConn != nil {
+		close(u.prevStop)
 		_ = u.prevConn.Close()
 	}
+	close(u.currentStop)
 	err := u.currentConn.Close()
 	close(u.closeChan)
 	u.closed = true

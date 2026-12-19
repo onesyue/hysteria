@@ -1,7 +1,9 @@
 package outbounds
 
 import (
+	"context"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -24,145 +26,175 @@ func newFastOpenDialer(netDialer *net.Dialer) *fastOpenDialer {
 // The connection will be established by the first Write() call.
 func (d *fastOpenDialer) Dial(network, address string) (net.Conn, error) {
 	return &fastOpenConn{
-		dialer:    d.dialer,
-		network:   network,
-		address:   address,
-		readyChan: make(chan struct{}),
+		dial:    d.dialer.DialContext,
+		network: network,
+		address: address,
+		changed: make(chan struct{}),
 	}, nil
 }
 
 type fastOpenConn struct {
-	dialer  *tfo.Dialer
+	dial    func(context.Context, string, string, []byte) (net.Conn, error)
 	network string
 	address string
 
-	conn      net.Conn
-	connLock  sync.RWMutex
-	readyChan chan struct{}
-
-	// States before connection ready
-	deadline      *time.Time
-	readDeadline  *time.Time
-	writeDeadline *time.Time
+	// mu protects the transition from idle to dialing to connected or closed.
+	// Never hold it across a dial, read, write or close.
+	mu                          sync.Mutex
+	conn                        net.Conn
+	closed                      bool
+	changed                     chan struct{}
+	cancel                      context.CancelCauseFunc
+	readDeadline, writeDeadline time.Time
+	writeTimer                  *time.Timer
 }
 
-func (c *fastOpenConn) Read(b []byte) (n int, err error) {
-	c.connLock.RLock()
-	conn := c.conn
-	c.connLock.RUnlock()
-
-	if conn != nil {
-		return conn.Read(b)
+func (c *fastOpenConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	for c.conn == nil && !c.closed {
+		changed, deadline := c.changed, c.readDeadline
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			c.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		c.mu.Unlock()
+		if deadline.IsZero() {
+			<-changed
+		} else {
+			timer := time.NewTimer(time.Until(deadline))
+			select {
+			case <-changed:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		c.mu.Lock()
 	}
-
-	// Wait until the connection is ready or closed
-	<-c.readyChan
-
-	if c.conn == nil {
-		// This is equivalent to isClosedBeforeReady() == true
+	conn := c.conn
+	c.mu.Unlock()
+	if conn == nil {
 		return 0, net.ErrClosed
 	}
-
-	return c.conn.Read(b)
+	return conn.Read(b)
 }
 
-func (c *fastOpenConn) Write(b []byte) (n int, err error) {
-	c.connLock.RLock()
-	conn := c.conn
-	c.connLock.RUnlock()
-
-	if conn != nil {
-		return conn.Write(b)
+func (c *fastOpenConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	for c.cancel != nil && !c.closed {
+		changed := c.changed
+		c.mu.Unlock()
+		<-changed
+		c.mu.Lock()
 	}
-
-	c.connLock.RLock()
-	closed := c.isClosedBeforeReady()
-	c.connLock.RUnlock()
-
-	if closed {
+	if c.closed {
+		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
-
-	c.connLock.Lock()
-	defer c.connLock.Unlock()
-
-	if c.isClosedBeforeReady() {
-		// Closed by other goroutine
-		return 0, net.ErrClosed
-	}
-
-	conn = c.conn
-	if conn != nil {
-		// Established by other goroutine
+	if conn := c.conn; conn != nil {
+		c.mu.Unlock()
 		return conn.Write(b)
 	}
+	if !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline) {
+		c.mu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	c.cancel = cancel
+	c.resetWriteTimerLocked()
+	c.mu.Unlock()
 
-	conn, err = c.dialer.Dial(c.network, c.address, b)
+	conn, err := c.dial(ctx, c.network, c.address, b)
+
+	c.mu.Lock()
+	// The dial can win the lock before a pending deadline callback.
+	c.expireWriteLocked()
+	c.cancel = nil
+	c.resetWriteTimerLocked()
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+	cancel(nil)
 	if err != nil {
-		close(c.readyChan)
+		if !c.closed {
+			c.closed = true
+			close(c.changed)
+		}
+		c.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return 0, err
 	}
-
-	// Apply pre-set states
-	if c.deadline != nil {
-		_ = conn.SetDeadline(*c.deadline)
+	if !c.readDeadline.IsZero() {
+		_ = conn.SetReadDeadline(c.readDeadline)
 	}
-	if c.readDeadline != nil {
-		_ = conn.SetReadDeadline(*c.readDeadline)
+	if !c.writeDeadline.IsZero() {
+		_ = conn.SetWriteDeadline(c.writeDeadline)
 	}
-	if c.writeDeadline != nil {
-		_ = conn.SetWriteDeadline(*c.writeDeadline)
-	}
-
 	c.conn = conn
-	close(c.readyChan)
+	close(c.changed)
+	c.mu.Unlock()
 	return len(b), nil
 }
 
-func (c *fastOpenConn) Close() error {
-	c.connLock.RLock()
-	defer c.connLock.RUnlock()
+// A deadline can be moved or cleared while the initial write is dialing.
+func (c *fastOpenConn) resetWriteTimerLocked() {
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	if c.cancel != nil && !c.writeDeadline.IsZero() && !c.expireWriteLocked() {
+		c.writeTimer = time.AfterFunc(time.Until(c.writeDeadline), func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.expireWriteLocked()
+		})
+	}
+}
 
-	if c.isClosedBeforeReady() {
+func (c *fastOpenConn) expireWriteLocked() bool {
+	if c.cancel == nil || c.writeDeadline.IsZero() || time.Now().Before(c.writeDeadline) {
+		return false
+	}
+	c.cancel(os.ErrDeadlineExceeded)
+	return true
+}
+
+func (c *fastOpenConn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return net.ErrClosed
 	}
-
-	if c.conn != nil {
-		return c.conn.Close()
+	c.closed = true
+	conn := c.conn
+	if conn == nil {
+		if c.cancel != nil {
+			c.cancel(net.ErrClosed)
+		}
+		close(c.changed)
 	}
-
-	close(c.readyChan)
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.Close()
+	}
 	return nil
 }
 
-// isClosedBeforeReady returns true if the connection is closed before the real connection is established.
-// This function should be called with connLock.RLock().
-func (c *fastOpenConn) isClosedBeforeReady() bool {
-	select {
-	case <-c.readyChan:
-		if c.conn == nil {
-			return true
-		}
-	default:
-	}
-	return false
-}
-
 func (c *fastOpenConn) LocalAddr() net.Addr {
-	c.connLock.RLock()
-	defer c.connLock.RUnlock()
-
-	if c.conn != nil {
-		return c.conn.LocalAddr()
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.LocalAddr()
 	}
-
 	return nil
 }
 
 func (c *fastOpenConn) RemoteAddr() net.Addr {
-	c.connLock.RLock()
+	c.mu.Lock()
 	conn := c.conn
-	c.connLock.RUnlock()
+	c.mu.Unlock()
 
 	if conn != nil {
 		return conn.RemoteAddr()
@@ -176,53 +208,44 @@ func (c *fastOpenConn) RemoteAddr() net.Addr {
 }
 
 func (c *fastOpenConn) SetDeadline(t time.Time) error {
-	c.connLock.RLock()
-	defer c.connLock.RUnlock()
-
-	c.deadline = &t
-
-	if c.conn != nil {
-		return c.conn.SetDeadline(t)
-	}
-
-	if c.isClosedBeforeReady() {
-		return net.ErrClosed
-	}
-
-	return nil
+	return c.setDeadline(t, true, true)
 }
 
 func (c *fastOpenConn) SetReadDeadline(t time.Time) error {
-	c.connLock.RLock()
-	defer c.connLock.RUnlock()
-
-	c.readDeadline = &t
-
-	if c.conn != nil {
-		return c.conn.SetReadDeadline(t)
-	}
-
-	if c.isClosedBeforeReady() {
-		return net.ErrClosed
-	}
-
-	return nil
+	return c.setDeadline(t, true, false)
 }
 
 func (c *fastOpenConn) SetWriteDeadline(t time.Time) error {
-	c.connLock.RLock()
-	defer c.connLock.RUnlock()
+	return c.setDeadline(t, false, true)
+}
 
-	c.writeDeadline = &t
-
-	if c.conn != nil {
-		return c.conn.SetWriteDeadline(t)
-	}
-
-	if c.isClosedBeforeReady() {
+func (c *fastOpenConn) setDeadline(t time.Time, read, write bool) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return net.ErrClosed
 	}
-
+	if conn := c.conn; conn != nil {
+		c.mu.Unlock()
+		switch {
+		case read && write:
+			return conn.SetDeadline(t)
+		case read:
+			return conn.SetReadDeadline(t)
+		default:
+			return conn.SetWriteDeadline(t)
+		}
+	}
+	if read {
+		c.readDeadline = t
+		close(c.changed)
+		c.changed = make(chan struct{})
+	}
+	if write {
+		c.writeDeadline = t
+		c.resetWriteTimerLocked()
+	}
+	c.mu.Unlock()
 	return nil
 }
 

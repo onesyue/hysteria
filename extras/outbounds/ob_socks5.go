@@ -158,6 +158,9 @@ func (o *socks5Outbound) request(conn net.Conn, req *socks5.Request) (*socks5.Re
 }
 
 func (s *socks5Outbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	if reqAddr == nil {
+		return nil, net.InvalidAddrError("目标地址不能为空")
+	}
 	conn, err := s.dialAndNegotiate()
 	if err != nil {
 		return nil, err
@@ -194,9 +197,10 @@ type socks5UDPConn struct {
 	udpConn net.Conn
 }
 
-func newSOCKS5UDPConn(tcpConn net.Conn, udpAddr string) (*socks5UDPConn, error) {
+func newSOCKS5UDPConn(tcpConn net.Conn, udpAddr string) (UDPConn, error) {
 	udpConn, err := net.Dial("udp", udpAddr)
 	if err != nil {
+		_ = tcpConn.Close()
 		return nil, err
 	}
 	sc := &socks5UDPConn{
@@ -228,6 +232,9 @@ func (c *socks5UDPConn) ReadFrom(b []byte) (int, *AddrEx, error) {
 }
 
 func (c *socks5UDPConn) WriteTo(b []byte, addr *AddrEx) (int, error) {
+	if addr == nil {
+		return 0, net.InvalidAddrError("目标地址不能为空")
+	}
 	atyp, dstAddr, dstPort := addrExToSOCKS5Addr(addr)
 	d := socks5.NewDatagram(atyp, dstAddr, dstPort, b)
 	_, err := c.udpConn.Write(d.Bytes())

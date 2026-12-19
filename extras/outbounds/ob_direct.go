@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -104,6 +105,7 @@ func NewDirectOutboundWithOptions(opts DirectOutboundOptions) (PluggableOutbound
 		if opts.BindIP4.To4() == nil {
 			return nil, errors.New("BindIP4 must be an IPv4 address")
 		}
+		opts.BindIP4 = slices.Clone(opts.BindIP4)
 		dialer4.LocalAddr = &net.TCPAddr{
 			IP: opts.BindIP4,
 		}
@@ -112,9 +114,10 @@ func NewDirectOutboundWithOptions(opts DirectOutboundOptions) (PluggableOutbound
 		Timeout: defaultDialerTimeout,
 	}
 	if opts.BindIP6 != nil {
-		if opts.BindIP6.To4() != nil {
+		if opts.BindIP6.To16() == nil || opts.BindIP6.To4() != nil {
 			return nil, errors.New("BindIP6 must be an IPv6 address")
 		}
+		opts.BindIP6 = slices.Clone(opts.BindIP6)
 		dialer6.LocalAddr = &net.TCPAddr{
 			IP: opts.BindIP6,
 		}
@@ -198,6 +201,9 @@ func (d *directOutbound) resolve(reqAddr *AddrEx) {
 }
 
 func (d *directOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	if reqAddr == nil {
+		return nil, net.InvalidAddrError("目标地址不能为空")
+	}
 	if reqAddr.ResolveInfo == nil {
 		// AddrEx.ResolveInfo is nil (no resolver in the pipeline),
 		// we need to resolve the address ourselves.
@@ -333,6 +339,9 @@ func (u *directOutboundUDPConn) ReadFrom(b []byte) (int, *AddrEx, error) {
 }
 
 func (u *directOutboundUDPConn) WriteTo(b []byte, addr *AddrEx) (int, error) {
+	if addr == nil {
+		return 0, net.InvalidAddrError("目标地址不能为空")
+	}
 	// Only IP literals are cached, host names are resolved every time
 	isLiteral := false
 	if addr.ResolveInfo == nil {
@@ -457,6 +466,9 @@ func (d *directOutbound) UDP(reqAddr *AddrEx) (UDPConn, error) {
 		// Bind address specified,
 		// need to check what kind of address is in reqAddr
 		// to determine which address family to bind to
+		if reqAddr == nil {
+			return nil, net.InvalidAddrError("目标地址不能为空")
+		}
 		if reqAddr.ResolveInfo == nil {
 			d.resolve(reqAddr)
 		}

@@ -107,3 +107,52 @@ func TestACLEngineAuthRouting(t *testing.T) {
 	_, err = engine.TCP(&AddrEx{Host: "example.com", Port: 443})
 	assert.NoError(t, err)
 }
+
+func TestACLRejectsMissingOutboundAndRequest(t *testing.T) {
+	var missing *directOutbound
+	_, err := NewACLEngine(nil, []OutboundEntry{{Name: "custom", Outbound: missing}}, nil)
+	assert.Error(t, err)
+	for _, name := range []string{"direct", "default", "reject", "custom"} {
+		engine, err := NewACLEngine(nil, []OutboundEntry{{Name: name}}, nil)
+		if err == nil || engine != nil {
+			t.Fatal("accepted missing outbound")
+		}
+	}
+	engine, err := NewACLEngine(nil, nil, nil)
+	if err != nil {
+		t.Fatal("empty configuration lost its built-in routes")
+	}
+	_, err = engine.TCP(nil)
+	assert.ErrorIs(t, err, errRejected)
+	_, err = engine.UDP(nil)
+	assert.ErrorIs(t, err, errRejected)
+	assert.ErrorIs(t, engine.CheckUDP(nil), errRejected)
+}
+
+func TestACLMatchOwnsHijackAddress(t *testing.T) {
+	for _, ip := range []net.IP{net.IPv4(1, 2, 3, 4), net.IPv6loopback} {
+		engine, err := NewACLEngine([]acl.Rule{{Outbound: "reject", Hijack: ip.String()}}, nil, nil)
+		if err != nil {
+			t.Fatal("cannot compile synthetic route")
+		}
+		rs := engine.(*aclEngine).RuleSet
+		if ob, addr := rs.Match(nil); ob != nil || addr != nil {
+			t.Fatal("nil request matched")
+		}
+		for _, host := range []string{"a.test", "a.test", "a.test", "b.test"} {
+			req := &AddrEx{Host: host}
+			assert.ErrorIs(t, engine.CheckUDP(req), errRejected)
+			if req.ResolveInfo == nil {
+				t.Fatal("missing redirect")
+			}
+			addr := req.ResolveInfo.IPv4
+			if addr == nil {
+				addr = req.ResolveInfo.IPv6
+			}
+			if !ip.Equal(addr) {
+				t.Fatal("redirect changed through another request")
+			}
+			addr[len(addr)-1]++
+		}
+	}
+}

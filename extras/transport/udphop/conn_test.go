@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -93,7 +94,7 @@ func TestRecvLoopTimeoutIsNotFatal(t *testing.T) {
 		}},
 	}
 
-	go u.recvLoop(conn)
+	go u.recvLoop(conn, u.closeChan)
 
 	first := <-u.recvQueue
 	require.Error(t, first.Err)
@@ -120,6 +121,7 @@ func TestHopReappliesStoredDeadlines(t *testing.T) {
 			return nil, errors.New("unexpected extra listen")
 		},
 		currentConn: firstConn,
+		currentStop: make(chan struct{}),
 		closeChan:   make(chan struct{}),
 		bufPool: sync.Pool{New: func() any {
 			return make([]byte, udpBufferSize)
@@ -178,4 +180,135 @@ func TestNextHopIntervalWithinRange(t *testing.T) {
 		require.GreaterOrEqual(t, d, 10*time.Second)
 		require.LessOrEqual(t, d, 30*time.Second)
 	}
+}
+
+func TestHopValidatesBeforeListen(t *testing.T) {
+	var calls int
+	listen := func() (net.PacketConn, error) {
+		calls++
+		return nil, nil
+	}
+	for _, addr := range []*UDPHopAddr{nil, {}, {Ports: []uint16{}}} {
+		_, err := NewUDPHopPacketConn(addr, HopIntervalConfig{}, listen)
+		require.Error(t, err)
+	}
+	require.Zero(t, calls)
+	_, err := NewUDPHopPacketConn(&UDPHopAddr{Ports: []uint16{1}}, HopIntervalConfig{}, listen)
+	require.Error(t, err)
+	require.Equal(t, 1, calls)
+}
+
+func TestHopOwnsWriteTargets(t *testing.T) {
+	addr := &UDPHopAddr{IP: net.IPv6loopback.To16(), Ports: []uint16{1}}
+	addr.IP = append(net.IP(nil), addr.IP...)
+	c, err := NewUDPHopPacketConn(addr, HopIntervalConfig{}, func() (net.PacketConn, error) {
+		return &stubPacketConn{readResults: []readResult{{n: 1}}}, nil
+	})
+	require.NoError(t, err)
+	defer c.Close()
+	addr.IP[0]++
+	addr.Ports[0]++
+	_, from, err := c.ReadFrom(make([]byte, 1))
+	require.NoError(t, err)
+	peer := from.(*UDPHopAddr)
+	require.True(t, peer.IP.Equal(net.IPv6loopback) && peer.Ports[0] == 1)
+	peer.IP[0]++
+	target := c.(*udpHopPacketConn).Addrs[0].(*net.UDPAddr)
+	require.True(t, target.IP.Equal(net.IPv6loopback) && target.Port == 1)
+}
+
+type blockedWriter struct {
+	stubPacketConn
+	closedCh chan struct{}
+}
+
+func (c *blockedWriter) WriteTo([]byte, net.Addr) (int, error) {
+	<-c.closedCh
+	return 0, net.ErrClosed
+}
+
+func (c *blockedWriter) Close() error {
+	close(c.closedCh)
+	return c.stubPacketConn.Close()
+}
+
+func TestHopCloseInterruptsWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer := &blockedWriter{closedCh: make(chan struct{})}
+		c, err := NewUDPHopPacketConn(&UDPHopAddr{Ports: []uint16{1}}, HopIntervalConfig{},
+			func() (net.PacketConn, error) { return writer, nil })
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.WriteTo([]byte{1}, nil)
+			done <- err
+		}()
+		synctest.Wait()
+		require.NoError(t, c.Close())
+		require.ErrorIs(t, <-done, net.ErrClosed)
+		_, err = c.WriteTo(nil, nil)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.NoError(t, c.Close())
+	})
+}
+
+func TestHopRetiresBlockedTimeoutSenders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listen := func() (net.PacketConn, error) {
+			return &stubPacketConn{readResults: []readResult{{err: timeoutError{}}}}, nil
+		}
+		c, err := NewUDPHopPacketConn(&UDPHopAddr{Ports: []uint16{1}}, HopIntervalConfig{}, listen)
+		require.NoError(t, err)
+		u := c.(*udpHopPacketConn)
+		synctest.Wait()
+		for len(u.recvQueue) < cap(u.recvQueue) {
+			u.recvQueue <- &udpPacket{}
+		}
+		u.hop(time.Second)
+		synctest.Wait()
+		blocked := u.currentStop
+		u.hop(time.Second)
+		synctest.Wait()
+		select {
+		case <-blocked:
+			t.Fatal("previous socket retired too early")
+		default:
+		}
+		u.hop(time.Second)
+		synctest.Wait()
+		select {
+		case <-blocked:
+		default:
+			t.Fatal("retired socket still waiting to enqueue")
+		}
+		// Test waits for all receive loops to exit with the queue still full.
+		require.NoError(t, u.Close())
+	})
+}
+
+func TestHopCloseDuringListen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		late := &stubPacketConn{}
+		release := make(chan struct{})
+		calls := 0
+		c, err := NewUDPHopPacketConn(&UDPHopAddr{Ports: []uint16{1}}, HopIntervalConfig{}, func() (net.PacketConn, error) {
+			calls++
+			if calls == 1 {
+				return &stubPacketConn{}, nil
+			}
+			<-release
+			return late, nil
+		})
+		require.NoError(t, err)
+		u := c.(*udpHopPacketConn)
+		go u.hop(time.Second)
+		synctest.Wait()
+		require.Equal(t, 2, calls)
+		require.NoError(t, c.Close())
+		close(release)
+		synctest.Wait()
+		require.True(t, late.closed)
+		u.hop(time.Second)
+		require.Equal(t, 2, calls)
+	})
 }

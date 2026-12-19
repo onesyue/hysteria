@@ -2,7 +2,6 @@ package outbounds
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -95,6 +95,9 @@ func (o *httpOutbound) dial() (net.Conn, error) {
 }
 
 func (o *httpOutbound) addrExToRequest(reqAddr *AddrEx) (*http.Request, error) {
+	if reqAddr == nil {
+		return nil, net.InvalidAddrError("目标地址不能为空")
+	}
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL: &url.URL{
@@ -119,28 +122,37 @@ func (o *httpOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return establishTunnel(conn, req)
+}
+
+func establishTunnel(conn net.Conn, req *http.Request) (net.Conn, error) {
+	// The first write also drives the TLS handshake for HTTPS proxies.
+	if err := conn.SetDeadline(time.Now().Add(httpRequestTimeout)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	if err := req.Write(conn); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+	// Preserve the full response timeout even after a slow handshake.
 	if err := conn.SetDeadline(time.Now().Add(httpRequestTimeout)); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	bufReader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(bufReader, req)
-	if resp != nil {
-		// Don't need response body here.
-		_ = resp.Body.Close()
-	}
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
+		_ = resp.Body.Close()
 		return nil, errHTTPRequestFailed{resp.StatusCode}
 	}
+	// A successful CONNECT switches protocols immediately. Closing the
+	// parsed body can drain tunnel bytes if the proxy sent a Content-Length.
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -156,11 +168,7 @@ func (o *httpOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 			_ = conn.Close()
 			return nil, err
 		}
-		cachedConn := &cachedConn{
-			Conn:   conn,
-			Buffer: *bytes.NewBuffer(data),
-		}
-		return cachedConn, nil
+		return &cachedConn{Conn: conn, buffered: data}, nil
 	} else {
 		return conn, nil
 	}
@@ -178,17 +186,18 @@ func (o *httpOutbound) CheckUDP(reqAddr *AddrEx) error {
 // and then from the underlying net.Conn when the buffer is drained.
 type cachedConn struct {
 	net.Conn
-	Buffer bytes.Buffer
+	mu       sync.Mutex
+	buffered []byte
 }
 
 func (c *cachedConn) Read(b []byte) (int, error) {
-	if c.Buffer.Len() > 0 {
-		n, err := c.Buffer.Read(b)
-		if err == io.EOF {
-			// Buffer is drained, hide it from the caller
-			err = nil
-		}
-		return n, err
+	c.mu.Lock()
+	if len(c.buffered) > 0 {
+		n := copy(b, c.buffered)
+		c.buffered = c.buffered[n:]
+		c.mu.Unlock()
+		return n, nil
 	}
+	c.mu.Unlock()
 	return c.Conn.Read(b)
 }

@@ -168,3 +168,37 @@ func TestGeositeRootSuffixMatchIsAllocationFree(t *testing.T) {
 		t.Fatalf("root suffix match allocations = %v, want 0", allocs)
 	}
 }
+
+func TestGeoMatchersOwnLoaderInputs(t *testing.T) {
+	for _, ip := range []net.IP{net.IPv4(1, 2, 3, 4).To4(), net.IPv6loopback} {
+		raw := append([]byte(nil), ip...)
+		m, err := newGeoIPMatcher(&v2geo.GeoIP{Cidr: []*v2geo.CIDR{{Ip: raw, Prefix: uint32(len(raw) * 8)}}})
+		if err != nil {
+			t.Fatal("cannot compile synthetic address")
+		}
+		raw[0]++
+		if !m.matchIP(ip) {
+			t.Fatal("source mutation changed address matcher")
+		}
+	}
+	attrs := []string{"allowed"}
+	m, err := newGeositeMatcher(&v2geo.GeoSite{Domain: []*v2geo.Domain{{
+		Type: v2geo.Domain_Full, Value: "a.test", Attribute: []*v2geo.Domain_Attribute{{Key: "allowed"}},
+	}}}, attrs)
+	if err != nil {
+		t.Fatal("cannot compile synthetic domain")
+	}
+	attrs[0] = "other"
+	assert.True(t, m.Match(HostInfo{Name: "a.test"}))
+}
+
+func TestGeoMatchersRejectMalformedRecords(t *testing.T) {
+	for _, cidr := range []*v2geo.CIDR{nil, {Ip: make([]byte, 4), Prefix: 33}, {Ip: make([]byte, 16), Prefix: 129}} {
+		_, err := newGeoIPMatcher(&v2geo.GeoIP{Cidr: []*v2geo.CIDR{cidr}})
+		assert.Error(t, err)
+	}
+	for _, domain := range []*v2geo.Domain{nil, {Attribute: []*v2geo.Domain_Attribute{nil}}} {
+		_, err := newGeositeMatcher(&v2geo.GeoSite{Domain: []*v2geo.Domain{domain}}, nil)
+		assert.Error(t, err)
+	}
+}

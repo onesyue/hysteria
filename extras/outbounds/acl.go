@@ -3,6 +3,7 @@ package outbounds
 import (
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 
 	"github.com/apernet/hysteria/extras/v2/outbounds/acl"
@@ -34,6 +35,13 @@ type OutboundEntry struct {
 
 // NewACLEngine creates an ACL engine from expr-based rules.
 func NewACLEngine(rules []acl.Rule, outbounds []OutboundEntry, geoLoader acl.GeoLoader) (PluggableOutbound, error) {
+	for _, entry := range outbounds {
+		// A nil match means "use default" and must never represent a named route.
+		v := reflect.ValueOf(entry.Outbound)
+		if entry.Outbound == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+			return nil, errors.New("出站连接器不能为空")
+		}
+	}
 	obMap := outboundsToMap(outbounds)
 	rs, err := acl.Compile[PluggableOutbound](rules, obMap, aclCacheSize, geoLoader)
 	if err != nil {
@@ -65,6 +73,9 @@ func outboundsToMap(outbounds []OutboundEntry) map[string]PluggableOutbound {
 }
 
 func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutbound {
+	if reqAddr == nil {
+		return &aclRejectOutbound{}
+	}
 	req := acl.Request{
 		Proto: proto,
 		Host:  reqAddr.Host,
