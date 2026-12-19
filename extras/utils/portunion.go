@@ -24,53 +24,42 @@ func ParsePortUnion(s string) PortUnion {
 		return PortUnion{PortRange{0, 65535}}
 	}
 	var result PortUnion
-	portStrs := strings.Split(s, ",")
-	for _, portStr := range portStrs {
-		if strings.Contains(portStr, "-") {
-			// Port range
-			portRange := strings.Split(portStr, "-")
-			if len(portRange) != 2 {
-				return nil
-			}
-			start, err := strconv.ParseUint(portRange[0], 10, 16)
-			if err != nil {
-				return nil
-			}
-			end, err := strconv.ParseUint(portRange[1], 10, 16)
+	for portStr := range strings.SplitSeq(s, ",") {
+		first, last, isRange := strings.Cut(portStr, "-")
+		start, err := strconv.ParseUint(first, 10, 16)
+		if err != nil {
+			return nil
+		}
+		end := start
+		if isRange {
+			end, err = strconv.ParseUint(last, 10, 16)
 			if err != nil {
 				return nil
 			}
 			if start > end {
 				start, end = end, start
 			}
-			result = append(result, PortRange{uint16(start), uint16(end)})
-		} else {
-			// Single port
-			port, err := strconv.ParseUint(portStr, 10, 16)
-			if err != nil {
-				return nil
-			}
-			result = append(result, PortRange{uint16(port), uint16(port)})
 		}
-	}
-	if result == nil {
-		return nil
+		result = append(result, PortRange{uint16(start), uint16(end)})
 	}
 	return result.Normalize()
 }
 
-// Normalize normalizes a PortUnion.
-// No overlapping ranges, ranges are sorted from low to high.
-func (u PortUnion) Normalize() PortUnion {
-	if len(u) == 0 {
-		return u
-	}
+func (u PortUnion) sortRanges() {
 	sort.Slice(u, func(i, j int) bool {
 		if u[i].Start == u[j].Start {
 			return u[i].End < u[j].End
 		}
 		return u[i].Start < u[j].Start
 	})
+}
+
+// Normalize sorts u in place and returns the merged, non-adjacent ranges.
+func (u PortUnion) Normalize() PortUnion {
+	if len(u) == 0 {
+		return u
+	}
+	u.sortRanges()
 	normalized := PortUnion{u[0]}
 	for _, current := range u[1:] {
 		last := &normalized[len(normalized)-1]

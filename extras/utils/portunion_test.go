@@ -48,6 +48,16 @@ func TestParsePortUnion(t *testing.T) {
 			want: PortUnion{{1234, 1240}},
 		},
 		{
+			name: "reversed full range and duplicate endpoints",
+			s:    "65535,65535-0,0",
+			want: PortUnion{{0, 65535}},
+		},
+		{
+			name: "adjacent and overlapping ranges at both limits",
+			s:    "65535,1-0,65534-65533,0,1-2",
+			want: PortUnion{{0, 2}, {65533, 65535}},
+		},
+		{
 			name: "multiple ports and ranges (reversed, unsorted, overlapping)",
 			s:    "5678,1200-1236,9100-9012,1234-1240",
 			want: PortUnion{{1200, 1240}, {5678, 5678}, {9012, 9100}},
@@ -102,6 +112,19 @@ func TestParsePortUnion(t *testing.T) {
 	}
 }
 
+func TestParsePortUnionMalformed(t *testing.T) {
+	for _, spec := range []string{
+		"65536", "0-65536", "65536-0", "-1", "1--2", "1-2-3,4",
+		",0", "0,,65535", "0, 1", "80,*,443", "all,0", "0,65535,invalid",
+	} {
+		t.Run(spec, func(t *testing.T) {
+			if got := ParsePortUnion(spec); got != nil {
+				t.Errorf("ParsePortUnion(%q) = %v, want nil", spec, got)
+			}
+		})
+	}
+}
+
 func TestPortUnion_Ports(t *testing.T) {
 	tests := []struct {
 		name string
@@ -146,5 +169,15 @@ func TestPortUnion_Ports(t *testing.T) {
 				t.Errorf("PortUnion.Ports() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPortUnion_Contains(t *testing.T) {
+	u := ParsePortUnion("65535-65534,0,2-4,3-5")
+	for _, port := range []uint16{0, 1, 2, 3, 5, 6, 65533, 65534, 65535} {
+		want := port == 0 || (port >= 2 && port <= 5) || port >= 65534
+		if got := u.Contains(port); got != want {
+			t.Errorf("Contains(%d) = %v, want %v", port, got, want)
+		}
 	}
 }
