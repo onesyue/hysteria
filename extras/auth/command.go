@@ -16,7 +16,10 @@ type CommandAuthenticator struct {
 }
 
 func (a *CommandAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
-	cmd := exec.Command(a.Cmd, addr.String(), auth, strconv.Itoa(int(tx)))
+	if a == nil || a.Cmd == "" || addr == nil || !validCredential(auth) {
+		return false, ""
+	}
+	cmd := exec.Command(a.Cmd, addr.String(), auth, strconv.FormatUint(tx, 10))
 	out, err := cmd.Output()
 	if err != nil {
 		// This includes failing to execute the command,

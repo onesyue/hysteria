@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -62,6 +63,10 @@ func ipToAddr(ip net.IP) netip.Addr {
 }
 
 func (s *compiledRuleSetImpl[O]) Match(req *Request) (O, net.IP) {
+	if req == nil {
+		var zero O
+		return zero, nil
+	}
 	r := *req
 	r.Host = normalizeHost(r.Host)
 	clientIP, clientPort := clientAddrPort(r.ClientAddr)
@@ -82,14 +87,14 @@ func (s *compiledRuleSetImpl[O]) Match(req *Request) (O, net.IP) {
 	if s.Fields&keyClientPort != 0 {
 		key.ClientPort = clientPort
 	}
-	if result, ok := s.Cache.Get(key); ok {
-		return result.Outbound, result.Hijack
+	result, ok := s.Cache.Get(key)
+	if !ok {
+		result = s.match(&r, clientIP, clientPort)
+		// No match should also be cached.
+		s.Cache.Add(key, result)
 	}
-
-	result := s.match(&r, clientIP, clientPort)
-	// No match should also be cached
-	s.Cache.Add(key, result)
-	return result.Outbound, result.Hijack
+	// The cache and compiled rules share the address. Callers may mutate it.
+	return result.Outbound, slices.Clone(result.Hijack)
 }
 
 func (s *compiledRuleSetImpl[O]) match(r *Request, clientIP netip.Addr, clientPort uint16) matchResult[O] {

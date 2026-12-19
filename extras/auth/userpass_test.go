@@ -115,3 +115,30 @@ func TestUserPassAuthenticator(t *testing.T) {
 		})
 	}
 }
+
+func TestCredentialBoundaries(t *testing.T) {
+	users := NewUserPassAuthenticator(map[string]string{
+		"": "pass", "empty": "", "user": "p:a ss", "bad\uFFFD": "pass",
+	})
+	for _, tc := range []struct {
+		name, input string
+	}{
+		{"empty", ""},
+		{"no separator", "user"},
+		{"empty pair", ":"},
+		{"missing username", ":pass"},
+		{"missing password", "empty:"},
+		{"invalid UTF-8 before case folding", "bad\xff:pass"},
+		{"NUL", "a\x00b"},
+		{"line break", "a\r\nb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if ok, id := users.Authenticate(nil, tc.input, 0); ok || id != "" {
+				t.Fatal("accepted malformed username/password")
+			}
+		})
+	}
+	if ok, id := users.Authenticate(nil, "UsEr:p:a ss", 0); !ok || id != "user" {
+		t.Fatal("changed case folding or password suffix")
+	}
+}

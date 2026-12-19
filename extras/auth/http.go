@@ -77,6 +77,9 @@ func (a *HTTPAuthenticator) post(req *httpAuthRequest) (*httpAuthResponse, error
 }
 
 func (a *HTTPAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
+	if a == nil || a.Client == nil || addr == nil || !validCredential(auth) {
+		return false, ""
+	}
 	req := &httpAuthRequest{
 		Addr: addr.String(),
 		Auth: auth,

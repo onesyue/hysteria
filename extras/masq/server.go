@@ -21,13 +21,24 @@ type MasqTCPServer struct {
 	ForceHTTPS bool // Always 301 redirect from HTTP to HTTPS
 }
 
-func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
-	return correctnet.HTTPListenAndServe(addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect {
+func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if w == nil {
+			return
+		}
+		if r != nil && r.Method == http.MethodConnect {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if s.ForceHTTPS {
+		if r == nil || r.URL == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if w.Header() == nil || (!redirect && s.Handler == nil) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if redirect {
 			if s.HTTPSPort == 0 || s.HTTPSPort == 443 {
 				// Omit port if it's the default
 				http.Redirect(w, r, "https://"+r.Host+r.RequestURI, http.StatusMovedPermanently)
@@ -36,20 +47,22 @@ func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
 			}
 			return
 		}
+		if r.Header == nil {
+			r = r.WithContext(r.Context())
+			r.Header = make(http.Header)
+		}
 		s.Handler.ServeHTTP(newAltSvcHijackResponseWriter(w, s.QUICPort), r)
-	}))
+	}
+}
+
+func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
+	return correctnet.HTTPListenAndServe(addr, s.handler(s.ForceHTTPS))
 }
 
 func (s *MasqTCPServer) ListenAndServeHTTPS(addr string) error {
 	server := &http.Server{
-		Addr: addr,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodConnect {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			s.Handler.ServeHTTP(newAltSvcHijackResponseWriter(w, s.QUICPort), r)
-		}),
+		Addr:      addr,
+		Handler:   s.handler(false),
 		TLSConfig: s.TLSConfig,
 	}
 	listener, err := correctnet.Listen("tcp", addr)
@@ -70,7 +83,9 @@ type altSvcHijackResponseWriter struct {
 }
 
 func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
-	w.Header().Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
+	if h := w.Header(); h != nil {
+		h.Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 

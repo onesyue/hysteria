@@ -2,6 +2,7 @@ package outbounds
 
 import (
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/apernet/hysteria/core/v2/server"
@@ -106,4 +107,94 @@ func TestACLEngineAuthRouting(t *testing.T) {
 	others.EXPECT().TCP(&AddrEx{Host: "example.com", Port: 443}).Return(nil, nil).Once()
 	_, err = engine.TCP(&AddrEx{Host: "example.com", Port: 443})
 	assert.NoError(t, err)
+}
+
+func TestACLRejectsMissingOutboundAndRequest(t *testing.T) {
+	var missing *directOutbound
+	_, err := NewACLEngine(nil, []OutboundEntry{{Name: "custom", Outbound: missing}}, nil)
+	assert.Error(t, err)
+	for _, name := range []string{"direct", "default", "reject", "custom"} {
+		engine, err := NewACLEngine(nil, []OutboundEntry{{Name: name}}, nil)
+		if err == nil || engine != nil {
+			t.Fatal("accepted missing outbound")
+		}
+	}
+	engine, err := NewACLEngine(nil, nil, nil)
+	if err != nil {
+		t.Fatal("empty configuration lost its built-in routes")
+	}
+	_, err = engine.TCP(nil)
+	assert.ErrorIs(t, err, errRejected)
+	_, err = engine.UDP(nil)
+	assert.ErrorIs(t, err, errRejected)
+	assert.ErrorIs(t, engine.CheckUDP(nil), errRejected)
+}
+
+func TestConcurrentACLRedirects(t *testing.T) {
+	for _, ip := range []net.IP{net.IPv4(192, 0, 2, 1), net.IPv6loopback} {
+		t.Run(ip.String(), func(t *testing.T) {
+			addr := &AddrEx{Host: "shared.test", Port: 53, Info: &server.RequestInfo{AuthID: "test"}}
+			next := checkOutbound{check: func(req *AddrEx) error {
+				if req == addr || req.Host != ip.String() || req.Port != 53 || req.Info != addr.Info || req.ResolveInfo == nil {
+					return errRejected
+				}
+				got := req.ResolveInfo.IPv4
+				if ip.To4() == nil {
+					got = req.ResolveInfo.IPv6
+				}
+				if !ip.Equal(got) {
+					return errRejected
+				}
+				got[len(got)-1]++
+				return nil
+			}}
+			engine, err := NewACLEngine([]acl.Rule{{
+				Outbound: "target", Match: `auth.id == "test" && dst.host == "shared.test"`, Hijack: ip.String(),
+			}}, []OutboundEntry{{Name: "target", Outbound: next}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs := engine.(*aclEngine).RuleSet
+			if ob, hijack := rs.Match(nil); ob != nil || hijack != nil {
+				t.Fatal("nil request matched")
+			}
+			var wg sync.WaitGroup
+			for range 32 {
+				wg.Go(func() {
+					if err := engine.CheckUDP(addr); err != nil {
+						t.Error("redirect shared with another request")
+					}
+				})
+			}
+			wg.Wait()
+			assert.Equal(t, "shared.test", addr.Host)
+			assert.Nil(t, addr.ResolveInfo)
+		})
+	}
+}
+
+func TestConcurrentACLDispatch(t *testing.T) {
+	next := checkOutbound{check: func(req *AddrEx) error {
+		// Like a direct outbound, resolve a hostname on demand.
+		req.ResolveInfo = &ResolveInfo{IPv4: net.IPv4(192, 0, 2, 2)}
+		return nil
+	}}
+	engine, err := NewACLEngine([]acl.Rule{{Outbound: "target", Match: `dst.host == "match.test"`}},
+		[]OutboundEntry{{Name: "target", Outbound: next}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"match.test", "default.test"} {
+		req := &AddrEx{Host: host}
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Go(func() {
+				if err := engine.CheckUDP(req); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		assert.Nil(t, req.ResolveInfo)
+	}
 }

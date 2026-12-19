@@ -3,6 +3,7 @@ package outbounds
 import (
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 
 	"github.com/apernet/hysteria/extras/v2/outbounds/acl"
@@ -32,8 +33,21 @@ type OutboundEntry struct {
 	Outbound PluggableOutbound
 }
 
+func missingOutbound(ob PluggableOutbound) bool {
+	v := reflect.ValueOf(ob)
+	return ob == nil || (v.Kind() == reflect.Pointer && v.IsNil())
+}
+
 // NewACLEngine creates an ACL engine from expr-based rules.
+// Each dispatch passes a private address to the selected outbound, which
+// may itself replace the host or resolve it even when no ACL rule matched.
 func NewACLEngine(rules []acl.Rule, outbounds []OutboundEntry, geoLoader acl.GeoLoader) (PluggableOutbound, error) {
+	for _, entry := range outbounds {
+		// A nil match means "use default" and cannot represent a named route.
+		if missingOutbound(entry.Outbound) {
+			return nil, errors.New("missing ACL outbound")
+		}
+	}
 	obMap := outboundsToMap(outbounds)
 	rs, err := acl.Compile[PluggableOutbound](rules, obMap, aclCacheSize, geoLoader)
 	if err != nil {
@@ -64,7 +78,12 @@ func outboundsToMap(outbounds []OutboundEntry) map[string]PluggableOutbound {
 	return obMap
 }
 
-func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutbound {
+func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) (PluggableOutbound, *AddrEx) {
+	if reqAddr == nil {
+		return &aclRejectOutbound{}, nil
+	}
+	target := *reqAddr
+	reqAddr = &target
 	req := acl.Request{
 		Proto: proto,
 		Host:  reqAddr.Host,
@@ -81,7 +100,7 @@ func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutboun
 	ob, hijackIP := a.RuleSet.Match(&req)
 	if ob == nil {
 		// No match, use default outbound
-		return a.Default
+		return a.Default, reqAddr
 	}
 	if hijackIP != nil {
 		// We must rewrite both Host & ResolveInfo,
@@ -93,21 +112,21 @@ func (a *aclEngine) handle(reqAddr *AddrEx, proto acl.Protocol) PluggableOutboun
 			reqAddr.ResolveInfo = &ResolveInfo{IPv6: hijackIP}
 		}
 	}
-	return ob
+	return ob, reqAddr
 }
 
 func (a *aclEngine) TCP(reqAddr *AddrEx) (net.Conn, error) {
-	ob := a.handle(reqAddr, acl.ProtocolTCP)
+	ob, reqAddr := a.handle(reqAddr, acl.ProtocolTCP)
 	return ob.TCP(reqAddr)
 }
 
 func (a *aclEngine) UDP(reqAddr *AddrEx) (UDPConn, error) {
-	ob := a.handle(reqAddr, acl.ProtocolUDP)
+	ob, reqAddr := a.handle(reqAddr, acl.ProtocolUDP)
 	return ob.UDP(reqAddr)
 }
 
 func (a *aclEngine) CheckUDP(reqAddr *AddrEx) error {
-	ob := a.handle(reqAddr, acl.ProtocolUDP)
+	ob, reqAddr := a.handle(reqAddr, acl.ProtocolUDP)
 	return ob.CheckUDP(reqAddr)
 }
 

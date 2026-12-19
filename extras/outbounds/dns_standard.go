@@ -18,38 +18,37 @@ const (
 
 var errCNAMEChainTooLong = errors.New("CNAME chain too long")
 
-// standardResolver is a PluggableOutbound DNS resolver that resolves hostnames
+// standardResolver looks up A and AAAA records
 // using the user-provided DNS server.
 // Based on "github.com/miekg/dns", it supports UDP, TCP & DNS-over-TLS (TCP).
 type standardResolver struct {
 	Addr   string
 	Client *dns.Client
-	Next   PluggableOutbound
 }
 
 func NewStandardResolverUDP(addr string, timeout time.Duration, next PluggableOutbound) PluggableOutbound {
-	return &standardResolver{
+	r := &standardResolver{
 		Addr: addDefaultPort(addr),
 		Client: &dns.Client{
 			Timeout: timeoutOrDefault(timeout),
 		},
-		Next: next,
 	}
+	return newDNSResolver(next, r.lookup)
 }
 
 func NewStandardResolverTCP(addr string, timeout time.Duration, next PluggableOutbound) PluggableOutbound {
-	return &standardResolver{
+	r := &standardResolver{
 		Addr: addDefaultPort(addr),
 		Client: &dns.Client{
 			Net:     "tcp",
 			Timeout: timeoutOrDefault(timeout),
 		},
-		Next: next,
 	}
+	return newDNSResolver(next, r.lookup)
 }
 
 func NewStandardResolverTLS(addr string, timeout time.Duration, sni string, insecure bool, next PluggableOutbound) PluggableOutbound {
-	return &standardResolver{
+	r := &standardResolver{
 		Addr: addDefaultPortTLS(addr),
 		Client: &dns.Client{
 			Net:     "tcp-tls",
@@ -59,8 +58,8 @@ func NewStandardResolverTLS(addr string, timeout time.Duration, sni string, inse
 				InsecureSkipVerify: insecure,
 			},
 		},
-		Next: next,
 	}
+	return newDNSResolver(next, r.lookup)
 }
 
 // addDefaultPort adds the default DNS port (53) to the address if not present.
@@ -195,61 +194,6 @@ func (r *standardResolver) lookup6WithCNAMEDepth(host string, depth int, seen ma
 	}
 }
 
-func (r *standardResolver) resolve(reqAddr *AddrEx) {
-	if tryParseIP(reqAddr) {
-		// The host is already an IP address, we don't need to resolve it.
-		return
-	}
-	type lookupResult struct {
-		ip  net.IP
-		err error
-	}
-	ch4, ch6 := make(chan lookupResult, 1), make(chan lookupResult, 1)
-	go func() {
-		var ip net.IP
-		var err error
-		for i := 0; i < standardResolverRetryTimes; i++ {
-			ip, err = r.lookup4(reqAddr.Host)
-			if err == nil {
-				break
-			}
-		}
-		ch4 <- lookupResult{ip, err}
-	}()
-	go func() {
-		var ip net.IP
-		var err error
-		for i := 0; i < standardResolverRetryTimes; i++ {
-			ip, err = r.lookup6(reqAddr.Host)
-			if err == nil {
-				break
-			}
-		}
-		ch6 <- lookupResult{ip, err}
-	}()
-	result4, result6 := <-ch4, <-ch6
-	reqAddr.ResolveInfo = &ResolveInfo{
-		IPv4: result4.ip,
-		IPv6: result6.ip,
-	}
-	if result4.err != nil {
-		reqAddr.ResolveInfo.Err = result4.err
-	} else if result6.err != nil {
-		reqAddr.ResolveInfo.Err = result6.err
-	}
-}
-
-func (r *standardResolver) TCP(reqAddr *AddrEx) (net.Conn, error) {
-	r.resolve(reqAddr)
-	return r.Next.TCP(reqAddr)
-}
-
-func (r *standardResolver) UDP(reqAddr *AddrEx) (UDPConn, error) {
-	r.resolve(reqAddr)
-	return r.Next.UDP(reqAddr)
-}
-
-func (r *standardResolver) CheckUDP(reqAddr *AddrEx) error {
-	r.resolve(reqAddr)
-	return r.Next.CheckUDP(reqAddr)
+func (r *standardResolver) lookup(host string) *ResolveInfo {
+	return lookupBoth(host, r.lookup4, r.lookup6, standardResolverRetryTimes)
 }

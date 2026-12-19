@@ -63,3 +63,12 @@ func TestPasswordAuthenticator(t *testing.T) {
 		})
 	}
 }
+
+func TestPasswordRejectsMalformedConfiguration(t *testing.T) {
+	for _, value := range []string{"", "\x00", "bad\xFF", "a\r\nb"} {
+		a := &PasswordAuthenticator{Password: value}
+		if ok, id := a.Authenticate(nil, value, 0); ok || id != "" {
+			t.Fatal("accepted invalid credential")
+		}
+	}
+}

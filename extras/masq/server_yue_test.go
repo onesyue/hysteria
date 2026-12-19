@@ -1,65 +1,67 @@
 package masq
 
 import (
-	"bufio"
-	"net"
 	"net/http"
-	"strings"
+	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestMasqTCPServerRejectsConnect(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
-
-	called := false
-	srv := &MasqTCPServer{
+	s := &MasqTCPServer{
 		QUICPort: 443,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			called = true
-			w.WriteHeader(http.StatusOK)
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, http.MethodGet, r.Method)
+			r.Header.Set("X-Test", "ok")
+			w.Header().Set("Alt-Svc", "clear")
+			w.WriteHeader(http.StatusCreated)
 		}),
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.ListenAndServeHTTP(addr)
-	}()
-
-	var conn net.Conn
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err = net.DialTimeout("tcp", addr, 200*time.Millisecond)
-		if err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	for _, redirect := range []bool{false, true} {
+		w := httptest.NewRecorder()
+		s.handler(redirect)(w, httptest.NewRequest(http.MethodConnect, "example.test:443", nil))
+		require.Equal(t, http.StatusMethodNotAllowed, w.Code)
 	}
-	require.NoError(t, err)
-	defer conn.Close()
 
-	_, err = conn.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
-	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header = nil
+	s.handler(false)(w, r)
+	require.Nil(t, r.Header, "modified caller's request")
+	require.Equal(t, http.StatusCreated, w.Code)
+	require.Equal(t, `h3=":443"; ma=2592000`, w.Result().Header.Get("Alt-Svc"))
 
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
-	require.False(t, called)
+	w = httptest.NewRecorder()
+	s.handler(true)(w, r)
+	require.Equal(t, http.StatusMovedPermanently, w.Code)
+	require.Equal(t, "https://example.com/", w.Header().Get("Location"))
+}
 
-	conn2, err := net.DialTimeout("tcp", addr, time.Second)
-	require.NoError(t, err)
-	defer conn2.Close()
-	_, err = conn2.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"))
-	require.NoError(t, err)
-	resp2, err := http.ReadResponse(bufio.NewReader(conn2), &http.Request{Method: http.MethodGet})
-	require.NoError(t, err)
-	defer resp2.Body.Close()
-	require.Equal(t, http.StatusOK, resp2.StatusCode)
-	require.True(t, strings.Contains(resp2.Header.Get("Alt-Svc"), `h3=":443"`))
-	require.True(t, called)
+type nilHeaderWriter struct{ *httptest.ResponseRecorder }
+
+func (nilHeaderWriter) Header() http.Header { return nil }
+
+func TestMasqInvalidRequests(t *testing.T) {
+	s := &MasqTCPServer{}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, redirect := range []bool{false, true} {
+		handle := s.handler(redirect)
+		for _, req := range []*http.Request{nil, {}} {
+			w := httptest.NewRecorder()
+			handle(w, req)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+		}
+		w := nilHeaderWriter{httptest.NewRecorder()}
+		handle(w, r)
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		handle(nil, r)
+	}
+	w := httptest.NewRecorder()
+	s.handler(false)(w, r)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	broken := nilHeaderWriter{httptest.NewRecorder()}
+	newAltSvcHijackResponseWriter(broken, 443).WriteHeader(http.StatusOK)
+	require.Equal(t, http.StatusOK, broken.Code)
 }
