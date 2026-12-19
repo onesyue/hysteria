@@ -31,7 +31,8 @@ func TestSentDatagramRejectNeverDisconnects(t *testing.T) {
 	conn := &fakeUDPConn{maxDatagram: 1200}
 	logger := &sentVerdictLogger{verdict: TrafficReject}
 	io := &udpIOImpl{Conn: conn, AuthID: "u", TrafficLogger: logger}
-	if err := sendMessageAutoFrag(io, make([]byte, 4096), msgOfSize(1400)); err != nil {
+	session := &udpSessionEntry{IO: io}
+	if err := session.sendMessageAutoFrag(make([]byte, 4096), msgOfSize(1400)); err != nil {
 		t.Fatalf("rejected sent datagram returned %v", err)
 	}
 	if conn.closed {

@@ -31,6 +31,8 @@ type udpConn struct {
 	SendFunc  func([]byte, *protocol.UDPMessage) error
 	CloseFunc func()
 	Closed    bool
+
+	lastPacketID uint16 // owned by Send
 }
 
 func (u *udpConn) Receive() ([]byte, string, error) {
@@ -64,8 +66,10 @@ func (u *udpConn) Send(data []byte, addr string) error {
 	err := u.SendFunc(u.SendBuf, msg)
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
-		// Message too large, try fragmentation
-		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
+		// The receiver remembers the last fragmented ID even across whole
+		// packets. Cycle through every nonzero ID before reusing one.
+		u.lastPacketID = u.lastPacketID%0xFFFF + 1
+		msg.PacketID = u.lastPacketID
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		for _, fMsg := range fMsgs {
 			err := u.SendFunc(u.SendBuf, &fMsg)
@@ -156,11 +160,12 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 	m.nextID++
 
 	conn := &udpConn{
-		ID:        id,
-		D:         &frag.Defragger{},
-		ReceiveCh: make(chan *protocol.UDPMessage, udpMessageChanSize),
-		SendBuf:   make([]byte, protocol.MaxUDPSize),
-		SendFunc:  m.io.SendMessage,
+		ID:           id,
+		D:            &frag.Defragger{},
+		ReceiveCh:    make(chan *protocol.UDPMessage, udpMessageChanSize),
+		SendBuf:      make([]byte, protocol.MaxUDPSize),
+		SendFunc:     m.io.SendMessage,
+		lastPacketID: uint16(rand.IntN(0xFFFF)),
 	}
 	conn.CloseFunc = func() {
 		m.mutex.Lock()

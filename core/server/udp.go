@@ -48,6 +48,8 @@ type udpSessionEntry struct {
 	closed   bool
 
 	aclCache map[string]error
+
+	lastPacketID uint16 // owned by receiveLoop
 }
 
 func newUDPSessionEntry(
@@ -61,8 +63,9 @@ func newUDPSessionEntry(
 		Last: utils.NewAtomicTime(time.Now()),
 		IO:   io,
 
-		DialFunc: dialFunc,
-		ExitFunc: exitFunc,
+		DialFunc:     dialFunc,
+		ExitFunc:     exitFunc,
+		lastPacketID: uint16(rand.IntN(0xFFFF)),
 	}
 
 	return e
@@ -248,7 +251,7 @@ func (e *udpSessionEntry) receiveLoop() {
 		// DatagramFrame synchronously before queueing, so returning msgBufPtr
 		// before blocking in ReadFrom cuts idle per-session buffer retention by 50%.
 		msgBufPtr := udpMsgBufPool.Get().(*[protocol.MaxUDPSize]byte)
-		err = sendMessageAutoFrag(e.IO, msgBufPtr[:], &msg)
+		err = e.sendMessageAutoFrag(msgBufPtr[:], &msg)
 		udpMsgBufPool.Put(msgBufPtr)
 		if err != nil {
 			e.CloseWithErr(err)
@@ -260,15 +263,17 @@ func (e *udpSessionEntry) receiveLoop() {
 // sendMessageAutoFrag tries to send a UDP message as a whole first,
 // but if it fails due to quic.ErrMessageTooLarge, it tries again by
 // fragmenting the message.
-func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
-	err := io.SendMessage(buf, msg)
+func (e *udpSessionEntry) sendMessageAutoFrag(buf []byte, msg *protocol.UDPMessage) error {
+	err := e.IO.SendMessage(buf, msg)
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
-		// Message too large, try fragmentation
-		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
+		// The receiver remembers the last fragmented ID even across whole
+		// packets. Cycle through every nonzero ID before reusing one.
+		e.lastPacketID = e.lastPacketID%0xFFFF + 1
+		msg.PacketID = e.lastPacketID
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		for _, fMsg := range fMsgs {
-			err := io.SendMessage(buf, &fMsg)
+			err := e.IO.SendMessage(buf, &fMsg)
 			if err != nil {
 				return err
 			}

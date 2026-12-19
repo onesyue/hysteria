@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"go.uber.org/goleak"
@@ -119,4 +120,34 @@ func TestUDPSessionManager(t *testing.T) {
 	time.Sleep(1 * time.Second)
 	assert.Zero(t, sm.Count(), "session count should be 0")
 	goleak.VerifyNone(t)
+}
+
+func TestUpstreamFragmentIDs(t *testing.T) {
+	seen := make(map[uint16]bool)
+	var first uint16
+	conn := &udpConn{
+		lastPacketID: 0xFFFE, // include wraparound
+		SendFunc: func(_ []byte, m *protocol.UDPMessage) error {
+			if m.FragCount == 1 {
+				return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 64}
+			}
+			if m.FragID == 0 {
+				first = m.PacketID
+				if first == 0 || seen[first] {
+					t.Fatalf("invalid or reused fragment ID %d after %d packets", first, len(seen))
+				}
+				seen[first] = true
+			} else if m.PacketID != first {
+				t.Fatalf("fragments use IDs %d and %d", first, m.PacketID)
+			}
+			return nil
+		},
+	}
+	payload := make([]byte, 64)
+	for range 2048 {
+		if err := conn.Send(payload, "192.0.2.1:53"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assert.Len(t, seen, 2048)
 }

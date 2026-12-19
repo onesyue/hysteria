@@ -91,7 +91,8 @@ func TestFragmentedDownstreamUDPIsBilledOnce(t *testing.T) {
 	io := newAccountingIO(conn, logger)
 
 	buf := make([]byte, 4096)
-	if err := sendMessageAutoFrag(io, buf, msgOfSize(payload)); err != nil {
+	session := &udpSessionEntry{IO: io}
+	if err := session.sendMessageAutoFrag(buf, msgOfSize(payload)); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	if len(conn.sent) < 2 {
@@ -110,7 +111,8 @@ func TestUnfragmentedDownstreamUDPIsStillBilledExactlyOnce(t *testing.T) {
 	logger := &countingTrafficLogger{allow: true}
 	io := newAccountingIO(conn, logger)
 
-	if err := sendMessageAutoFrag(io, make([]byte, 4096), msgOfSize(payload)); err != nil {
+	session := &udpSessionEntry{IO: io}
+	if err := session.sendMessageAutoFrag(make([]byte, 4096), msgOfSize(payload)); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	if logger.calls != 1 || logger.tx != payload {
@@ -198,7 +200,8 @@ func TestDownstreamUDPReachesSentTrafficLoggerAfterTheSend(t *testing.T) {
 		logger := &sentAwareTrafficLogger{allow: allow}
 		io := &udpIOImpl{Conn: conn, AuthID: "u", TrafficLogger: logger}
 
-		err := sendMessageAutoFrag(io, make([]byte, 4096), msgOfSize(1400))
+		session := &udpSessionEntry{IO: io}
+		err := session.sendMessageAutoFrag(make([]byte, 4096), msgOfSize(1400))
 		if allow && err != nil {
 			t.Fatalf("send: %v", err)
 		}
@@ -247,4 +250,33 @@ func (c *receiveOnceUDPConn) ReceiveDatagram(context.Context) ([]byte, error) {
 	d := c.datagram
 	c.datagram = nil
 	return d, nil
+}
+
+func TestDownstreamFragmentIDs(t *testing.T) {
+	conn := &fakeUDPConn{maxDatagram: 64}
+	sender := &udpSessionEntry{IO: &udpIOImpl{Conn: conn}, lastPacketID: 0xFFFE}
+	buf := make([]byte, protocol.MaxUDPSize)
+	seen := make(map[uint16]bool)
+	for range 2048 {
+		conn.sent = conn.sent[:0]
+		if err := sender.sendMessageAutoFrag(buf, msgOfSize(64)); err != nil {
+			t.Fatal(err)
+		}
+		if len(conn.sent) != 2 {
+			t.Fatalf("got %d fragments, want 2", len(conn.sent))
+		}
+		first, err := protocol.ParseUDPMessage(conn.sent[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		last, err := protocol.ParseUDPMessage(conn.sent[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := first.PacketID
+		if id == 0 || seen[id] || id != last.PacketID {
+			t.Fatalf("invalid or reused fragment IDs %d and %d after %d packets", id, last.PacketID, len(seen))
+		}
+		seen[id] = true
+	}
 }
