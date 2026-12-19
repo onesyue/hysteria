@@ -13,3 +13,7 @@ import (
 func SetupUDPPortRedirect(listenAddr *net.UDPAddr, ports eUtils.PortUnion) (io.Closer, error) {
 	return nil, errors.New("server port-range listening is only supported on Linux")
 }
+
+func inspectBackend(*net.UDPAddr) (string, bool) {
+	return "", false
+}

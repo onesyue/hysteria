@@ -8,8 +8,12 @@ import (
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 )
 
-type commandRunner interface {
+type commandLookup interface {
 	LookPath(file string) (string, error)
+}
+
+type commandRunner interface {
+	commandLookup
 	Run(name string, args ...string) error
 }
 

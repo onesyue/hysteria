@@ -44,6 +44,10 @@ func (c *closerFuncs) add(fn func()) {
 }
 
 func (c *closerFuncs) Close() error {
+	// A no-op setup can return a typed nil stored in an io.Closer.
+	if c == nil {
+		return nil
+	}
 	c.once.Do(func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -64,22 +68,43 @@ func SetupUDPPortRedirect(listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*clo
 }
 
 func setupUDPPortRedirectWithRunner(r commandRunner, listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
-	redirects := redirectPortUnion(ports)
+	plan, redirects := planUDPPortRedirect(listenAddr, ports, "")
+	if err := plan.Err(); err != nil {
+		return nil, err
+	}
 	if len(redirects) == 0 {
 		return nil, nil
 	}
+	if selectBackend(r) == "nftables" {
+		return setupNFTablesRedirect(r, listenAddr, ports, redirects)
+	}
+	return setupIPTablesRedirect(r, listenAddr, ports, redirects)
+}
+
+func selectBackend(r commandLookup) string {
 	switch strings.ToLower(os.Getenv(firewallBackendEnv)) {
 	case "nftables", "nft":
-		return setupNFTablesRedirect(r, listenAddr, ports, redirects)
+		return "nftables"
 	case "iptables", "ipt":
-		return setupIPTablesRedirect(r, listenAddr, ports, redirects)
+		return "iptables"
 	default:
 		// Auto-detect: prefer nftables, fall back to iptables.
 		if _, err := r.LookPath("nft"); err == nil {
-			return setupNFTablesRedirect(r, listenAddr, ports, redirects)
+			return "nftables"
 		}
-		return setupIPTablesRedirect(r, listenAddr, ports, redirects)
+		return "iptables"
 	}
+}
+
+func inspectBackend(addr *net.UDPAddr) (string, bool) {
+	r := osCommandRunner{}
+	backend := selectBackend(r)
+	if backend == "nftables" {
+		_, err := r.LookPath("nft")
+		return backend, err == nil
+	}
+	_, err := iptablesBinariesForAddr(r, addr)
+	return backend, err == nil
 }
 
 func setupNFTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redirects eUtils.PortUnion) (*closerFuncs, error) {
@@ -212,7 +237,7 @@ func nftPortExpr(portRange eUtils.PortRange) string {
 	return fmt.Sprintf("%d-%d", portRange.Start, portRange.End)
 }
 
-func iptablesBinariesForAddr(r commandRunner, addr *net.UDPAddr) ([]string, error) {
+func iptablesBinariesForAddr(r commandLookup, addr *net.UDPAddr) ([]string, error) {
 	if addr.IP == nil || addr.IP.IsUnspecified() {
 		if _, err := r.LookPath("iptables"); err != nil {
 			return nil, err

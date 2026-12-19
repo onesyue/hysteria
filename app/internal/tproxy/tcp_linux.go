@@ -19,6 +19,9 @@ type TCPEventLogger interface {
 }
 
 func (r *TCPTProxy) ListenAndServe(laddr *net.TCPAddr) error {
+	if err := r.Diagnostics(laddr, "").Err(); err != nil {
+		return err
+	}
 	listener, err := tproxy.ListenTCP("tcp", laddr)
 	if err != nil {
 		return err

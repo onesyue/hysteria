@@ -26,6 +26,9 @@ type UDPEventLogger interface {
 }
 
 func (r *UDPTProxy) ListenAndServe(laddr *net.UDPAddr) error {
+	if err := r.Diagnostics(laddr, "").Err(); err != nil {
+		return err
+	}
 	conn, err := tproxy.ListenUDP("udp", laddr)
 	if err != nil {
 		return err
