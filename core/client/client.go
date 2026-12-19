@@ -64,8 +64,9 @@ type clientImpl struct {
 	tr      *quic.Transport
 	conn    *quic.Conn
 
-	udpSM     *udpSessionManager
-	closeOnce sync.Once
+	udpSM            *udpSessionManager
+	closeOnce        sync.Once
+	closeDiagnostics func()
 }
 
 func (c *clientImpl) connect() (*HandshakeInfo, error) {
@@ -175,8 +176,16 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 	c.pktConn = pktConn
 	c.tr = tr
 	c.conn = conn
+	d := c.config.Diagnostics
+	if d != nil {
+		d.connectionsOpened.Add(1)
+		d.activeConnections.Add(1)
+		// A peer may close the connection without a local Close call.
+		c.closeDiagnostics = sync.OnceFunc(func() { d.activeConnections.Add(-1) })
+		context.AfterFunc(conn.Context(), c.closeDiagnostics)
+	}
 	if authResp.UDPEnabled {
-		c.udpSM = newUDPSessionManager(&udpIOImpl{Conn: conn})
+		c.udpSM = newUDPSessionManager(&udpIOImpl{Conn: conn, diagnostics: d}, d)
 	}
 	return &HandshakeInfo{
 		UDPEnabled:  authResp.UDPEnabled,
@@ -250,6 +259,9 @@ func (c *clientImpl) Close() error {
 		_ = c.conn.CloseWithError(closeErrCodeOK, "")
 		_ = c.tr.Close()
 		_ = c.pktConn.Close()
+		if c.closeDiagnostics != nil {
+			c.closeDiagnostics()
+		}
 	})
 	return nil
 }
@@ -322,7 +334,8 @@ func (c *tcpConn) SetWriteDeadline(t time.Time) error {
 }
 
 type udpIOImpl struct {
-	Conn *quic.Conn
+	Conn        *quic.Conn
+	diagnostics *Diagnostics
 
 	lastAddr string // Address of the last message received
 }
@@ -349,5 +362,12 @@ func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
 	if msgN < 0 {
 		return coreErrs.ProtocolError{Message: "UDP message exceeds send buffer"}
 	}
-	return io.Conn.SendDatagram(buf[:msgN])
+	if err := io.Conn.SendDatagram(buf[:msgN]); err != nil {
+		return err
+	}
+	if d := io.diagnostics; d != nil {
+		d.udpSentDatagrams.Add(1)
+		d.udpSentBytes.Add(uint64(len(msg.Data)))
+	}
+	return nil
 }

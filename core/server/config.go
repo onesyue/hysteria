@@ -53,6 +53,9 @@ type Config struct {
 	// unauthenticated connection lives until the QUIC idle timeout, however
 	// many HTTP/3 requests it keeps sending to the masquerade handler.
 	AuthTimeout time.Duration
+	// Diagnostics optionally collects aggregate session and UDP counters.
+	// Leave nil to disable collection.
+	Diagnostics *Diagnostics
 }
 
 // fill fills the fields that are not set by the user with default values when possible,

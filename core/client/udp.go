@@ -108,7 +108,8 @@ func (u *udpConn) Close() error {
 }
 
 type udpSessionManager struct {
-	io udpIO
+	io          udpIO
+	diagnostics *Diagnostics
 
 	mutex  sync.RWMutex
 	m      map[uint32]*udpConn
@@ -117,11 +118,12 @@ type udpSessionManager struct {
 	closed bool
 }
 
-func newUDPSessionManager(io udpIO) *udpSessionManager {
+func newUDPSessionManager(io udpIO, diagnostics *Diagnostics) *udpSessionManager {
 	m := &udpSessionManager{
-		io:     io,
-		m:      make(map[uint32]*udpConn),
-		nextID: 1,
+		io:          io,
+		diagnostics: diagnostics,
+		m:           make(map[uint32]*udpConn),
+		nextID:      1,
 	}
 	go m.run()
 	return m
@@ -154,15 +156,24 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 
 	conn, ok := m.m[msg.SessionID]
 	if !ok {
-		// Ignore message from unknown session
+		if d := m.diagnostics; d != nil {
+			d.udpUnknownSessionDrops.Add(1)
+		}
 		return
 	}
 
+	// Defragmentation may replace msg.Data as soon as ReceiveCh accepts it.
+	size := len(msg.Data)
 	select {
 	case conn.ReceiveCh <- msg:
-		// OK
+		if d := m.diagnostics; d != nil {
+			d.udpReceivedDatagrams.Add(1)
+			d.udpReceivedBytes.Add(uint64(size))
+		}
 	default:
-		// Channel full, drop the message
+		if d := m.diagnostics; d != nil {
+			d.udpQueueDrops.Add(1)
+		}
 	}
 }
 
@@ -191,6 +202,10 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 		m.close(conn)
 	}
 	m.m[id] = conn
+	if d := m.diagnostics; d != nil {
+		d.udpSessionsOpened.Add(1)
+		d.activeUDPSessions.Add(1)
+	}
 
 	return conn, nil
 }
@@ -199,6 +214,9 @@ func (m *udpSessionManager) close(conn *udpConn) {
 	if !conn.closed.Swap(true) {
 		close(conn.ReceiveCh)
 		delete(m.m, conn.ID)
+		if d := m.diagnostics; d != nil {
+			d.activeUDPSessions.Add(-1)
+		}
 	}
 }
 

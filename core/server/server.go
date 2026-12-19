@@ -249,6 +249,9 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 	}
 	// If the client is authenticated, we need to log the disconnect event
 	if authenticated {
+		if d := s.config.Diagnostics; d != nil {
+			d.activeConnections.Add(-1)
+		}
 		if tl := s.config.TrafficLogger; tl != nil {
 			tl.LogOnlineState(authID, false)
 		}
@@ -348,6 +351,10 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Publish the authenticated state only after registration succeeds.
 			h.authenticated = true
 			h.authID = id
+			if d := h.config.Diagnostics; d != nil {
+				d.connectionsOpened.Add(1)
+				d.activeConnections.Add(1)
+			}
 			h.preAuth.markAuthenticated(h.conn)
 			if h.config.IgnoreClientBandwidth {
 				// Ignore client bandwidth and use the configured congestion controller.
@@ -392,6 +399,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						Conn:          h.conn,
 						AuthID:        id,
 						TrafficLogger: h.config.TrafficLogger,
+						diagnostics:   h.config.Diagnostics,
 						RequestHook:   h.config.RequestHook,
 						Outbound:      h.config.Outbound,
 						Context:       h.conn.Context(),
@@ -403,6 +411,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						h.config.UDPIdleTimeout,
 						h.config.MaxUDPSessions,
 					)
+					sm.diagnostics = h.config.Diagnostics
 					udpIO.CanAdmitSession = sm.canAdmit
 					_ = sm.Run()
 				}()
@@ -600,6 +609,7 @@ type udpQUICConn interface {
 
 // udpIOImpl is the IO implementation for udpSessionManager with TrafficLogger support
 type udpIOImpl struct {
+	diagnostics     *Diagnostics
 	Context         context.Context
 	Conn            udpQUICConn
 	AuthID          string
@@ -627,6 +637,9 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 		// A local resource rejection is not forwarded traffic: discard it
 		// before either legacy or verdict loggers can bill it or spend tokens.
 		if io.CanAdmitSession != nil && !io.CanAdmitSession(udpMsg.SessionID) {
+			if d := io.diagnostics; d != nil {
+				d.udpSessionLimitDrops.Add(1)
+			}
 			continue
 		}
 		io.lastAddr = udpMsg.Addr
@@ -637,20 +650,22 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 				// datagram is dropped here instead of queued (yue fork).
 				switch vl.LogDatagramTraffic(io.AuthID, uint64(len(udpMsg.Data)), 0) {
 				case TrafficAccept:
-					return udpMsg, nil
+					// Record accepted traffic below, as for legacy loggers.
 				case TrafficReject:
 					continue
 				default:
 					_ = io.Conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 					return nil, errDisconnect
 				}
-			}
-			ok := io.TrafficLogger.LogTraffic(io.AuthID, uint64(len(udpMsg.Data)), 0)
-			if !ok {
+			} else if !io.TrafficLogger.LogTraffic(io.AuthID, uint64(len(udpMsg.Data)), 0) {
 				// TrafficLogger requested to disconnect the client
 				_ = io.Conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 				return nil, errDisconnect
 			}
+		}
+		if d := io.diagnostics; d != nil {
+			d.udpReceivedDatagrams.Add(1)
+			d.udpReceivedBytes.Add(uint64(len(udpMsg.Data)))
 		}
 		return udpMsg, nil
 	}
@@ -683,6 +698,10 @@ func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
 	}
 	if err := io.Conn.SendDatagram(buf[:msgN]); err != nil {
 		return err
+	}
+	if d := io.diagnostics; d != nil {
+		d.udpSentDatagrams.Add(1)
+		d.udpSentBytes.Add(uint64(len(msg.Data)))
 	}
 	if io.TrafficLogger != nil {
 		if vl, isVerdict := io.TrafficLogger.(TrafficVerdictLogger); isVerdict {

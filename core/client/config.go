@@ -27,6 +27,9 @@ type Config struct {
 	CongestionConfig CongestionConfig
 	BandwidthConfig  BandwidthConfig
 	FastOpen         bool
+	// Diagnostics optionally collects aggregate session and UDP counters.
+	// Leave nil to disable collection.
+	Diagnostics *Diagnostics
 
 	filled bool // whether the fields have been verified and filled
 }

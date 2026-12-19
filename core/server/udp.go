@@ -328,6 +328,7 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 // Similar to standard NAT, a UDP session is destroyed when no UDP message is received
 // for a certain period of time (specified by idleTimeout).
 type udpSessionManager struct {
+	diagnostics *Diagnostics
 	workers     sync.WaitGroup
 	io          udpIO
 	eventLogger udpEventLogger
@@ -481,6 +482,12 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			m.mutex.Lock()
 			if m.m[entry.ID] == entry {
 				delete(m.m, entry.ID)
+				if d := m.diagnostics; d != nil {
+					d.activeUDPSessions.Add(-1)
+					if idle {
+						d.udpIdleCloses.Add(1)
+					}
+				}
 			}
 			m.mutex.Unlock()
 			if m.eventLogger != nil {
@@ -492,6 +499,10 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 
 		// Insert the session into the map
 		m.m[msg.SessionID] = entry
+		if d := m.diagnostics; d != nil {
+			d.udpSessionsOpened.Add(1)
+			d.activeUDPSessions.Add(1)
+		}
 		m.startIdleCleanupLocked()
 	}
 	m.mutex.Unlock()
