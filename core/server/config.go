@@ -98,17 +98,20 @@ func (c *Config) fill() error {
 		return errors.ConfigError{Field: "QUICConfig.InitialPacketSize", Reason: "must be zero or between 1200 and 1452"}
 	}
 	c.QUICConfig.DisablePathMTUDiscovery = c.QUICConfig.DisablePathMTUDiscovery || pmtud.DisablePathMTUDiscovery
+	// A retry must not mistake a rejected setting for an empty default.
+	cc := c.CongestionConfig
 	var err error
-	c.CongestionConfig.Type, err = congestion.NormalizeType(c.CongestionConfig.Type)
+	cc.Type, err = congestion.NormalizeType(cc.Type)
 	if err != nil {
 		return errors.ConfigError{Field: "CongestionConfig.Type", Reason: err.Error()}
 	}
-	if c.CongestionConfig.Type == congestion.TypeBBR {
-		c.CongestionConfig.BBRProfile, err = congestion.NormalizeBBRProfile(c.CongestionConfig.BBRProfile)
+	if cc.Type == congestion.TypeBBR {
+		cc.BBRProfile, err = congestion.NormalizeBBRProfile(cc.BBRProfile)
 		if err != nil {
 			return errors.ConfigError{Field: "CongestionConfig.BBRProfile", Reason: err.Error()}
 		}
 	}
+	c.CongestionConfig = cc
 	if c.Conn == nil {
 		return errors.ConfigError{Field: "Conn", Reason: "must be set"}
 	}
