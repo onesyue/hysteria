@@ -262,7 +262,20 @@ func (u *udpHopPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	}
 	// Snapshot the socket and destination together. Close and deadlines
 	// need the lock to interrupt a blocked write.
-	conn, dst := u.currentConn, u.Addrs[u.addrIndex]
+	conn, dst, stop := u.currentConn, u.Addrs[u.addrIndex], u.currentStop
+	u.connMutex.RUnlock()
+	n, err = conn.WriteTo(b, dst)
+	if n != 0 || !errors.Is(err, net.ErrClosed) {
+		return n, err
+	}
+	// Two hops can retire this socket while the write is blocked. Retry
+	// once only if that generation was retired and no bytes were sent.
+	u.connMutex.RLock()
+	if u.closed || stop == u.currentStop || stop == u.prevStop {
+		u.connMutex.RUnlock()
+		return n, err
+	}
+	conn, dst = u.currentConn, u.Addrs[u.addrIndex]
 	u.connMutex.RUnlock()
 	return conn.WriteTo(b, dst)
 }

@@ -295,3 +295,25 @@ func TestHopCloseUnblocksWrite(t *testing.T) {
 	}
 	require.ErrorIs(t, <-writeDone, net.ErrClosed)
 }
+
+func TestHopWriteSurvivesSocketRetirement(t *testing.T) {
+	first := &blockedWriter{started: make(chan struct{}), closedCh: make(chan struct{})}
+	sockets := []net.PacketConn{first, &stubPacketConn{}, &stubPacketConn{}}
+	conn, err := NewUDPHopPacketConn(&UDPHopAddr{Ports: []uint16{1}}, HopIntervalConfig{}, func() (net.PacketConn, error) {
+		sock := sockets[0]
+		sockets = sockets[1:]
+		return sock, nil
+	})
+	require.NoError(t, err)
+	defer conn.Close()
+	u := conn.(*udpHopPacketConn)
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.WriteTo([]byte("payload"), nil)
+		done <- err
+	}()
+	<-first.started
+	u.hop(time.Second)
+	u.hop(time.Second)
+	require.NoError(t, <-done)
+}
