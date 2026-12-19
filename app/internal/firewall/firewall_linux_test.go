@@ -16,6 +16,7 @@ type fakeRunner struct {
 	paths map[string]bool
 	cmds  [][]string
 	fail  int
+	errs  map[int]error
 }
 
 func (r *fakeRunner) LookPath(file string) (string, error) {
@@ -30,7 +31,7 @@ func (r *fakeRunner) Run(name string, args ...string) error {
 	if r.fail > 0 && len(r.cmds) == r.fail {
 		return errors.New("boom")
 	}
-	return nil
+	return r.errs[len(r.cmds)]
 }
 
 func TestSetupUDPPortRedirectWithRunnerNFTables(t *testing.T) {
@@ -290,5 +291,70 @@ func TestUDPPortRedirectDestinationScope(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRejectRedirectBeforeBackend(t *testing.T) {
+	// A nil runner makes even a backend lookup observable.
+	for _, tc := range []struct {
+		name  string
+		addr  *net.UDPAddr
+		ports eUtils.PortUnion
+		noOp  bool
+	}{
+		{"nil listener", nil, eUtils.PortUnion{{Start: 1, End: 2}}, false},
+		{"reversed", &net.UDPAddr{Port: 65535}, eUtils.PortUnion{{Start: 65535, End: 1}}, false},
+		{"empty", nil, nil, true},
+		{"single", nil, eUtils.PortUnion{{Start: 1, End: 1}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := setupUDPPortRedirectWithRunner(nil, tc.addr, tc.ports)
+			if c != nil || (err == nil) != tc.noOp {
+				t.Fatal("unexpected redirect result")
+			}
+		})
+	}
+}
+
+func TestRedirectRollbackErrors(t *testing.T) {
+	setup, cleanup := errors.New("setup"), errors.New("cleanup")
+	for _, tc := range []struct {
+		name         string
+		failAt, last int
+	}{
+		{"nft", 2, 3}, // add chain fails, delete table
+		{"ipt", 4, 7}, // output fails, remove prerouting, flush, delete
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(firewallBackendEnv, tc.name)
+			r := &fakeRunner{
+				paths: map[string]bool{"iptables": true, "ip6tables": true},
+				errs:  map[int]error{tc.failAt: setup, tc.failAt + 1: cleanup},
+			}
+			_, err := setupUDPPortRedirectWithRunner(r, &net.UDPAddr{Port: 1}, eUtils.PortUnion{{Start: 1, End: 2}})
+			if !errors.Is(err, setup) || !errors.Is(err, cleanup) || len(r.cmds) != tc.last {
+				t.Fatal("lost installation or rollback failure, or incomplete rollback")
+			}
+		})
+	}
+}
+
+func TestRedirectConcurrentClose(t *testing.T) {
+	failure := errors.New("flush")
+	r := &fakeRunner{paths: map[string]bool{"iptables": true, "ip6tables": true}, errs: map[int]error{11: failure}}
+	ports := eUtils.PortUnion{{Start: 1, End: 2}}
+	c, err := setupIPTablesRedirect(r, &net.UDPAddr{Port: 1}, ports, redirectPortUnion(ports))
+	require.NoError(t, err)
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- c.Close() }()
+	}
+	for range 2 {
+		if !errors.Is(<-results, failure) {
+			t.Fatal("close lost cleanup failure")
+		}
+	}
+	if len(r.cmds) != 16 || r.cmds[15][4] != "-X" {
+		t.Fatal("cleanup did not run exactly once to completion")
 	}
 }

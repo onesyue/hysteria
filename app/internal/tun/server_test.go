@@ -293,3 +293,46 @@ func (c *mockPacketConn) SetReadDeadline(time.Time) error {
 func (c *mockPacketConn) SetWriteDeadline(time.Time) error {
 	return nil
 }
+
+func TestServeRejectsInvalidConfig(t *testing.T) {
+	var missing *Server
+	require.ErrorIs(t, missing.Serve(), errInvalidConfig)
+	require.ErrorIs(t, (&Server{}).Serve(), errInvalidConfig)
+
+	cleanup := errors.New("cleanup")
+	var order []int
+	s := &Server{HyClient: failingHyClient{}, closers: []io.Closer{
+		closerFunc(func() error { order = append(order, 1); return nil }),
+		closerFunc(func() error { order = append(order, 2); return cleanup }),
+	}}
+	err := s.Serve()
+	require.ErrorIs(t, err, errInvalidConfig)
+	require.ErrorIs(t, err, cleanup)
+	require.NoError(t, s.Close())
+	require.Equal(t, []int{2, 1}, order)
+	require.ErrorIs(t, s.Serve(), net.ErrClosed)
+}
+
+func TestServePreservesActiveWaiter(t *testing.T) {
+	done := make(chan struct{})
+	s := &Server{done: done}
+	require.ErrorIs(t, s.Serve(), errAlreadyServing)
+	require.NoError(t, s.Close())
+	select {
+	case <-done:
+	default:
+		t.Fatal("active server was left waiting")
+	}
+}
+
+func TestStartRequiresUsableFamily(t *testing.T) {
+	addr := netip.AddrFrom16([16]byte{0x20, 1, 0xd, 0xb8})
+	s := &Server{Timeout: time.Second, Inet6Address: []netip.Prefix{netip.PrefixFrom(addr, 127)}}
+	require.ErrorIs(t, s.start(func() bool {
+		t.Fatal("probed capabilities without a client")
+		return false
+	}), errInvalidConfig)
+	s.HyClient = failingHyClient{}
+	require.ErrorIs(t, s.start(func() bool { return false }), errInvalidConfig)
+	require.Empty(t, s.closers)
+}
