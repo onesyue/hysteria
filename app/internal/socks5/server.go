@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
+	"sync"
 
 	"github.com/txthinking/socks5"
 
@@ -45,7 +47,15 @@ func (s *Server) dispatch(conn net.Conn) {
 	}
 	// Negotiation ok, get and handle the request
 	req, err := socks5.NewRequestFrom(conn)
+	if err == socks5.ErrBadRequest {
+		_ = sendSimpleReply(conn, socks5.RepAddressNotSupported)
+	}
 	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	if req.Rsv != 0 {
+		_ = sendSimpleReply(conn, socks5.RepServerFailure)
 		_ = conn.Close()
 		return
 	}
@@ -58,7 +68,7 @@ func (s *Server) dispatch(conn net.Conn) {
 			_ = conn.Close()
 			return
 		}
-		s.handleUDP(conn, req)
+		s.handleUDP(conn)
 	default:
 		_ = sendSimpleReply(conn, socks5.RepCommandNotSupported)
 		_ = conn.Close()
@@ -100,6 +110,9 @@ func (s *Server) negotiate(conn net.Conn) (bool, error) {
 	if serverMethod == socks5.MethodUsernamePassword {
 		req, err := socks5.NewUserPassNegotiationRequestFrom(conn)
 		if err != nil {
+			if err == socks5.ErrBadRequest {
+				_, _ = socks5.NewUserPassNegotiationReply(socks5.UserPassStatusFailure).WriteTo(conn)
+			}
 			return false, err
 		}
 		ok := s.AuthFunc(string(req.Uname), string(req.Passwd))
@@ -144,7 +157,10 @@ func (s *Server) handleTCP(conn net.Conn, req *socks5.Request) {
 	defer rConn.Close()
 
 	// Send reply and start relaying
-	_ = sendSimpleReply(conn, socks5.RepSuccess)
+	if err := sendSimpleReply(conn, socks5.RepSuccess); err != nil {
+		closeErr = err
+		return
+	}
 	copyErrChan := make(chan error, 2)
 	go func() {
 		_, err := io.Copy(rConn, conn)
@@ -157,9 +173,7 @@ func (s *Server) handleTCP(conn net.Conn, req *socks5.Request) {
 	closeErr = <-copyErrChan
 }
 
-func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
-	defer conn.Close()
-
+func (s *Server) handleUDP(conn net.Conn) {
 	// UDP request & error log
 	if s.EventLogger != nil {
 		s.EventLogger.UDPRequest(conn.RemoteAddr())
@@ -170,6 +184,18 @@ func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
 			s.EventLogger.UDPError(conn.RemoteAddr(), closeErr)
 		}
 	}()
+
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer conn.Close()
+
+	// The association is bound to the TCP peer (RFC 1928, section 7).
+	peer, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		_ = sendSimpleReply(conn, socks5.RepServerFailure)
+		closeErr = err
+		return
+	}
 
 	// Start UDP relay server
 	// SOCKS5 UDP requires the server to return the UDP bind address and port in the reply.
@@ -195,7 +221,6 @@ func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
 	}
 	defer udpConn.Close()
 
-	// HyClient UDP session
 	hyUDP, err := s.HyClient.UDP()
 	if err != nil {
 		_ = sendSimpleReply(conn, socks5.RepServerFailure)
@@ -204,72 +229,77 @@ func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
 	}
 	defer hyUDP.Close()
 
-	// Send reply
-	_ = sendUDPReply(conn, udpConn.LocalAddr().(*net.UDPAddr))
+	if err := sendUDPReply(conn, udpConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		closeErr = err
+		return
+	}
 
-	// UDP relay & SOCKS5 connection holder
-	errChan := make(chan error, 2)
-	go func() {
-		err := s.udpServer(udpConn, hyUDP)
-		errChan <- err
-	}()
-	go func() {
+	// Each direction sends at most one result. Closing the three endpoints
+	// unblocks all workers before we return.
+	errChan := make(chan error, 3)
+	workers.Go(func() {
 		_, err := io.Copy(io.Discard, conn)
 		errChan <- err
-	}()
+	})
+	workers.Go(func() {
+		errChan <- udpServer(udpConn, hyUDP, peer.Addr().Unmap(), &workers, errChan)
+	})
 	closeErr = <-errChan
 }
 
-func (s *Server) udpServer(udpConn *net.UDPConn, hyUDP client.HyUDPConn) error {
-	var clientAddr *net.UDPAddr
-	buf := make([]byte, udpBufferSize)
-	// local -> remote
+// Only a valid, unfragmented packet from the TCP peer can pin the UDP port.
+func parseDatagram(data []byte, src netip.AddrPort, peer netip.Addr, port uint16) *socks5.Datagram {
+	if src.Addr().Unmap() != peer || src.Port() == 0 || (port != 0 && src.Port() != port) ||
+		len(data) < 4 || len(data) > udpBufferSize || data[0] != 0 || data[1] != 0 || data[2] != 0 {
+		return nil
+	}
+	d, err := socks5.NewDatagramFromBytes(data)
+	if err != nil {
+		return nil
+	}
+	return d
+}
+
+func udpServer(conn *net.UDPConn, hyUDP client.HyUDPConn, peer netip.Addr, workers *sync.WaitGroup, results chan<- error) error {
+	var port uint16
+	buf := make([]byte, udpBufferSize+1)
 	for {
-		n, cAddr, err := udpConn.ReadFromUDP(buf)
+		n, src, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			return err
 		}
-		d, err := socks5.NewDatagramFromBytes(buf[:n])
-		if err != nil || d.Frag != 0 {
-			// Ignore bad packets
-			// Also we don't support SOCKS5 UDP fragmentation for now
+		d := parseDatagram(buf[:n], src, peer, port)
+		if d == nil {
 			continue
 		}
-		if clientAddr == nil {
-			// Before the first packet, we don't know what IP the client will use to send us packets,
-			// so we don't know what IP to return packets to.
-			// We treat whoever sends us the first packet as our client.
-			clientAddr = cAddr
-			// Now that we know the client's address, we can start the
-			// remote -> local direction.
-			go func() {
-				for {
-					bs, from, err := hyUDP.Receive()
-					if err != nil {
-						// Close the UDP conn so that the local -> remote direction will exit
-						_ = udpConn.Close()
-						return
-					}
-					atyp, addr, port, err := socks5.ParseAddress(from)
-					if err != nil {
-						continue
-					}
-					if atyp == socks5.ATYPDomain {
-						// socks5.ParseAddress adds a leading byte for domains,
-						// but socks5.NewDatagram will add it again as it expects a raw domain.
-						// So we must remove it here.
-						addr = addr[1:]
-					}
-					d := socks5.NewDatagram(atyp, addr, port, bs)
-					_, _ = udpConn.WriteToUDP(d.Bytes(), clientAddr)
-				}
-			}()
-		} else if !clientAddr.IP.Equal(cAddr.IP) || clientAddr.Port != cAddr.Port {
-			// Not our client, ignore
+		if port == 0 {
+			port = src.Port()
+			workers.Go(func() { results <- relayReplies(conn, hyUDP, src) })
+		}
+		if err := hyUDP.Send(d.Data, d.Address()); err != nil {
+			return err
+		}
+	}
+}
+
+func relayReplies(conn *net.UDPConn, hyUDP client.HyUDPConn, dst netip.AddrPort) error {
+	for {
+		bs, from, err := hyUDP.Receive()
+		if err != nil {
+			return err
+		}
+		atyp, addr, port, err := socks5.ParseAddress(from)
+		if err != nil {
 			continue
 		}
-		// Send to remote
-		_ = hyUDP.Send(d.Data, d.Address())
+		if atyp == socks5.ATYPDomain {
+			// ParseAddress prefixes the length, NewDatagram expects a raw domain.
+			addr = addr[1:]
+		}
+		d := socks5.NewDatagram(atyp, addr, port, bs)
+		if _, err := conn.WriteToUDPAddrPort(d.Bytes(), dst); err != nil {
+			return err
+		}
 	}
 }
 

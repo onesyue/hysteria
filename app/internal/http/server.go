@@ -2,14 +2,18 @@ package http
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/client"
@@ -26,6 +30,7 @@ type Server struct {
 	AuthRealm   string
 	EventLogger EventLogger
 
+	clientOnce sync.Once
 	httpClient *http.Client
 }
 
@@ -47,102 +52,92 @@ func (s *Server) Serve(listener net.Listener) error {
 }
 
 func (s *Server) dispatch(conn net.Conn) {
-	bufReader := bufio.NewReader(conn)
+	// Charge bytes already buffered by the previous request to this header.
+	// Lift the limit for the body and for any pipelined CONNECT payload.
+	limited := &io.LimitedReader{R: conn}
+	reader := bufio.NewReader(limited)
 	for {
-		req, err := http.ReadRequest(bufReader)
+		limited.N = int64(http.DefaultMaxHeaderBytes - reader.Buffered())
+		req, err := http.ReadRequest(reader)
 		if err != nil {
-			// Connection error or invalid request
+			if err != io.EOF {
+				code := http.StatusBadRequest
+				if limited.N == 0 {
+					code = http.StatusRequestHeaderFieldsTooLarge
+				}
+				_ = sendSimpleResponse(conn, &http.Request{Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1}, code)
+			}
 			_ = conn.Close()
 			return
 		}
-		if s.AuthFunc != nil {
-			authOK := false
-			// Check the Proxy-Authorization header
-			pAuth := req.Header.Get("Proxy-Authorization")
-			if strings.HasPrefix(strings.ToLower(pAuth), "basic ") {
-				userPass, err := base64.StdEncoding.DecodeString(pAuth[6:])
-				if err == nil {
-					userPassParts := strings.SplitN(string(userPass), ":", 2)
-					if len(userPassParts) == 2 {
-						authOK = s.AuthFunc(userPassParts[0], userPassParts[1])
-					}
-				}
-			}
-			if !authOK {
-				// Proxy authentication required
-				_ = sendProxyAuthRequired(conn, req, s.AuthRealm)
-				_ = conn.Close()
-				return
-			}
+		limited.N = math.MaxInt64
+		if s.AuthFunc != nil && !s.authorized(req.Header) {
+			_ = sendProxyAuthRequired(conn, req, s.AuthRealm)
+			_ = conn.Close()
+			return
 		}
 		if req.Method == http.MethodConnect {
-			if bufReader.Buffered() > 0 {
-				// There is still data in the buffered reader.
-				// We need to get it out and put it into a cachedConn,
-				// so that handleConnect can read it.
-				data := make([]byte, bufReader.Buffered())
-				_, err := io.ReadFull(bufReader, data)
-				if err != nil {
-					// Read from buffer failed, is this possible?
-					_ = conn.Close()
-					return
-				}
-				cachedConn := &cachedConn{
-					Conn:   conn,
-					Buffer: *bytes.NewBuffer(data),
-				}
-				s.handleConnect(cachedConn, req)
-			} else {
-				// No data in the buffered reader, we can just pass the original connection.
-				s.handleConnect(conn, req)
-			}
-			// handleConnect will take over the connection,
-			// i.e. it will not return until the connection is closed.
-			// When it returns, there will be no more requests from this connection,
-			// so we simply exit the loop.
+			s.handleConnect(conn, reader, req)
 			return
-		} else {
-			// handleRequest on the other hand handles one request at a time,
-			// and returns when the request is done. It returns a bool indicating
-			// whether the connection should be kept alive, but itself never closes
-			// the connection.
-			keepAlive := s.handleRequest(conn, req)
-			if !keepAlive {
-				_ = conn.Close()
-				return
-			}
+		}
+		if !s.handleRequest(conn, req) {
+			_ = conn.Close()
+			return
 		}
 	}
 }
 
-// cachedConn is a net.Conn wrapper that first Read()s from a buffer,
-// and then from the underlying net.Conn when the buffer is drained.
-type cachedConn struct {
-	net.Conn
-	Buffer bytes.Buffer
-}
-
-func (c *cachedConn) Read(b []byte) (int, error) {
-	if c.Buffer.Len() > 0 {
-		n, err := c.Buffer.Read(b)
-		if err == io.EOF {
-			// Buffer is drained, hide it from the caller
-			err = nil
-		}
-		return n, err
+func (s *Server) authorized(header http.Header) bool {
+	values := header.Values("Proxy-Authorization")
+	if len(values) != 1 {
+		return false
 	}
-	return c.Conn.Read(b)
+	scheme, credentials, ok := strings.Cut(values[0], " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return false
+	}
+	data, err := base64.StdEncoding.DecodeString(credentials)
+	if err != nil {
+		return false
+	}
+	user, pass, ok := strings.Cut(string(data), ":")
+	return ok && s.AuthFunc(user, pass)
 }
 
-func (s *Server) handleConnect(conn net.Conn, req *http.Request) {
+func connectAddress(req *http.Request) (string, bool) {
+	u := req.URL
+	if u.Host == "" || u.User != nil || strings.ContainsAny(req.RequestURI, "/?#@") ||
+		req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
+		return "", false
+	}
+	host, port := u.Hostname(), u.Port()
+	if host == "" || strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() {
+			return "", false
+		}
+	} else if strings.ContainsAny(host, "[]:") {
+		return "", false
+	}
+	if port == "" {
+		port = "80"
+	} else if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return "", false
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *http.Request) {
 	defer conn.Close()
 
-	port := req.URL.Port()
-	if port == "" {
-		// HTTP defaults to port 80
-		port = "80"
+	reqAddr, ok := connectAddress(req)
+	if !ok {
+		_ = sendSimpleResponse(conn, req, http.StatusBadRequest)
+		return
 	}
-	reqAddr := net.JoinHostPort(req.URL.Hostname(), port)
 
 	// Connect request & error log
 	if s.EventLogger != nil {
@@ -165,10 +160,13 @@ func (s *Server) handleConnect(conn net.Conn, req *http.Request) {
 	defer rConn.Close()
 
 	// Send 200 OK response and start relaying
-	_ = sendSimpleResponse(conn, req, http.StatusOK)
+	if err := sendSimpleResponse(conn, req, http.StatusOK); err != nil {
+		closeErr = err
+		return
+	}
 	copyErrChan := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(rConn, conn)
+		_, err := io.Copy(rConn, reader)
 		copyErrChan <- err
 	}()
 	go func() {
@@ -176,6 +174,19 @@ func (s *Server) handleConnect(conn net.Conn, req *http.Request) {
 		copyErrChan <- err
 	}()
 	closeErr = <-copyErrChan
+}
+
+// A transport may still be reading the request after returning a response.
+// Reuse of the buffered inbound reader must wait for a successful body close.
+type requestBody struct {
+	io.ReadCloser
+	closed atomic.Bool
+}
+
+func (b *requestBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.closed.Store(err == nil)
+	return err
 }
 
 func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
@@ -205,8 +216,12 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
 		}
 	}()
 
-	if s.httpClient == nil {
-		s.initHTTPClient()
+	s.clientOnce.Do(s.initHTTPClient)
+
+	var body *requestBody
+	if keepAlive && req.Body != nil && req.Body != http.NoBody {
+		body = &requestBody{ReadCloser: req.Body}
+		req.Body = body
 	}
 
 	// Do the request and send the response back
@@ -217,6 +232,12 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
 		return false
 	}
 
+	defer resp.Body.Close()
+	if body != nil && !body.closed.Load() {
+		// Don't block on a client still waiting for the upstream response.
+		keepAlive = false
+		resp.Close = true
+	}
 	removeHopByHopHeaders(resp.Header)
 	if keepAlive {
 		resp.Header.Set("Connection", "keep-alive")
@@ -244,6 +265,11 @@ func (s *Server) initHTTPClient() {
 }
 
 func removeHopByHopHeaders(header http.Header) {
+	for _, line := range header.Values("Connection") {
+		for field := range strings.SplitSeq(line, ",") {
+			header.Del(strings.TrimSpace(field))
+		}
+	}
 	header.Del("Proxy-Connection") // Not in RFC but common
 	// https://www.ietf.org/rfc/rfc2616.txt
 	header.Del("Connection")
@@ -251,6 +277,7 @@ func removeHopByHopHeaders(header http.Header) {
 	header.Del("Proxy-Authenticate")
 	header.Del("Proxy-Authorization")
 	header.Del("TE")
+	header.Del("Trailer")
 	header.Del("Trailers")
 	header.Del("Transfer-Encoding")
 	header.Del("Upgrade")
