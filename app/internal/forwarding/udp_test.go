@@ -1,42 +1,24 @@
 package forwarding
 
 import (
-	"crypto/rand"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/apernet/hysteria/app/v2/internal/utils_test"
 )
 
 func TestUDPTunnel(t *testing.T) {
-	// Start the tunnel
-	l, err := net.ListenPacket("udp", "127.0.0.1:34567")
-	assert.NoError(t, err)
-	defer l.Close()
-	tunnel := &UDPTunnel{
-		HyClient: &utils_test.MockEchoHyClient{},
-	}
-	go tunnel.Serve(l)
-
-	for i := 0; i < 10; i++ {
-		conn, err := net.Dial("udp", "127.0.0.1:34567")
-		assert.NoError(t, err)
-
-		data := make([]byte, 1024)
-		_, _ = rand.Read(data)
-		_, err = conn.Write(data)
-		assert.NoError(t, err)
-
-		recv := make([]byte, 1024)
-		_, err = conn.Read(recv)
-		assert.NoError(t, err)
-
-		assert.Equal(t, data, recv)
-		_ = conn.Close()
-	}
+	l, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	tunnel := &UDPTunnel{HyClient: &utils_test.MockEchoHyClient{}, Remote: "echo.test:53"}
+	done := make(chan error, 1)
+	go func() { done <- tunnel.Serve(l) }()
+	t.Cleanup(func() { stopTunnel(t, l, done) })
+	testEcho(t, l.LocalAddr())
 }
 
 func TestSessionKey(t *testing.T) {

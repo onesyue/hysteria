@@ -3,32 +3,37 @@
 package sockopts
 
 import (
+	"bufio"
+	"context"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
 func Test_fdControlUnixSocketImpl(t *testing.T) {
-	sockPath := "./fd_control_unix_socket_test.sock"
-	defer os.Remove(sockPath)
+	sockPath := filepath.Join(t.TempDir(), "control.sock")
 
-	// Run test server
-	cmd := exec.Command("python", "fd_control_unix_socket_test.py", sockPath)
-	cmd.Stdout = os.Stdout
+	// The helper prints its first line only after listen succeeds.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python", "-u", "fd_control_unix_socket_test.py", sockPath)
 	cmd.Stderr = os.Stderr
-	err := cmd.Start()
-	if !assert.NoError(t, err) {
-		return
-	}
-	defer cmd.Process.Kill()
-
-	// Wait for the server to start
-	time.Sleep(1 * time.Second)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	defer func() {
+		cancel()
+		_ = cmd.Wait()
+	}()
+	_, err = bufio.NewReader(stdout).ReadString('\n')
+	require.NoError(t, err)
 
 	so := SocketOptions{
 		FdControlUnixSocket: &sockPath,
@@ -50,4 +55,11 @@ func Test_fdControlUnixSocketImpl(t *testing.T) {
 		return err
 	})
 	assert.NoError(t, err)
+}
+
+func TestControlUDPConnNil(t *testing.T) {
+	require.Error(t, controlUDPConn(nil, func(int) error {
+		t.Fatal("空连接不应执行控制回调")
+		return nil
+	}))
 }

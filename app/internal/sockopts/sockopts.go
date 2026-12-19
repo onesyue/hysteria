@@ -1,6 +1,7 @@
 package sockopts
 
 import (
+	"errors"
 	"fmt"
 	"net"
 )
@@ -19,6 +20,9 @@ var (
 )
 
 func (o *SocketOptions) CheckSupported() (err error) {
+	if o == nil {
+		return nil
+	}
 	if o.BindInterface != nil && bindInterfaceFunc == nil {
 		return &UnsupportedError{"bindInterface"}
 	}
@@ -63,6 +67,12 @@ func (o *SocketOptions) ListenUDPAddrNetwork(network string, addr *net.UDPAddr) 
 }
 
 func (o *SocketOptions) applyToUDPConn(c *net.UDPConn) error {
+	if c == nil {
+		return errors.New("UDP 连接不能为空")
+	}
+	if o == nil {
+		return nil
+	}
 	if o.BindInterface != nil && bindInterfaceFunc != nil {
 		err := bindInterfaceFunc(c, *o.BindInterface)
 		if err != nil {

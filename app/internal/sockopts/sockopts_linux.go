@@ -22,6 +22,9 @@ func init() {
 }
 
 func controlUDPConn(c *net.UDPConn, cb func(fd int) error) (err error) {
+	if c == nil || cb == nil {
+		return fmt.Errorf("UDP 连接和控制回调不能为空")
+	}
 	rconn, err := c.SyscallConn()
 	if err != nil {
 		return err
