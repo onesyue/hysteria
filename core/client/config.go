@@ -27,6 +27,7 @@ type Config struct {
 	CongestionConfig CongestionConfig
 	BandwidthConfig  BandwidthConfig
 	FastOpen         bool
+	Lifecycle        *Lifecycle // Optional diagnostics, including failed connection attempts.
 
 	filled bool // whether the fields have been verified and filled
 }

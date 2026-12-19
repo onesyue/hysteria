@@ -1,12 +1,15 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
@@ -63,12 +66,19 @@ type clientImpl struct {
 	tr      *quic.Transport
 	conn    *quic.Conn
 
-	udpSM *udpSessionManager
+	udpSM     *udpSessionManager
+	lifecycle *sessionLifecycle
+	closeOnce sync.Once
 }
 
 func (c *clientImpl) connect() (*HandshakeInfo, error) {
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
+		if l := c.config.Lifecycle; l != nil {
+			l.mu.Lock()
+			l.snapshot.SocketFailures++
+			l.mu.Unlock()
+		}
 		return nil, err
 	}
 	// Convert config to TLS config & QUIC config
@@ -134,6 +144,11 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 	})
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
+		if l := c.config.Lifecycle; l != nil {
+			l.mu.Lock()
+			l.snapshot.HandshakeFailures++
+			l.mu.Unlock()
+		}
 		if conn != nil {
 			_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		}
@@ -141,7 +156,13 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		_ = pktConn.Close()
 		return nil, coreErrs.ConnectError{Err: err}
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != protocol.StatusAuthOK {
+		if l := c.config.Lifecycle; l != nil {
+			l.mu.Lock()
+			l.snapshot.AuthRejections++
+			l.mu.Unlock()
+		}
 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		_ = tr.Close()
 		_ = pktConn.Close()
@@ -168,13 +189,12 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 			congestion.UseConfigured(conn, c.config.CongestionConfig.Type, c.config.CongestionConfig.BBRProfile)
 		}
 	}
-	_ = resp.Body.Close()
-
 	c.pktConn = pktConn
 	c.tr = tr
 	c.conn = conn
+	c.lifecycle = c.config.Lifecycle.start(conn.Context())
 	if authResp.UDPEnabled {
-		c.udpSM = newUDPSessionManager(&udpIOImpl{Conn: conn})
+		c.udpSM = newUDPSessionManager(&udpIOImpl{Conn: conn}, c.lifecycle)
 	}
 	return &HandshakeInfo{
 		UDPEnabled:  authResp.UDPEnabled,
@@ -204,32 +224,20 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 		_ = stream.Close()
 		return nil, wrapIfConnectionClosed(err)
 	}
-	if c.config.FastOpen {
-		// Don't wait for the response when fast open is enabled.
-		// Return the connection immediately, defer the response handling
-		// to the first Read() call.
-		return &tcpConn{
-			Orig:             stream,
-			PseudoLocalAddr:  c.conn.LocalAddr(),
-			PseudoRemoteAddr: c.conn.RemoteAddr(),
-			Established:      false,
-		}, nil
+	// Fast open defers the response to the first Read.
+	if !c.config.FastOpen {
+		if err := readTCPResponse(stream); err != nil {
+			_ = stream.Close()
+			return nil, wrapIfConnectionClosed(err)
+		}
 	}
-	// Read response
-	ok, msg, err := protocol.ReadTCPResponse(stream)
-	if err != nil {
-		_ = stream.Close()
-		return nil, wrapIfConnectionClosed(err)
-	}
-	if !ok {
-		_ = stream.Close()
-		return nil, coreErrs.DialError{Message: msg}
-	}
+	c.lifecycle.add(1, 0)
 	return &tcpConn{
 		Orig:             stream,
 		PseudoLocalAddr:  c.conn.LocalAddr(),
 		PseudoRemoteAddr: c.conn.RemoteAddr(),
-		Established:      true,
+		Established:      !c.config.FastOpen,
+		lifecycle:        c.lifecycle,
 	}, nil
 }
 
@@ -241,57 +249,119 @@ func (c *clientImpl) UDP() (HyUDPConn, error) {
 }
 
 func (c *clientImpl) Close() error {
-	_ = c.conn.CloseWithError(closeErrCodeOK, "")
-	_ = c.tr.Close()
-	_ = c.pktConn.Close()
+	c.closeOnce.Do(func() {
+		_ = c.conn.CloseWithError(closeErrCodeOK, "")
+		if c.udpSM != nil {
+			c.udpSM.closeCleanup()
+		}
+		c.lifecycle.close(context.Cause(c.conn.Context()))
+		_ = c.tr.Close()
+		_ = c.pktConn.Close()
+	})
 	return nil
 }
 
-var nonPermanentErrors = []error{
-	quic.StreamLimitReachedError{},
+func readTCPResponse(r io.Reader) error {
+	ok, msg, err := protocol.ReadTCPResponse(r)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return coreErrs.DialError{Message: msg}
+	}
+	return nil
 }
 
-// wrapIfConnectionClosed checks if the error returned by quic-go
-// is recoverable (listed in nonPermanentErrors) or permanent.
-// Recoverable errors are returned as-is,
-// permanent ones are wrapped as ClosedError.
+// QUIC connection errors wrap net.ErrClosed. A stream reset, EOF, or a bad
+// response on one stream must not evict an otherwise healthy connection.
 func wrapIfConnectionClosed(err error) error {
-	for _, e := range nonPermanentErrors {
-		if errors.Is(err, e) {
-			return err
-		}
+	if errors.Is(err, net.ErrClosed) {
+		return coreErrs.ClosedError{Err: err}
 	}
-	return coreErrs.ClosedError{Err: err}
+	return err
+}
+
+type tcpStream interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
 }
 
 type tcpConn struct {
-	Orig             *utils.QStream
+	Orig             tcpStream
 	PseudoLocalAddr  net.Addr
 	PseudoRemoteAddr net.Addr
 	Established      bool
+	responseMu       sync.Mutex
+	responseErr      error
+	responsePrefix   []byte
+	writeMu          sync.Mutex
+	deadlineMu       sync.Mutex
+	closed           bool
+	closeErr         error
+	lifecycle        *sessionLifecycle
 }
 
 func (c *tcpConn) Read(b []byte) (n int, err error) {
-	if !c.Established {
-		// Read response
-		ok, msg, err := protocol.ReadTCPResponse(c.Orig)
-		if err != nil {
+	c.responseMu.Lock()
+	if !c.Established && c.responseErr == nil {
+		// A deadline can interrupt any field. Replay the consumed prefix on
+		// retry so a length or message byte cannot become the status byte.
+		// ReadTCPResponse bounds the message and padding lengths.
+		var r io.Reader = c.Orig
+		if len(c.responsePrefix) != 0 {
+			r = io.MultiReader(bytes.NewReader(c.responsePrefix), r)
+		}
+		var consumed bytes.Buffer
+		err = readTCPResponse(io.TeeReader(r, &consumed))
+		c.responsePrefix = nil
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			c.responsePrefix = consumed.Bytes()
+			c.responseMu.Unlock()
 			return 0, err
 		}
-		if !ok {
-			return 0, coreErrs.DialError{Message: msg}
+		c.responseErr = err
+		c.Established = err == nil
+		if err != nil {
+			_ = c.Close()
 		}
-		c.Established = true
+	}
+	err = c.responseErr
+	c.responseMu.Unlock()
+	if err != nil {
+		return 0, err
 	}
 	return c.Orig.Read(b)
 }
 
 func (c *tcpConn) Write(b []byte) (n int, err error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
 	return c.Orig.Write(b)
 }
 
 func (c *tcpConn) Close() error {
-	return c.Orig.Close()
+	// A concurrent deadline reset must not undo the write interruption.
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	// quic.Stream.Close may not run concurrently with Write. Interrupt a
+	// blocked writer before waiting for exclusive access to the send side.
+	if !c.writeMu.TryLock() {
+		_ = c.Orig.SetWriteDeadline(time.Now())
+		c.writeMu.Lock()
+	}
+	defer c.writeMu.Unlock()
+	if !c.closed {
+		c.closed = true
+		c.closeErr = c.Orig.Close()
+		c.lifecycle.add(-1, 0)
+	}
+	return c.closeErr
 }
 
 func (c *tcpConn) LocalAddr() net.Addr {
@@ -303,6 +373,11 @@ func (c *tcpConn) RemoteAddr() net.Addr {
 }
 
 func (c *tcpConn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	return c.Orig.SetDeadline(t)
 }
 
@@ -311,6 +386,11 @@ func (c *tcpConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *tcpConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	return c.Orig.SetWriteDeadline(t)
 }
 

@@ -53,6 +53,7 @@ type Config struct {
 	// unauthenticated connection lives until the QUIC idle timeout, however
 	// many HTTP/3 requests it keeps sending to the masquerade handler.
 	AuthTimeout time.Duration
+	Lifecycle   *Lifecycle // Optional aggregate diagnostics.
 }
 
 // fill fills the fields that are not set by the user with default values when possible,

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"errors"
 	"net"
 	"sync"
 
@@ -15,7 +16,8 @@ type reconnectableClientImpl struct {
 	client        Client
 	count         int
 	m             sync.Mutex
-	closed        bool // permanent close
+	dialMu        sync.Mutex // serialize connection attempts without blocking Close
+	closed        bool       // permanent close
 }
 
 // NewReconnectableClient creates a reconnectable client.
@@ -28,63 +30,80 @@ func NewReconnectableClient(configFunc func() (*Config, error), connectedFunc fu
 		connectedFunc: connectedFunc,
 	}
 	if !lazy {
-		if err := rc.reconnect(); err != nil {
+		if _, err := rc.getClient(); err != nil {
 			return nil, err
 		}
 	}
 	return rc, nil
 }
 
-func (rc *reconnectableClientImpl) reconnect() error {
-	if rc.client != nil {
-		_ = rc.client.Close()
+func (rc *reconnectableClientImpl) getClient() (Client, error) {
+	rc.dialMu.Lock()
+	client, info, count, err := rc.getOrDial()
+	rc.dialMu.Unlock()
+	// The callback receives rc and may call its methods, including Close.
+	if info != nil && rc.connectedFunc != nil {
+		rc.connectedFunc(rc, info, count)
 	}
-	var info *HandshakeInfo
-	config, err := rc.configFunc()
-	if err != nil {
-		return err
-	}
-	rc.client, info, err = NewClient(config)
-	if err != nil {
-		return err
-	} else {
-		rc.count++
-		if rc.connectedFunc != nil {
-			rc.connectedFunc(rc, info, rc.count)
-		}
-		return nil
-	}
+	return client, err
 }
 
-// clientDo calls f with the current client.
-// If the client is nil, it will first reconnect.
-// It will also detect if the client is closed, and if so,
-// set it to nil for reconnect next time.
-func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error)) (interface{}, error) {
+func (rc *reconnectableClientImpl) getOrDial() (Client, *HandshakeInfo, int, error) {
 	rc.m.Lock()
 	if rc.closed {
 		rc.m.Unlock()
-		return nil, coreErrs.ClosedError{}
+		return nil, nil, 0, coreErrs.ClosedError{}
 	}
-	if rc.client == nil {
-		// No active connection, connect first
-		if err := rc.reconnect(); err != nil {
-			rc.m.Unlock()
-			return nil, err
-		}
+	if client := rc.client; client != nil {
+		rc.m.Unlock()
+		return client, nil, 0, nil
 	}
-	client := rc.client
 	rc.m.Unlock()
+	config, err := rc.configFunc()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	rc.m.Lock()
+	closed := rc.closed
+	rc.m.Unlock()
+	if closed {
+		return nil, nil, 0, coreErrs.ClosedError{}
+	}
+	client, info, err := NewClient(config)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	rc.m.Lock()
+	if rc.closed {
+		rc.m.Unlock()
+		_ = client.Close()
+		return nil, nil, 0, coreErrs.ClosedError{}
+	}
+	rc.client = client
+	rc.count++
+	count := rc.count
+	rc.m.Unlock()
+	return client, info, count, nil
+}
 
+func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error)) (interface{}, error) {
+	client, err := rc.getClient()
+	if err != nil {
+		return nil, err
+	}
 	ret, err := f(client)
-	if _, ok := err.(coreErrs.ClosedError); ok {
-		// Connection closed, set client to nil for reconnect next time
+	var closed coreErrs.ClosedError
+	if err != nil && errors.As(err, &closed) {
+		// Only the caller detaching this exact generation owns its cleanup.
 		rc.m.Lock()
-		if rc.client == client {
-			// This check is in case the client is already changed by another goroutine
+		detached := rc.client == client
+		if detached {
 			rc.client = nil
 		}
 		rc.m.Unlock()
+		if detached {
+			_ = client.Close()
+		}
 	}
 	return ret, err
 }
@@ -111,10 +130,12 @@ func (rc *reconnectableClientImpl) UDP() (HyUDPConn, error) {
 
 func (rc *reconnectableClientImpl) Close() error {
 	rc.m.Lock()
-	defer rc.m.Unlock()
 	rc.closed = true
-	if rc.client != nil {
-		return rc.client.Close()
+	client := rc.client
+	rc.client = nil
+	rc.m.Unlock()
+	if client != nil {
+		return client.Close()
 	}
 	return nil
 }

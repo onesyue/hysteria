@@ -85,7 +85,8 @@ func (u *udpConn) Close() error {
 }
 
 type udpSessionManager struct {
-	io udpIO
+	io        udpIO
+	lifecycle *sessionLifecycle
 
 	mutex  sync.RWMutex
 	m      map[uint32]*udpConn
@@ -94,11 +95,12 @@ type udpSessionManager struct {
 	closed bool
 }
 
-func newUDPSessionManager(io udpIO) *udpSessionManager {
+func newUDPSessionManager(io udpIO, lifecycle *sessionLifecycle) *udpSessionManager {
 	m := &udpSessionManager{
-		io:     io,
-		m:      make(map[uint32]*udpConn),
-		nextID: 1,
+		io:        io,
+		lifecycle: lifecycle,
+		m:         make(map[uint32]*udpConn),
+		nextID:    1,
 	}
 	go m.run()
 	return m
@@ -168,6 +170,7 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 		m.close(conn)
 	}
 	m.m[id] = conn
+	m.lifecycle.add(0, 1)
 
 	return conn, nil
 }
@@ -177,6 +180,7 @@ func (m *udpSessionManager) close(conn *udpConn) {
 		conn.Closed = true
 		close(conn.ReceiveCh)
 		delete(m.m, conn.ID)
+		m.lifecycle.add(0, -1)
 	}
 }
 

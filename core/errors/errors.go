@@ -21,6 +21,9 @@ type ConnectError struct {
 }
 
 func (c ConnectError) Error() string {
+	if c.Err == nil {
+		return "connect error"
+	}
 	return "connect error: " + c.Err.Error()
 }
 
