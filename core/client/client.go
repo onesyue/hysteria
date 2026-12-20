@@ -79,6 +79,10 @@ type clientImpl struct {
 }
 
 func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
+	// Close may have won while the configuration was being validated.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
 		return nil, err

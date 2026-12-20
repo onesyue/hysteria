@@ -49,6 +49,8 @@ type reconnectableClientImpl struct {
 // If lazy is true, the client will not connect until the first call to TCP() or UDP().
 // We use a function for config mainly to delay config evaluation
 // (which involves DNS resolution) until the actual connection attempt.
+// The synchronous configFunc must return without waiting on this client's
+// TCP or UDP calls, which share the same pending connection attempt.
 func NewReconnectableClient(configFunc func() (*Config, error), connectedFunc func(Client, *HandshakeInfo, int), lazy bool) (Client, error) {
 	return NewReconnectableClientWithBackoff(configFunc, connectedFunc, lazy, ReconnectBackoff{})
 }
@@ -83,10 +85,18 @@ func NewReconnectableClientWithBackoff(configFunc func() (*Config, error), conne
 		backoff:       backoff,
 	}
 	if !lazy {
+		// The callback can retain rc before construction finishes. On error,
+		// panic or Goexit, prevent that handle from starting another dial.
+		ready := false
+		defer func() {
+			if !ready {
+				_ = rc.Close()
+			}
+		}()
 		if _, err := rc.acquire(); err != nil {
-			cancel()
 			return nil, err
 		}
+		ready = true
 	}
 	return rc, nil
 }

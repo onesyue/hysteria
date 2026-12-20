@@ -337,6 +337,23 @@ func TestCloseDuringBackoffRetry(t *testing.T) {
 	})
 }
 
+func TestEagerCallbackPanicClosesClient(t *testing.T) {
+	config := loopbackConfig(t)
+	var retained Client
+	require.PanicsWithValue(t, "aborted", func() {
+		_, _ = NewReconnectableClient(config, func(c Client, _ *HandshakeInfo, _ int) {
+			retained = c
+			panic("aborted")
+		}, false)
+	})
+	require.NotNil(t, retained)
+	defer retained.Close()
+	require.True(t, retained.(StatsProvider).Stats().Closed)
+	_, err := retained.UDP()
+	require.ErrorAs(t, err, &coreErrs.ClosedError{})
+	require.Equal(t, uint64(1), retained.(DiagnosticsProvider).Diagnostics().Attempts)
+}
+
 func TestReconnectPanicReleasesWaiters(t *testing.T) {
 	for _, stage := range []string{"config", "connected"} {
 		t.Run(stage, func(t *testing.T) {
