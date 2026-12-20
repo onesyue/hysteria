@@ -25,14 +25,10 @@ type matcherFunc struct {
 
 var matcherFuncs = []matcherFunc{
 	{"domain", func(pattern string, _ GeoLoader) (hostMatcher, string) {
-		pattern = normalizeHost(pattern)
-		if strings.TrimSpace(pattern) == "" {
-			return nil, "empty domain"
-		}
-		return compileDomainMatcher(pattern), ""
+		return compileDomainMatcher(normalizeHost(pattern), domainMatchExact)
 	}},
 	{"suffix", func(pattern string, _ GeoLoader) (hostMatcher, string) {
-		return compileSuffixMatcher(normalizeHost(pattern))
+		return compileDomainMatcher(normalizeHost(pattern), domainMatchSuffix)
 	}},
 	{"cidr", func(pattern string, _ GeoLoader) (hostMatcher, string) {
 		return compileIPMatcher(strings.TrimSpace(pattern))
