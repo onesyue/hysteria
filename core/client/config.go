@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/apernet/quic-go/quicvarint"
+
 	"github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/core/v2/internal/congestion"
 	"github.com/apernet/hysteria/core/v2/internal/pmtud"
@@ -71,6 +73,9 @@ func (c *Config) verifyAndFill() error {
 	if isNil(c.ServerAddr) {
 		return errors.ConfigError{Field: "ServerAddr", Reason: "must be set"}
 	}
+	if addr, ok := c.ServerAddr.(*net.UDPAddr); ok && (addr.Port < 0 || addr.Port > math.MaxUint16) {
+		return errors.ConfigError{Field: "ServerAddr", Reason: "UDP port out of range"}
+	}
 	// Brutal stores bytes per second in a signed ByteCount. A zero rate
 	// selects automatic congestion control and must remain valid.
 	if c.BandwidthConfig.MaxTx > math.MaxInt64 {
@@ -79,25 +84,12 @@ func (c *Config) verifyAndFill() error {
 	if c.BandwidthConfig.MaxRx > math.MaxInt64 {
 		return errors.ConfigError{Field: "BandwidthConfig.MaxRx", Reason: "接收带宽超出支持范围"}
 	}
-	if c.QUICConfig.InitialStreamReceiveWindow == 0 {
-		c.QUICConfig.InitialStreamReceiveWindow = defaultStreamReceiveWindow
-	} else if c.QUICConfig.InitialStreamReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.InitialStreamReceiveWindow", Reason: "must be at least 16384"}
+	q := &c.QUICConfig
+	if err := fillReceiveWindow(&q.InitialStreamReceiveWindow, &q.MaxStreamReceiveWindow, defaultStreamReceiveWindow, "Stream"); err != nil {
+		return err
 	}
-	if c.QUICConfig.MaxStreamReceiveWindow == 0 {
-		c.QUICConfig.MaxStreamReceiveWindow = defaultStreamReceiveWindow
-	} else if c.QUICConfig.MaxStreamReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.MaxStreamReceiveWindow", Reason: "must be at least 16384"}
-	}
-	if c.QUICConfig.InitialConnectionReceiveWindow == 0 {
-		c.QUICConfig.InitialConnectionReceiveWindow = defaultConnReceiveWindow
-	} else if c.QUICConfig.InitialConnectionReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.InitialConnectionReceiveWindow", Reason: "must be at least 16384"}
-	}
-	if c.QUICConfig.MaxConnectionReceiveWindow == 0 {
-		c.QUICConfig.MaxConnectionReceiveWindow = defaultConnReceiveWindow
-	} else if c.QUICConfig.MaxConnectionReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.MaxConnectionReceiveWindow", Reason: "must be at least 16384"}
+	if err := fillReceiveWindow(&q.InitialConnectionReceiveWindow, &q.MaxConnectionReceiveWindow, defaultConnReceiveWindow, "Connection"); err != nil {
+		return err
 	}
 	if c.QUICConfig.MaxIdleTimeout == 0 {
 		c.QUICConfig.MaxIdleTimeout = defaultMaxIdleTimeout
@@ -122,6 +114,28 @@ func (c *Config) verifyAndFill() error {
 		}
 	}
 
+	return nil
+}
+
+func fillReceiveWindow(initial, limit *uint64, defaultSize uint64, kind string) error {
+	// Initial flow control credits are encoded as QUIC variable-length integers.
+	const bounds = "must be at least 16384 and fit a QUIC variable-length integer"
+	if *initial != 0 && (*initial < 16384 || *initial > quicvarint.Max) {
+		return errors.ConfigError{Field: "QUICConfig.Initial" + kind + "ReceiveWindow", Reason: bounds}
+	}
+	if *limit != 0 && (*limit < 16384 || *limit > quicvarint.Max) {
+		return errors.ConfigError{Field: "QUICConfig.Max" + kind + "ReceiveWindow", Reason: bounds}
+	}
+	// Honor a single explicit bound when filling the other from defaults.
+	if *limit == 0 {
+		*limit = max(defaultSize, *initial)
+	}
+	if *initial == 0 {
+		*initial = min(defaultSize, *limit)
+	}
+	if *initial > *limit {
+		return errors.ConfigError{Field: "QUICConfig.Max" + kind + "ReceiveWindow", Reason: "must not be smaller than the initial receive window"}
+	}
 	return nil
 }
 

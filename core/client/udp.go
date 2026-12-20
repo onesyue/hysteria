@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 
 	"github.com/apernet/quic-go"
 
@@ -30,14 +31,18 @@ type udpConn struct {
 	SendMsg   protocol.UDPMessage
 	SendFunc  func([]byte, *protocol.UDPMessage) error
 	CloseFunc func()
-	Closed    bool
+
+	sendMu sync.Mutex // SendBuf, SendMsg and all fragments of a packet
+	recvMu sync.Mutex // Keep dequeue and reassembly in the same order.
+	closed atomic.Bool
 }
 
 func (u *udpConn) Receive() ([]byte, string, error) {
+	u.recvMu.Lock()
+	defer u.recvMu.Unlock()
 	for {
 		msg := <-u.ReceiveCh
-		if msg == nil {
-			// Closed
+		if msg == nil || u.closed.Load() {
 			return nil, "", io.EOF
 		}
 		dfMsg := u.D.Feed(msg)
@@ -49,8 +54,17 @@ func (u *udpConn) Receive() ([]byte, string, error) {
 	}
 }
 
-// Send is not thread-safe, as it uses a shared SendBuf and SendMsg.
 func (u *udpConn) Send(data []byte, addr string) error {
+	// Close never waits for transport I/O. Check again after waiting for
+	// another sender, and between fragments of a single packet.
+	if u.closed.Load() {
+		return coreErrs.ClosedError{}
+	}
+	u.sendMu.Lock()
+	defer u.sendMu.Unlock()
+	if u.closed.Load() {
+		return coreErrs.ClosedError{}
+	}
 	// Try no frag first
 	msg := &u.SendMsg
 	*msg = protocol.UDPMessage{
@@ -68,6 +82,9 @@ func (u *udpConn) Send(data []byte, addr string) error {
 		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		for _, fMsg := range fMsgs {
+			if u.closed.Load() {
+				return coreErrs.ClosedError{}
+			}
 			err := u.SendFunc(u.SendBuf, &fMsg)
 			if err != nil {
 				return err
@@ -152,6 +169,10 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 		return nil, coreErrs.ClosedError{}
 	}
 
+	// The 32-bit counter can wrap while an older session is still live.
+	for m.m[m.nextID] != nil {
+		m.nextID++
+	}
 	id := m.nextID
 	m.nextID++
 
@@ -173,10 +194,12 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 }
 
 func (m *udpSessionManager) close(conn *udpConn) {
-	if !conn.Closed {
-		conn.Closed = true
+	if !conn.closed.Swap(true) {
 		close(conn.ReceiveCh)
 		delete(m.m, conn.ID)
+		// Release queued datagrams even if the caller keeps the closed session.
+		for range conn.ReceiveCh {
+		}
 	}
 }
 

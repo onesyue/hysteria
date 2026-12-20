@@ -4,9 +4,17 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
 )
+
+// ReconnectBackoff limits retries after consecutive failed dials. The zero
+// value keeps immediate retries. Otherwise require 0 < Initial <= Max.
+type ReconnectBackoff struct {
+	Initial time.Duration
+	Max     time.Duration
+}
 
 type connectAttempt struct {
 	done   chan struct{} // closing done publishes the result to all waiters
@@ -19,11 +27,15 @@ type reconnectableClientImpl struct {
 	cancel        context.CancelFunc
 	dial          func(context.Context) (Client, *HandshakeInfo, error)
 	connectedFunc func(Client, *HandshakeInfo, int)
+	backoff       ReconnectBackoff
 
 	m       sync.Mutex
 	client  Client
 	count   int
 	pending *connectAttempt
+	delay   time.Duration
+	retryAt time.Time
+	lastErr error
 }
 
 // NewReconnectableClient creates a reconnectable client.
@@ -31,13 +43,26 @@ type reconnectableClientImpl struct {
 // We use a function for config mainly to delay config evaluation
 // (which involves DNS resolution) until the actual connection attempt.
 func NewReconnectableClient(configFunc func() (*Config, error), connectedFunc func(Client, *HandshakeInfo, int), lazy bool) (Client, error) {
+	return NewReconnectableClientWithBackoff(configFunc, connectedFunc, lazy, ReconnectBackoff{})
+}
+
+// NewReconnectableClientWithBackoff is like NewReconnectableClient, but TCP
+// and UDP return the last dial error during backoff. The delay doubles up to
+// Max and resets on success. Only a new call can trigger another attempt.
+func NewReconnectableClientWithBackoff(configFunc func() (*Config, error), connectedFunc func(Client, *HandshakeInfo, int), lazy bool, backoff ReconnectBackoff) (Client, error) {
 	if configFunc == nil {
 		return nil, coreErrs.ConfigError{Field: "ConfigFunc", Reason: "必须提供客户端配置函数"}
+	}
+	if backoff != (ReconnectBackoff{}) && (backoff.Initial <= 0 || backoff.Max < backoff.Initial) {
+		return nil, coreErrs.ConfigError{Field: "ReconnectBackoff", Reason: "require 0 < Initial <= Max or both zero"}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rc := &reconnectableClientImpl{
 		ctx: ctx, cancel: cancel,
 		dial: func(ctx context.Context) (Client, *HandshakeInfo, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 			config, err := configFunc()
 			if err != nil {
 				return nil, nil, err
@@ -48,6 +73,7 @@ func NewReconnectableClient(configFunc func() (*Config, error), connectedFunc fu
 			return newClient(ctx, config)
 		},
 		connectedFunc: connectedFunc,
+		backoff:       backoff,
 	}
 	if !lazy {
 		if _, err := rc.acquire(); err != nil {
@@ -84,11 +110,22 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		case <-a.done:
 			rc.m.Lock()
 			defer rc.m.Unlock()
-			if rc.ctx.Err() != nil || (a.err == nil && rc.client != a.client) {
+			if rc.ctx.Err() != nil {
 				return nil, coreErrs.ClosedError{}
 			}
-			return a.client, a.err
+			if a.err != nil {
+				return nil, a.err
+			}
+			if rc.client != a.client {
+				return nil, coreErrs.ClosedError{}
+			}
+			return a.client, nil
 		}
+	}
+	if rc.lastErr != nil && time.Now().Before(rc.retryAt) {
+		err := rc.lastErr
+		rc.m.Unlock()
+		return nil, err
 	}
 	a := &connectAttempt{done: make(chan struct{})}
 	rc.pending = a
@@ -102,6 +139,7 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		rc.client = c
 		a.client = c
 		rc.count++
+		rc.delay, rc.lastErr = 0, nil
 		if rc.connectedFunc != nil {
 			// Keep this generation pending until its callback returns, but
 			// allow the callback to use the live connection or close it.
@@ -113,6 +151,15 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 				err = coreErrs.ClosedError{}
 			}
 		}
+	} else if rc.backoff.Initial > 0 {
+		if rc.delay == 0 {
+			rc.delay = rc.backoff.Initial
+		} else {
+			// Clamp before adding so durations near MaxInt64 cannot wrap.
+			rc.delay += min(rc.delay, rc.backoff.Max-rc.delay)
+		}
+		rc.retryAt = time.Now().Add(rc.delay)
+		rc.lastErr = err
 	}
 	rc.pending = nil
 	a.err = err
@@ -174,6 +221,7 @@ func (rc *reconnectableClientImpl) Close() error {
 	rc.cancel()
 	c := rc.client
 	rc.client = nil
+	rc.lastErr = nil
 	rc.m.Unlock()
 	if c != nil {
 		return c.Close()
