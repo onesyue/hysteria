@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,19 +35,19 @@ type TrafficStatsServer interface {
 // wrap the handler with http.MaxBytesHandler to limit the entire /kick body.
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
 	return &trafficStatsServerImpl{
-		StatsMap:  make(map[string]*trafficStatsEntry),
+		StatsMap:  make(map[string]trafficStatsEntry),
 		KickMap:   make(map[string]struct{}),
 		OnlineMap: make(map[string]int),
-		StreamMap: make(map[server.HyStream]*server.StreamStats),
+		StreamMap: make(map[server.HyStream]tracedStream),
 		Secret:    secret,
 	}
 }
 
 type trafficStatsServerImpl struct {
 	Mutex     sync.RWMutex
-	StatsMap  map[string]*trafficStatsEntry
+	StatsMap  map[string]trafficStatsEntry
 	OnlineMap map[string]int
-	StreamMap map[server.HyStream]*server.StreamStats
+	StreamMap map[server.HyStream]tracedStream
 	KickMap   map[string]struct{}
 	Secret    string
 }
@@ -54,23 +57,26 @@ type trafficStatsEntry struct {
 	Rx uint64 `json:"rx"`
 }
 
-func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) {
+func addBytes(total, delta uint64) uint64 {
+	if delta > math.MaxUint64-total {
+		return math.MaxUint64
+	}
+	return total + delta
+}
+
+func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) bool {
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
-	_, ok = s.KickMap[id]
-	if ok {
+	if _, ok := s.KickMap[id]; ok {
 		delete(s.KickMap, id)
 		return false
 	}
 
-	entry, ok := s.StatsMap[id]
-	if !ok {
-		entry = &trafficStatsEntry{}
-		s.StatsMap[id] = entry
-	}
-	entry.Tx += tx
-	entry.Rx += rx
+	entry := s.StatsMap[id]
+	entry.Tx = addBytes(entry.Tx, tx)
+	entry.Rx = addBytes(entry.Rx, rx)
+	s.StatsMap[id] = entry
 
 	return true
 }
@@ -82,22 +88,39 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 
 	if online {
 		s.OnlineMap[id]++
-	} else {
+	} else if s.OnlineMap[id] > 1 {
 		s.OnlineMap[id]--
-		if s.OnlineMap[id] <= 0 {
-			delete(s.OnlineMap, id)
-		}
+	} else {
+		delete(s.OnlineMap, id)
 	}
 }
 
+type tracedStream struct {
+	id    uint64
+	stats *server.StreamStats
+}
+
+func validStreamKey(stream server.HyStream) bool {
+	v := reflect.ValueOf(stream)
+	return v.IsValid() && v.Comparable() && !(v.Kind() == reflect.Pointer && v.IsNil())
+}
+
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
+	if stats == nil || !validStreamKey(stream) {
+		return
+	}
+	// The ID is fixed for the stream's lifetime. Never call a stream under Mutex.
+	id := uint64(stream.StreamID())
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
-	s.StreamMap[stream] = stats
+	s.StreamMap[stream] = tracedStream{id: id, stats: stats}
 }
 
 func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
+	if !validStreamKey(stream) {
+		return
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
@@ -136,8 +159,7 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 
 func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
 	bClear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
-	var jb []byte
-	var err error
+	var stats map[string]trafficStatsEntry
 	if bClear {
 		s.Mutex.Lock()
 		if err := r.Context().Err(); err != nil {
@@ -146,16 +168,16 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 			w.WriteHeader(http.StatusRequestTimeout)
 			return
 		}
-		stats := s.StatsMap
-		s.StatsMap = make(map[string]*trafficStatsEntry)
+		stats = s.StatsMap
+		s.StatsMap = make(map[string]trafficStatsEntry)
 		s.Mutex.Unlock()
-		// Writers now use the new map. The detached entries are immutable.
-		jb, err = json.Marshal(stats)
 	} else {
 		s.Mutex.RLock()
-		jb, err = json.Marshal(s.StatsMap)
+		// Entries are values, so the snapshot shares no counters with writers.
+		stats = maps.Clone(s.StatsMap)
 		s.Mutex.RUnlock()
 	}
+	jb, err := json.Marshal(stats)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -166,8 +188,9 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
 	s.Mutex.RLock()
-	jb, err := json.Marshal(s.OnlineMap)
+	online := maps.Clone(s.OnlineMap)
 	s.Mutex.RUnlock()
+	jb, err := json.Marshal(online)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -197,19 +220,17 @@ type dumpStreamEntry struct {
 	lastActiveTime time.Time
 }
 
-func (e *dumpStreamEntry) fromStreamStats(stream server.HyStream, s *server.StreamStats) {
+func (e *dumpStreamEntry) fromStreamStats(id uint64, s *server.StreamStats) {
 	e.State = s.State.Load().String()
 	e.Auth = s.AuthID
 	e.Connection = s.ConnID
-	e.Stream = uint64(stream.StreamID())
+	e.Stream = id
 	e.ReqAddr = s.ReqAddr.Load()
 	e.HookedReqAddr = s.HookedReqAddr.Load()
 	e.Tx = s.Tx.Load()
 	e.Rx = s.Rx.Load()
 	e.initialTime = s.InitialTime
 	e.lastActiveTime = s.LastActiveTime.Load()
-	e.InitialAt = e.initialTime.Format(time.RFC3339Nano)
-	e.LastActiveAt = e.lastActiveTime.Format(time.RFC3339Nano)
 }
 
 func formatDumpStreamLine(state, auth, connection, stream, reqAddr, hookedReqAddr, tx, rx, lifetime, lastActive string) string {
@@ -252,8 +273,8 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 	s.Mutex.RLock()
 	entries = make([]dumpStreamEntry, len(s.StreamMap))
 	index := 0
-	for stream, stats := range s.StreamMap {
-		entries[index].fromStreamStats(stream, stats)
+	for _, stream := range s.StreamMap {
+		entries[index].fromStreamStats(stream.id, stream.stats)
 		index++
 	}
 	s.Mutex.RUnlock()
@@ -292,6 +313,11 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 	}
 
 	// Response with json by default
+	for i := range entries {
+		e := &entries[i]
+		e.InitialAt = e.initialTime.Format(time.RFC3339Nano)
+		e.LastActiveAt = e.lastActiveTime.Format(time.RFC3339Nano)
+	}
 	wrapper := struct {
 		Streams []dumpStreamEntry `json:"streams"`
 	}{entries}
