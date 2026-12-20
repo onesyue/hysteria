@@ -3,6 +3,7 @@ package trafficlogger
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,6 +66,10 @@ func addBytes(total, delta uint64) uint64 {
 }
 
 func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) bool {
+	// A typed nil logger is disabled and must not disconnect the client.
+	if s == nil {
+		return true
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
@@ -83,11 +88,16 @@ func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) bool {
 
 // LogOnlineState updates the online state to the online map.
 func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
+	if s == nil {
+		return
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
 	if online {
-		s.OnlineMap[id]++
+		if n := s.OnlineMap[id]; n < math.MaxInt {
+			s.OnlineMap[id] = n + 1
+		}
 	} else if s.OnlineMap[id] > 1 {
 		s.OnlineMap[id]--
 	} else {
@@ -96,8 +106,11 @@ func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
 }
 
 type tracedStream struct {
-	id    uint64
-	stats *server.StreamStats
+	id          uint64
+	authID      string
+	connID      uint32
+	initialTime time.Time
+	stats       *server.StreamStats
 }
 
 func validStreamKey(stream server.HyStream) bool {
@@ -106,19 +119,25 @@ func validStreamKey(stream server.HyStream) bool {
 }
 
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
-	if stats == nil || !validStreamKey(stream) {
+	if s == nil || stats == nil || !validStreamKey(stream) {
 		return
 	}
-	// The ID is fixed for the stream's lifetime. Never call a stream under Mutex.
-	id := uint64(stream.StreamID())
+	// Capture non-atomic metadata at registration. Never call a stream under Mutex.
+	entry := tracedStream{
+		id:          uint64(stream.StreamID()),
+		authID:      stats.AuthID,
+		connID:      stats.ConnID,
+		initialTime: stats.InitialTime,
+		stats:       stats,
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
-	s.StreamMap[stream] = tracedStream{id: id, stats: stats}
+	s.StreamMap[stream] = entry
 }
 
 func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
-	if !validStreamKey(stream) {
+	if s == nil || !validStreamKey(stream) {
 		return
 	}
 	s.Mutex.Lock()
@@ -128,6 +147,10 @@ func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
 }
 
 func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if s.Secret != "" && r.Header.Get("Authorization") != s.Secret {
 		counts.unauthorized.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -157,26 +180,33 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	http.NotFound(w, r)
 }
 
-func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
-	bClear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
-	var stats map[string]trafficStatsEntry
-	if bClear {
-		s.Mutex.Lock()
-		if err := r.Context().Err(); err != nil {
-			s.Mutex.Unlock()
-			recordError(err, &counts.canceled)
-			w.WriteHeader(http.StatusRequestTimeout)
-			return
-		}
-		stats = s.StatsMap
-		s.StatsMap = make(map[string]trafficStatsEntry)
-		s.Mutex.Unlock()
-	} else {
+// snapshotTraffic gives the caller exclusive ownership of the returned counters.
+// On clear, every accepted update belongs to exactly one side of the map swap.
+func (s *trafficStatsServerImpl) snapshotTraffic(ctx context.Context, clear bool) (map[string]trafficStatsEntry, error) {
+	if !clear {
 		s.Mutex.RLock()
-		// Entries are values, so the snapshot shares no counters with writers.
-		stats = maps.Clone(s.StatsMap)
-		s.Mutex.RUnlock()
+		defer s.Mutex.RUnlock()
+		return maps.Clone(s.StatsMap), nil
 	}
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stats := s.StatsMap
+	s.StatsMap = make(map[string]trafficStatsEntry)
+	return stats, nil
+}
+
+func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
+	clear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
+	stats, err := s.snapshotTraffic(r.Context(), clear)
+	if err != nil {
+		recordError(err, &counts.canceled)
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	}
+	// Marshal sorts the user IDs outside the stats lock.
 	jb, err := json.Marshal(stats)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -220,17 +250,20 @@ type dumpStreamEntry struct {
 	lastActiveTime time.Time
 }
 
-func (e *dumpStreamEntry) fromStreamStats(id uint64, s *server.StreamStats) {
-	e.State = s.State.Load().String()
-	e.Auth = s.AuthID
-	e.Connection = s.ConnID
-	e.Stream = id
-	e.ReqAddr = s.ReqAddr.Load()
-	e.HookedReqAddr = s.HookedReqAddr.Load()
-	e.Tx = s.Tx.Load()
-	e.Rx = s.Rx.Load()
-	e.initialTime = s.InitialTime
-	e.lastActiveTime = s.LastActiveTime.Load()
+func (stream tracedStream) snapshot() dumpStreamEntry {
+	s := stream.stats
+	return dumpStreamEntry{
+		State:          s.State.Load().String(),
+		Auth:           stream.authID,
+		Connection:     stream.connID,
+		Stream:         stream.id,
+		ReqAddr:        s.ReqAddr.Load(),
+		HookedReqAddr:  s.HookedReqAddr.Load(),
+		Tx:             s.Tx.Load(),
+		Rx:             s.Rx.Load(),
+		initialTime:    stream.initialTime,
+		lastActiveTime: s.LastActiveTime.Load(),
+	}
 }
 
 func formatDumpStreamLine(state, auth, connection, stream, reqAddr, hookedReqAddr, tx, rx, lifetime, lastActive string) string {
@@ -267,15 +300,22 @@ func (e *dumpStreamEntry) String() string {
 	return formatDumpStreamLine(stateText, e.Auth, connectionText, streamText, reqAddrText, hookedReqAddrText, txText, rxText, lifetime.String(), lastActive.String())
 }
 
-func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
-	var entries []dumpStreamEntry
+// Compare wall times without monotonic readings. RFC3339 preserves the offset
+// even when two timestamps represent the same instant.
+func compareStreamTime(a, b time.Time) int {
+	if order := a.UTC().Compare(b.UTC()); order != 0 {
+		return order
+	}
+	_, aOffset := a.Zone()
+	_, bOffset := b.Zone()
+	return cmp.Compare(aOffset, bOffset)
+}
 
+func (s *trafficStatsServerImpl) snapshotStreams() []dumpStreamEntry {
 	s.Mutex.RLock()
-	entries = make([]dumpStreamEntry, len(s.StreamMap))
-	index := 0
+	entries := make([]dumpStreamEntry, 0, len(s.StreamMap))
 	for _, stream := range s.StreamMap {
-		entries[index].fromStreamStats(stream.id, stream.stats)
-		index++
+		entries = append(entries, stream.snapshot())
 	}
 	s.Mutex.RUnlock()
 
@@ -289,9 +329,22 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 		if ret := cmp.Compare(lhs.Stream, rhs.Stream); ret != 0 {
 			return ret
 		}
-		return 0
+		// Distinct connections may reuse both the connection and stream IDs.
+		return cmp.Or(
+			compareStreamTime(lhs.initialTime, rhs.initialTime),
+			cmp.Compare(lhs.ReqAddr, rhs.ReqAddr),
+			cmp.Compare(lhs.HookedReqAddr, rhs.HookedReqAddr),
+			cmp.Compare(lhs.State, rhs.State),
+			cmp.Compare(lhs.Tx, rhs.Tx),
+			cmp.Compare(lhs.Rx, rhs.Rx),
+			compareStreamTime(lhs.lastActiveTime, rhs.lastActiveTime),
+		)
 	})
+	return entries
+}
 
+func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
+	entries := s.snapshotStreams()
 	accept := r.Header.Get("Accept")
 
 	if strings.Contains(accept, "text/plain") {

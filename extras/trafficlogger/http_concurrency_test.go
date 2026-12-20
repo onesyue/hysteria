@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -94,6 +95,55 @@ func TestTrafficCountersSaturateIndependently(t *testing.T) {
 	require.Equal(t, trafficStatsEntry{Tx: 1, Rx: 2}, stats["sample"])
 }
 
+func TestNilTrafficLogger(t *testing.T) {
+	var s TrafficStatsServer = (*trafficStatsServerImpl)(nil)
+	require.True(t, s.LogTraffic("sample", 1, 2))
+	s.LogOnlineState("sample", true)
+	stream := &checkingStream{check: func() { t.Fatal("disabled logger queried the stream") }}
+	s.TraceStream(stream, &server.StreamStats{})
+	s.UntraceStream(stream)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/traffic", nil))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+func TestOnlineCountBounds(t *testing.T) {
+	s := NewTrafficStatsServer("").(*trafficStatsServerImpl)
+	s.LogOnlineState("absent", false)
+	s.OnlineMap["full"] = math.MaxInt
+	s.LogOnlineState("full", true)
+	var online map[string]int
+	getStats(t, s, "/online", &online)
+	require.Equal(t, map[string]int{"full": math.MaxInt}, online)
+}
+
+func TestTrafficSnapshotDuringWrite(t *testing.T) {
+	for _, path := range []string{"/traffic", "/traffic?clear=true"} {
+		t.Run(path, func(t *testing.T) {
+			s := NewTrafficStatsServer("").(*trafficStatsServerImpl)
+			s.LogTraffic("z", 2, 3)
+			s.LogTraffic("a", 1, 0)
+			w := probeWriter{httptest.NewRecorder(), func() error {
+				if !s.Mutex.TryLock() {
+					t.Fatal("response still holds the stats lock")
+				}
+				s.Mutex.Unlock()
+				s.LogTraffic("a", 4, 5)
+				return nil
+			}}
+			s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, `{"a":{"tx":1,"rx":0},"z":{"tx":2,"rx":3}}`, w.Body.String())
+			var next map[string]trafficStatsEntry
+			getStats(t, s, "/traffic", &next)
+			if path == "/traffic" {
+				require.Equal(t, map[string]trafficStatsEntry{"a": {5, 5}, "z": {2, 3}}, next)
+			} else {
+				require.Equal(t, map[string]trafficStatsEntry{"a": {4, 5}}, next)
+			}
+		})
+	}
+}
+
 type checkingStream struct {
 	server.HyStream
 	check func()
@@ -162,4 +212,56 @@ func TestConcurrentStreamDump(t *testing.T) {
 	require.Len(t, dump.Streams, 1)
 	require.Equal(t, uint64(100), dump.Streams[0].Tx)
 	require.Equal(t, "example.test", dump.Streams[0].ReqAddr)
+}
+
+func TestConcurrentStreamSnapshotMetadata(t *testing.T) {
+	s := NewTrafficStatsServer("")
+	start := time.Unix(100, 0).UTC()
+	stats := &server.StreamStats{AuthID: "original", ConnID: 42, InitialTime: start}
+	s.TraceStream(syntheticStream{}, stats)
+	// Only the atomic fields remain live once a stream has been registered.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		stats.AuthID, stats.ConnID, stats.InitialTime = "changed", 43, start.Add(time.Second)
+		stats.Tx.Store(10)
+	})
+	var concurrent struct{ Streams []dumpStreamEntry }
+	getStats(t, s, "/dump/streams", &concurrent)
+	wg.Wait()
+	require.Len(t, concurrent.Streams, 1)
+	require.Equal(t, "original", concurrent.Streams[0].Auth)
+	var dump struct{ Streams []dumpStreamEntry }
+	getStats(t, s, "/dump/streams", &dump)
+	require.Len(t, dump.Streams, 1)
+	entry := dump.Streams[0]
+	require.Equal(t, "original", entry.Auth)
+	require.Equal(t, uint32(42), entry.Connection)
+	require.Equal(t, start.Format(time.RFC3339Nano), entry.InitialAt)
+	require.Equal(t, uint64(10), entry.Tx)
+}
+
+func TestStreamSnapshotWithReusedIDs(t *testing.T) {
+	s := NewTrafficStatsServer("")
+	start := time.Unix(1, 0).UTC()
+	for _, tc := range []struct {
+		start time.Time
+		addr  string
+	}{
+		{start.Add(time.Second), "last"},
+		{start, "beta"},
+		{start.In(time.FixedZone("UTC+8", 8*3600)), "beta"},
+		{start, "alpha"},
+	} {
+		stats := &server.StreamStats{AuthID: "sample", ConnID: 42, InitialTime: tc.start}
+		stats.ReqAddr.Store(tc.addr)
+		s.TraceStream(&checkingStream{check: func() {}}, stats)
+	}
+	var dump struct{ Streams []dumpStreamEntry }
+	getStats(t, s, "/dump/streams", &dump)
+	require.Len(t, dump.Streams, 4)
+	require.Equal(t, "alpha", dump.Streams[0].ReqAddr)
+	require.Equal(t, "beta", dump.Streams[1].ReqAddr)
+	require.Equal(t, "1970-01-01T00:00:01Z", dump.Streams[1].InitialAt)
+	require.Equal(t, "1970-01-01T08:00:01+08:00", dump.Streams[2].InitialAt)
+	require.Equal(t, "last", dump.Streams[3].ReqAddr)
 }
