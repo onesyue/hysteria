@@ -50,6 +50,12 @@ func convertToStdTLSConfig(config *Config) *tls.Config {
 }
 
 func NewServer(config *Config) (Server, error) {
+	// Apply defaults to a private copy. Sockets, loggers and diagnostics
+	// remain shared with the caller.
+	if config != nil {
+		cfg := *config
+		config = &cfg
+	}
 	if err := config.fill(); err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -126,9 +127,19 @@ func (d *Diagnostics) SnapshotWithReasons() DiagnosticsSnapshotWithReasons {
 	}
 }
 
+// A non-nil interface can still contain a nil pointer or function. Reject
+// misconfigured callbacks rather than silently bypassing a hook or logger.
+func typedNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	return (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Func) && rv.IsNil()
+}
+
 // fill fills the fields that are not set by the user with default values when possible,
 // and returns an error if the user has not set a required field, or if a field is invalid.
 func (c *Config) fill() error {
+	if c == nil {
+		return errors.ConfigError{Field: "Config", Reason: "must be set"}
+	}
 	if len(c.TLSConfig.Certificates) == 0 && c.TLSConfig.GetCertificate == nil {
 		return errors.ConfigError{Field: "TLSConfig", Reason: "must set at least one of Certificates or GetCertificate"}
 	}
@@ -167,19 +178,36 @@ func (c *Config) fill() error {
 		return errors.ConfigError{Field: "QUICConfig.InitialPacketSize", Reason: "must be zero or between 1200 and 1452"}
 	}
 	c.QUICConfig.DisablePathMTUDiscovery = c.QUICConfig.DisablePathMTUDiscovery || pmtud.DisablePathMTUDiscovery
+	cc := c.CongestionConfig
 	var err error
-	c.CongestionConfig.Type, err = congestion.NormalizeType(c.CongestionConfig.Type)
+	cc.Type, err = congestion.NormalizeType(cc.Type)
 	if err != nil {
-		return errors.ConfigError{Field: "CongestionConfig.Type", Reason: err.Error()}
+		return errors.ConfigError{Field: "CongestionConfig.Type", Reason: "unsupported congestion type"}
 	}
-	if c.CongestionConfig.Type == congestion.TypeBBR {
-		c.CongestionConfig.BBRProfile, err = congestion.NormalizeBBRProfile(c.CongestionConfig.BBRProfile)
+	if cc.Type == congestion.TypeBBR {
+		cc.BBRProfile, err = congestion.NormalizeBBRProfile(cc.BBRProfile)
 		if err != nil {
-			return errors.ConfigError{Field: "CongestionConfig.BBRProfile", Reason: err.Error()}
+			return errors.ConfigError{Field: "CongestionConfig.BBRProfile", Reason: "unsupported BBR profile"}
 		}
 	}
-	if c.Conn == nil {
+	c.CongestionConfig = cc
+	if c.Conn == nil || typedNil(c.Conn) {
 		return errors.ConfigError{Field: "Conn", Reason: "must be set"}
+	}
+	for _, dep := range [...]struct {
+		field string
+		value any
+	}{
+		{"Cleanup", c.Cleanup},
+		{"RequestHook", c.RequestHook},
+		{"Outbound", c.Outbound},
+		{"EventLogger", c.EventLogger},
+		{"TrafficLogger", c.TrafficLogger},
+		{"MasqHandler", c.MasqHandler},
+	} {
+		if typedNil(dep.value) {
+			return errors.ConfigError{Field: dep.field, Reason: "must not contain a typed nil"}
+		}
 	}
 	if c.Outbound == nil {
 		c.Outbound = &defaultOutbound{}
@@ -200,7 +228,7 @@ func (c *Config) fill() error {
 	} else if c.MaxUDPSessions < 0 {
 		return errors.ConfigError{Field: "MaxUDPSessions", Reason: "must be positive or zero for the default"}
 	}
-	if c.Authenticator == nil {
+	if c.Authenticator == nil || typedNil(c.Authenticator) {
 		return errors.ConfigError{Field: "Authenticator", Reason: "must be set"}
 	}
 	if c.AuthTimeout < 0 || (c.AuthTimeout > 0 && c.AuthTimeout < time.Second) {
