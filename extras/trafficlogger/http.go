@@ -1,9 +1,12 @@
 package trafficlogger
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -25,6 +28,8 @@ type TrafficStatsServer interface {
 	http.Handler
 }
 
+// NewTrafficStatsServer returns a traffic logger and HTTP handler. Callers can
+// wrap the handler with http.MaxBytesHandler to limit the entire /kick body.
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
 	return &trafficStatsServerImpl{
 		StatsMap:  make(map[string]*trafficStatsEntry),
@@ -101,11 +106,12 @@ func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
 
 func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Secret != "" && r.Header.Get("Authorization") != s.Secret {
+		counts.unauthorized.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/" {
-		_, _ = w.Write([]byte(indexHTML))
+		writeResponse(w, []byte(indexHTML))
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/traffic" {
@@ -124,6 +130,7 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		s.getDumpStreams(w, r)
 		return
 	}
+	counts.notFound.Add(1)
 	http.NotFound(w, r)
 }
 
@@ -133,9 +140,17 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 	var err error
 	if bClear {
 		s.Mutex.Lock()
-		jb, err = json.Marshal(s.StatsMap)
+		if err := r.Context().Err(); err != nil {
+			s.Mutex.Unlock()
+			recordError(err, &counts.canceled)
+			w.WriteHeader(http.StatusRequestTimeout)
+			return
+		}
+		stats := s.StatsMap
 		s.StatsMap = make(map[string]*trafficStatsEntry)
 		s.Mutex.Unlock()
+		// Writers now use the new map. The detached entries are immutable.
+		jb, err = json.Marshal(stats)
 	} else {
 		s.Mutex.RLock()
 		jb, err = json.Marshal(s.StatsMap)
@@ -146,20 +161,19 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(jb)
+	writeResponse(w, jb)
 }
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
 	s.Mutex.RLock()
-	defer s.Mutex.RUnlock()
-
 	jb, err := json.Marshal(s.OnlineMap)
+	s.Mutex.RUnlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(jb)
+	writeResponse(w, jb)
 }
 
 type dumpStreamEntry struct {
@@ -264,9 +278,15 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 
 		// Print table header
-		_, _ = fmt.Fprintln(w, formatDumpStreamLine("State", "Auth", "Connection", "Stream", "Req-Addr", "Hooked-Req-Addr", "TX-Bytes", "RX-Bytes", "Lifetime", "Last-Active"))
+		if _, err := fmt.Fprintln(w, formatDumpStreamLine("State", "Auth", "Connection", "Stream", "Req-Addr", "Hooked-Req-Addr", "TX-Bytes", "RX-Bytes", "Lifetime", "Last-Active")); err != nil {
+			recordError(err, &counts.writeErrors)
+			return
+		}
 		for _, entry := range entries {
-			_, _ = fmt.Fprintln(w, entry.String())
+			if _, err := fmt.Fprintln(w, entry.String()); err != nil {
+				recordError(err, &counts.writeErrors)
+				return
+			}
 		}
 		return
 	}
@@ -276,24 +296,75 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 		Streams []dumpStreamEntry `json:"streams"`
 	}{entries}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	err := json.NewEncoder(w).Encode(&wrapper)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if err := json.NewEncoder(w).Encode(&wrapper); err != nil {
+		recordError(err, &counts.writeErrors)
+	}
+}
+
+// Preserve a read error returned alongside the closing bracket. Decode can
+// succeed on those bytes even though the request body was cut short.
+type kickReader struct {
+	io.Reader
+	err error
+}
+
+func (b *kickReader) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, err := b.Reader.Read(p)
+	b.err = err
+	return n, err
+}
+
+func decodeKick(body io.Reader) ([]string, error) {
+	b := &kickReader{Reader: body}
+	dec := json.NewDecoder(b)
+	var ids []string
+	if err := dec.Decode(&ids); err != nil {
+		return nil, err
+	}
+	// Reject a second value at its first byte, without buffering it.
+	tail := bufio.NewReader(io.MultiReader(dec.Buffered(), b))
+	for {
+		c, err := tail.ReadByte()
+		if err == io.EOF {
+			return ids, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return nil, errors.New("请求体只能包含一个 JSON 数组")
+		}
 	}
 }
 
 func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
-	var ids []string
-	err := json.NewDecoder(r.Body).Decode(&ids)
+	if err := r.Context().Err(); err != nil {
+		recordError(err, &counts.canceled)
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	}
+	ids, err := decodeKick(r.Body)
 	if err != nil {
+		recordError(err, &counts.invalidBodies)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	s.Mutex.Lock()
+	if err := r.Context().Err(); err != nil {
+		s.Mutex.Unlock()
+		recordError(err, &counts.canceled)
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	}
 	for _, id := range ids {
 		s.KickMap[id] = struct{}{}
 	}
 	s.Mutex.Unlock()
-
+	counts.kicks.Add(1)
 	w.WriteHeader(http.StatusOK)
 }

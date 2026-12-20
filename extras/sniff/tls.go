@@ -2,6 +2,7 @@ package sniff
 
 import (
 	"io"
+	"strings"
 
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -50,9 +51,12 @@ func serverName(hello []byte) string {
 		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_session_id
 		!s.ReadUint16LengthPrefixed(&skipped) || // cipher_suites
 		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_compression_methods
-		!s.ReadUint16LengthPrefixed(&exts) {
+		!s.ReadUint16LengthPrefixed(&exts) || !s.Empty() {
 		return ""
 	}
+	// Validate the entire extension list before trusting any server name.
+	var host string
+	var seenSNI bool
 	for !exts.Empty() {
 		var typ uint16
 		var ext, names cryptobyte.String
@@ -62,9 +66,10 @@ func serverName(hello []byte) string {
 		if typ != 0 { // server_name
 			continue
 		}
-		if !ext.ReadUint16LengthPrefixed(&names) {
+		if seenSNI || !ext.ReadUint16LengthPrefixed(&names) || !ext.Empty() || names.Empty() {
 			return ""
 		}
+		seenSNI = true
 		for !names.Empty() {
 			var nameType uint8
 			var name cryptobyte.String
@@ -72,10 +77,12 @@ func serverName(hello []byte) string {
 				return ""
 			}
 			if nameType == 0 { // host_name
-				return string(name)
+				if host != "" || name.Empty() || strings.Contains(string(name), ":") {
+					return ""
+				}
+				host = string(name)
 			}
 		}
-		return ""
 	}
-	return ""
+	return host
 }

@@ -19,10 +19,11 @@ func (a *CommandAuthenticator) Authenticate(addr net.Addr, auth string, tx uint6
 	cmd := exec.Command(a.Cmd, addr.String(), auth, strconv.Itoa(int(tx)))
 	out, err := cmd.Output()
 	if err != nil {
-		// This includes failing to execute the command,
-		// or the command exiting with a non-zero exit code.
+		if exit, ok := err.(*exec.ExitError); ok && exit.Exited() {
+			return decision(false, "")
+		}
+		recordFailure(err)
 		return false, ""
-	} else {
-		return true, strings.TrimSpace(string(out))
 	}
+	return decision(true, strings.TrimSpace(string(out)))
 }

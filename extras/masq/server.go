@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/apernet/hysteria/extras/v2/correctnet"
 )
@@ -21,57 +24,93 @@ type MasqTCPServer struct {
 	ForceHTTPS bool // Always 301 redirect from HTTP to HTTPS
 }
 
-func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
-	return correctnet.HTTPListenAndServe(addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
+			counts.connectRejected.Add(1)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if s.ForceHTTPS {
-			if s.HTTPSPort == 0 || s.HTTPSPort == 443 {
-				// Omit port if it's the default
-				http.Redirect(w, r, "https://"+r.Host+r.RequestURI, http.StatusMovedPermanently)
-			} else {
-				http.Redirect(w, r, fmt.Sprintf("https://%s:%d%s", r.Host, s.HTTPSPort, r.RequestURI), http.StatusMovedPermanently)
+		if redirect {
+			counts.redirected.Add(1)
+			// Replace the incoming port, including for absolute-form requests.
+			host := (&url.URL{Host: r.Host}).Hostname()
+			if s.HTTPSPort != 0 && s.HTTPSPort != 443 {
+				host = net.JoinHostPort(host, strconv.Itoa(s.HTTPSPort))
+			} else if strings.Contains(host, ":") {
+				host = "[" + host + "]"
 			}
+			http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
 			return
 		}
-		s.Handler.ServeHTTP(newAltSvcHijackResponseWriter(w, s.QUICPort), r)
-	}))
+		counts.handled.Add(1)
+		rw := newAltSvcHijackResponseWriter(w, s.QUICPort)
+		s.Handler.ServeHTTP(rw, r)
+		rw.prepareImplicitHeader()
+	}
+}
+
+func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
+	err := correctnet.HTTPListenAndServe(addr, s.handler(s.ForceHTTPS))
+	recordError(err)
+	return err
 }
 
 func (s *MasqTCPServer) ListenAndServeHTTPS(addr string) error {
 	server := &http.Server{
-		Addr: addr,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodConnect {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			s.Handler.ServeHTTP(newAltSvcHijackResponseWriter(w, s.QUICPort), r)
-		}),
+		Addr:      addr,
+		Handler:   s.handler(false),
 		TLSConfig: s.TLSConfig,
 	}
 	listener, err := correctnet.Listen("tcp", addr)
 	if err != nil {
+		recordError(err)
 		return err
 	}
 	defer listener.Close()
-	return server.ServeTLS(listener, "", "")
+	err = server.ServeTLS(listener, "", "")
+	recordError(err)
+	return err
 }
 
-var _ http.ResponseWriter = (*altSvcHijackResponseWriter)(nil)
+type altSvcWriter interface {
+	http.ResponseWriter
+	prepareImplicitHeader()
+}
 
 // altSvcHijackResponseWriter makes sure that the Alt-Svc's port
 // is always set with our own value, no matter what the handler sets.
 type altSvcHijackResponseWriter struct {
-	Port int
+	Port      int
+	committed bool
 	http.ResponseWriter
 }
 
-func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
+func (w *altSvcHijackResponseWriter) setAltSvc() {
 	w.Header().Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
+}
+
+// net/http commits an empty response after the handler returns.
+func (w *altSvcHijackResponseWriter) prepareImplicitHeader() {
+	if !w.committed {
+		w.setAltSvc()
+		w.committed = true
+	}
+}
+
+func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
+	w.setAltSvc()
+	if statusCode >= 200 || statusCode == http.StatusSwitchingProtocols {
+		w.committed = true
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *altSvcHijackResponseWriter) Write(p []byte) (int, error) {
+	w.prepareImplicitHeader()
+	n, err := w.ResponseWriter.Write(p)
+	recordError(err)
+	return n, err
 }
 
 var _ http.Hijacker = (*altSvcHijackResponseWriterHijacker)(nil)
@@ -83,10 +122,15 @@ type altSvcHijackResponseWriterHijacker struct {
 }
 
 func (w *altSvcHijackResponseWriterHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return w.ResponseWriter.(http.Hijacker).Hijack()
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	if err == nil {
+		w.committed = true
+	}
+	recordError(err)
+	return conn, rw, err
 }
 
-func newAltSvcHijackResponseWriter(w http.ResponseWriter, port int) http.ResponseWriter {
+func newAltSvcHijackResponseWriter(w http.ResponseWriter, port int) altSvcWriter {
 	if _, ok := w.(http.Hijacker); ok {
 		return &altSvcHijackResponseWriterHijacker{
 			altSvcHijackResponseWriter: altSvcHijackResponseWriter{
