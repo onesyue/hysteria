@@ -71,6 +71,8 @@ type clientImpl struct {
 
 	udpSM     *udpSessionManager
 	closeOnce sync.Once
+	stateMu   sync.Mutex // Publishes the close reason and final UDP counts together.
+	reason    CloseReason
 }
 
 func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
@@ -80,6 +82,12 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	}
 	if isNil(pktConn) {
 		return nil, coreErrs.ConfigError{Field: "ConnFactory", Reason: "连接工厂未返回有效连接"}
+	}
+	// A synchronous factory can outlive Close. Do not start a new transport
+	// on a socket returned after cancellation.
+	if err := ctx.Err(); err != nil {
+		_ = pktConn.Close()
+		return nil, err
 	}
 	// Convert config to TLS config & QUIC config
 	tlsConfig := &tls.Config{
@@ -257,17 +265,35 @@ func (c *clientImpl) streamError(err error) error {
 }
 
 func (c *clientImpl) UDP() (HyUDPConn, error) {
+	if c.conn.Context().Err() != nil {
+		return nil, coreErrs.ClosedError{}
+	}
 	if c.udpSM == nil {
 		return nil, coreErrs.DialError{Message: "UDP not enabled"}
 	}
 	return c.udpSM.NewUDP()
 }
 
+// stopSessions is also used when detaching a connection before transport I/O.
+// Preserve the first reason even when Close races a reconnect.
+func (c *clientImpl) stopSessions(reason CloseReason) UDPCloseCounts {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.reason == "" {
+		if c.conn.Context().Err() != nil {
+			reason = CloseTransport
+		}
+		c.reason = reason
+	}
+	if c.udpSM != nil {
+		return c.udpSM.shutdown(c.reason)
+	}
+	return UDPCloseCounts{}
+}
+
 func (c *clientImpl) Close() error {
 	c.closeOnce.Do(func() {
-		if c.udpSM != nil {
-			c.udpSM.closeCleanup()
-		}
+		c.stopSessions(CloseClient)
 		_ = c.conn.CloseWithError(closeErrCodeOK, "")
 		_ = c.tr.Close()
 		_ = c.pktConn.Close()

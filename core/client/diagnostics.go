@@ -71,25 +71,98 @@ type ClientStats struct {
 	UDPSessions int // Open sessions on the current connection.
 }
 
+// DiagnosticsProvider is an optional extension of StatsProvider. Diagnostics
+// returns a detached snapshot without dialing, logging or exposing error text.
+type DiagnosticsProvider interface {
+	StatsProvider
+	Diagnostics() ClientDiagnostics
+}
+
+// CloseReason identifies what initiated a close. The zero value means none.
+type CloseReason string
+
+const (
+	CloseSession   CloseReason = "session"   // HyUDPConn.Close
+	CloseClient    CloseReason = "client"    // Client.Close
+	CloseTransport CloseReason = "transport" // Lost connection or receive loop exit
+)
+
+// UDPCloseCounts counts each session once, across all connection generations.
+type UDPCloseCounts struct {
+	Session, Client, Transport uint64
+}
+
+func (c *UDPCloseCounts) add(other UDPCloseCounts) {
+	c.Session += other.Session
+	c.Client += other.Client
+	c.Transport += other.Transport
+}
+
+type ClientDiagnostics struct {
+	ClientStats
+	Attempts            uint64        // Includes configuration lookup. Shared callers count once.
+	ConsecutiveFailures uint64        // Reset by a successful handshake.
+	BackoffSkips        uint64        // Calls served from the cached error without dialing.
+	Backoff             time.Duration // Last scheduled delay, reset on success or Close.
+	RetryAfter          time.Duration // Remaining delay, zero when eligible to retry.
+	LastCloseReason     CloseReason   // Latest connection loss or permanent Close.
+	UDPClosed           UDPCloseCounts
+}
+
 func (c *clientImpl) Stats() ClientStats {
-	closed := c.conn.Context().Err() != nil
-	s := ClientStats{Connections: 1, Connected: !closed, Closed: closed}
-	if !closed && c.udpSM != nil {
-		s.UDPEnabled = true
-		s.UDPSessions = c.udpSM.Count()
+	return c.Diagnostics().ClientStats
+}
+
+func (c *clientImpl) Diagnostics() ClientDiagnostics {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	m := c.udpSM
+	if m != nil {
+		m.mutex.RLock()
+		defer m.mutex.RUnlock()
+	}
+	reason := c.reason
+	if reason == "" && c.conn.Context().Err() != nil {
+		reason = CloseTransport
+	}
+	s := ClientDiagnostics{
+		ClientStats: ClientStats{Connections: 1, Connected: reason == "", Closed: reason != ""},
+		Attempts:    1, LastCloseReason: reason,
+	}
+	if m != nil {
+		s.UDPClosed = m.closes
+		if !s.Closed && !m.closed {
+			s.UDPEnabled = true
+			s.UDPSessions = len(m.m)
+		}
 	}
 	return s
 }
 
 func (rc *reconnectableClientImpl) Stats() ClientStats {
+	return rc.Diagnostics().ClientStats
+}
+
+func (rc *reconnectableClientImpl) Diagnostics() ClientDiagnostics {
 	rc.m.Lock()
 	defer rc.m.Unlock()
-	var s ClientStats
+	var s ClientDiagnostics
 	if c, ok := rc.client.(*clientImpl); ok {
-		s = c.Stats()
+		s = c.Diagnostics()
 	}
 	s.Closed = rc.ctx.Err() != nil
 	s.Connections = rc.count
 	s.Connecting = !s.Closed && rc.pending != nil && rc.pending.client == nil
+	s.Attempts = rc.attempts
+	s.ConsecutiveFailures = rc.failures
+	s.BackoffSkips = rc.backoffSkips
+	s.Backoff = rc.delay
+	if rc.lastErr != nil {
+		s.RetryAfter = max(0, time.Until(rc.retryAt))
+	}
+	if s.LastCloseReason == "" {
+		s.LastCloseReason = rc.lastClose
+	}
+	s.UDPClosed.add(rc.udpClosed)
 	return s
 }

@@ -14,19 +14,61 @@ import (
 	"github.com/apernet/hysteria/core/v2/server"
 )
 
+type blockingFactory struct {
+	entered, release chan struct{}
+	packet           net.PacketConn
+}
+
+func (f *blockingFactory) New(net.Addr) (net.PacketConn, error) {
+	close(f.entered)
+	<-f.release
+	return f.packet, nil
+}
+
+// Only Close is valid on a socket delivered after cancellation.
+type latePacketConn struct {
+	net.PacketConn
+	closes int
+}
+
+func (p *latePacketConn) Close() error {
+	p.closes++
+	return nil
+}
+
+func TestCloseDuringPacketFactory(t *testing.T) {
+	p := &latePacketConn{}
+	f := &blockingFactory{entered: make(chan struct{}), release: make(chan struct{}), packet: p}
+	c, err := NewReconnectableClient(func() (*Config, error) {
+		return &Config{ServerAddr: &net.UDPAddr{Port: 443}, ConnFactory: f}, nil
+	}, nil, true)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.UDP()
+		done <- err
+	}()
+	<-f.entered
+	require.NoError(t, c.Close())
+	close(f.release)
+	require.ErrorAs(t, <-done, &coreErrs.ClosedError{})
+	require.Equal(t, 1, p.closes)
+}
+
 type testAuthenticator struct{}
 
 func (testAuthenticator) Authenticate(net.Addr, string, uint64) (bool, string) {
 	return true, "test"
 }
 
-func TestClientStatsAndClose(t *testing.T) {
+func loopbackConfig(t *testing.T) func() (*Config, error) {
+	t.Helper()
 	const fixtures = "../internal/integration_tests/"
 	cert, err := tls.LoadX509KeyPair(fixtures+"test.crt", fixtures+"test.key")
 	require.NoError(t, err)
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer socket.Close()
+	t.Cleanup(func() { _ = socket.Close() })
 	s, err := server.NewServer(&server.Config{
 		Conn:          socket,
 		TLSConfig:     server.TLSConfig{Certificates: []tls.Certificate{cert}},
@@ -34,20 +76,23 @@ func TestClientStatsAndClose(t *testing.T) {
 	})
 	require.NoError(t, err)
 	stopped := make(chan struct{})
-	defer func() {
+	t.Cleanup(func() {
 		_ = s.Close()
 		<-stopped
-	}()
+	})
 	go func() {
 		defer close(stopped)
 		_ = s.Serve()
 	}()
 
-	config := func() (*Config, error) {
+	return func() (*Config, error) {
 		return &Config{ServerAddr: socket.LocalAddr(), TLSConfig: TLSConfig{InsecureSkipVerify: true}}, nil
 	}
+}
+
+func TestClientStatsAndClose(t *testing.T) {
 	var callback ClientStats
-	c, err := NewReconnectableClient(config, func(c Client, _ *HandshakeInfo, _ int) {
+	c, err := NewReconnectableClient(loopbackConfig(t), func(c Client, _ *HandshakeInfo, _ int) {
 		callback = c.(StatsProvider).Stats()
 	}, true)
 	require.NoError(t, err)
@@ -72,16 +117,34 @@ func TestClientStatsAndClose(t *testing.T) {
 	require.Equal(t, before, stats.Stats())
 
 	raw := c.(*reconnectableClientImpl).client
+	var opened int
+	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { _ = raw.Close() })
 		wg.Go(func() { _ = c.Close() })
 		wg.Go(func() { _ = stats.Stats() })
-		wg.Go(func() { _, _ = raw.UDP() })
+		wg.Go(func() {
+			d := raw.(DiagnosticsProvider).Diagnostics()
+			if d.LastCloseReason == CloseTransport || (d.UDPClosed.Client > 0 && !d.Closed) {
+				t.Errorf("inconsistent snapshot during client close: %+v", d)
+			}
+		})
+		wg.Go(func() {
+			if _, err := raw.UDP(); err == nil {
+				mu.Lock()
+				opened++
+				mu.Unlock()
+			}
+		})
 	}
 	wg.Wait()
 	require.Equal(t, ClientStats{Connections: 1, Closed: true}, stats.Stats())
 	require.Equal(t, stats.Stats(), raw.(StatsProvider).Stats())
+	d := c.(DiagnosticsProvider).Diagnostics()
+	require.Equal(t, CloseClient, d.LastCloseReason)
+	require.Equal(t, UDPCloseCounts{Session: 1, Client: uint64(opened + 1)}, d.UDPClosed)
+	require.Equal(t, d, raw.(DiagnosticsProvider).Diagnostics())
 	_, err = raw.UDP()
 	require.ErrorAs(t, err, &coreErrs.ClosedError{})
 	_, _, err = u.Receive()

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -66,6 +69,7 @@ func TestCloseDuringReconnect(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, 1, attempts)
 		require.Equal(t, ClientStats{Connecting: true}, rc.Stats())
+		require.Equal(t, uint64(1), rc.Diagnostics().Attempts)
 		var wg sync.WaitGroup
 		for range callers {
 			wg.Go(func() { _ = c.Close() })
@@ -79,9 +83,36 @@ func TestCloseDuringReconnect(t *testing.T) {
 		}
 		require.Equal(t, 1, late.closes)
 		require.Equal(t, ClientStats{Closed: true}, rc.Stats())
+		require.Equal(t, ClientDiagnostics{
+			ClientStats: ClientStats{Closed: true}, Attempts: 1, LastCloseReason: CloseClient,
+		}, rc.Diagnostics())
 		_, err = c.TCP("example:80")
 		require.ErrorAs(t, err, &coreErrs.ClosedError{})
 	})
+}
+
+func TestLateOpenAfterClose(t *testing.T) {
+	c, err := NewReconnectableClient(unusedConfig, nil, true)
+	require.NoError(t, err)
+	rc := c.(*reconnectableClientImpl)
+	raw, late := &countedClient{}, &countedClient{}
+	rc.client = raw
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := rc.clientDo(func(Client) (any, error) {
+			close(started)
+			<-release
+			return late, nil
+		})
+		done <- err
+	}()
+	<-started
+	require.NoError(t, rc.Close())
+	close(release)
+	require.ErrorAs(t, <-done, &coreErrs.ClosedError{})
+	require.Equal(t, 1, raw.closes)
+	require.Equal(t, 1, late.closes)
 }
 
 func TestStaleClosePreservesReplacement(t *testing.T) {
@@ -138,6 +169,7 @@ func TestReconnectFailureSharedAndRetried(t *testing.T) {
 		_, err = c.UDP()
 		require.ErrorIs(t, err, failure)
 		require.Equal(t, 2, attempts)
+		require.Equal(t, ClientDiagnostics{Attempts: 2, ConsecutiveFailures: 2}, c.(DiagnosticsProvider).Diagnostics())
 	})
 }
 
@@ -193,5 +225,113 @@ func TestReconnectDuringNotification(t *testing.T) {
 		require.NoError(t, err)
 		require.Same(t, next, got)
 		require.Equal(t, 2, callbacks)
+	})
+}
+
+func TestReconnectBackoffLimits(t *testing.T) {
+	for _, b := range []ReconnectBackoff{{-1, 1}, {0, 1}, {1, 0}, {2, 1}} {
+		c, err := NewReconnectableClientWithBackoff(unusedConfig, nil, true, b)
+		var invalid coreErrs.ConfigError
+		require.ErrorAs(t, err, &invalid)
+		require.Equal(t, "ReconnectBackoff", invalid.Field)
+		require.Nil(t, c)
+	}
+	// Exercise the second failure without advancing the clock by centuries.
+	b := ReconnectBackoff{Initial: math.MaxInt64/2 + 1, Max: math.MaxInt64}
+	failure := errors.New("offline")
+	c, err := NewReconnectableClientWithBackoff(func() (*Config, error) {
+		return nil, failure
+	}, nil, true, b)
+	require.NoError(t, err)
+	defer c.Close()
+	rc := c.(*reconnectableClientImpl)
+	rc.delay = b.Initial
+	_, err = c.UDP()
+	require.ErrorIs(t, err, failure)
+	require.Equal(t, b.Max, rc.delay)
+}
+
+func TestReconnectBackoffAndReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := ReconnectBackoff{Initial: time.Second, Max: 3 * time.Second}
+		attempts := 0
+		failure := errors.New("offline")
+		c, err := NewReconnectableClientWithBackoff(func() (*Config, error) {
+			attempts++
+			return nil, failure
+		}, nil, true, b)
+		require.NoError(t, err)
+		defer c.Close()
+		for i, delay := range []time.Duration{b.Initial, 2 * b.Initial, b.Max, b.Max} {
+			_, err = c.UDP()
+			require.ErrorIs(t, err, failure)
+			time.Sleep(delay - time.Nanosecond)
+			_, err = c.TCP("example:80")
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, i+1, attempts)
+			time.Sleep(time.Nanosecond)
+		}
+
+		// A successful handshake followed by disconnection starts a fresh series.
+		rc := c.(*reconnectableClientImpl)
+		dial := rc.dial
+		first := &countedClient{}
+		rc.dial = func(context.Context) (Client, *HandshakeInfo, error) { return first, nil, nil }
+		_, err = rc.clientDo(func(Client) (any, error) { return nil, coreErrs.ClosedError{} })
+		require.ErrorAs(t, err, &coreErrs.ClosedError{})
+		require.Equal(t, 1, first.closes)
+		require.Zero(t, rc.Diagnostics().ConsecutiveFailures)
+		require.Zero(t, rc.Diagnostics().Backoff)
+		rc.dial = dial
+		_, err = c.UDP()
+		require.ErrorIs(t, err, failure)
+		time.Sleep(b.Initial)
+		_, err = c.UDP()
+		require.ErrorIs(t, err, failure)
+		require.Equal(t, 6, attempts)
+
+		require.NoError(t, c.Close())
+		_, err = c.UDP()
+		require.ErrorAs(t, err, &coreErrs.ClosedError{})
+		time.Sleep(b.Max)
+		require.Equal(t, 6, attempts)
+	})
+}
+
+func TestCloseDuringBackoffRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failure := errors.New("offline")
+		attempts := 0
+		release := make(chan struct{})
+		c, err := NewReconnectableClientWithBackoff(func() (*Config, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, failure
+			}
+			<-release
+			return &Config{ServerAddr: &net.UDPAddr{}, ConnFactory: unusedFactory{}}, nil
+		}, nil, true, ReconnectBackoff{Initial: time.Second, Max: time.Second})
+		require.NoError(t, err)
+		_, err = c.UDP()
+		require.ErrorIs(t, err, failure)
+		time.Sleep(time.Second)
+		const callers = 8
+		results := make(chan error, callers)
+		for range callers {
+			go func() {
+				_, err := c.UDP()
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		require.Equal(t, 2, attempts)
+		require.NoError(t, c.Close())
+		synctest.Wait()
+		// The caller's synchronous configuration lookup is still blocked.
+		require.Len(t, results, callers-1)
+		close(release)
+		for range callers {
+			require.ErrorAs(t, <-results, &coreErrs.ClosedError{})
+		}
 	})
 }
