@@ -71,6 +71,52 @@ func TestEncodeFrameRejectsShortBuffer(t *testing.T) {
 	}
 }
 
+func TestGeckoFrameBoundaries(t *testing.T) {
+	const maxFrame = udpBufferSize - smSaltLen
+	for _, tc := range []struct {
+		name string
+		pad  uint16
+		size int
+		want error
+	}{
+		{"full payload", 0, maxFrame - geckoHeaderSize, nil},
+		{"max padding", maxFrame - geckoHeaderSize - 1, 1, nil},
+		{"oversize payload", 0, maxFrame - geckoHeaderSize + 1, errFrameInvalid},
+		{"oversize padding", maxFrame - geckoHeaderSize, 1, errFrameInvalid},
+		{"empty final chunk", 0, 0, errFrameInvalid},
+		{"padding-only final chunk", 1, 0, errFrameInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := frameHeader{padLen: tc.pad, msgID: 255, chunkIdx: 7, totalChunks: 8}
+			payload := bytes.Repeat([]byte{0x42}, tc.size)
+			size := geckoHeaderSize + int(tc.pad) + tc.size
+			buf := bytes.Repeat([]byte{0xab}, size+1)
+			before := bytes.Clone(buf)
+			n, err := encodeFrame(h, payload, buf[:size])
+			if err != tc.want {
+				t.Fatalf("encodeFrame error = %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				if n != 0 || !bytes.Equal(buf, before) {
+					t.Fatal("invalid frame modified output")
+				}
+				return
+			}
+			if n != size || buf[size] != 0xab {
+				t.Fatalf("encoded %d bytes, want %d with guard intact", n, size)
+			}
+			got, body, err := decodeFrame(buf[:n])
+			if err != nil || got != h || !bytes.Equal(body, payload) {
+				t.Fatalf("decodeFrame = (%+v, %d bytes, %v)", got, len(body), err)
+			}
+			before = bytes.Clone(buf)
+			if n, err := encodeFrame(h, payload, buf[:size-1]); n != 0 || err != errFrameTruncated || !bytes.Equal(buf, before) {
+				t.Fatalf("short buffer result = (%d, %v)", n, err)
+			}
+		})
+	}
+}
+
 func TestDecodeFrameRejectsInvalid(t *testing.T) {
 	cases := []struct {
 		name string
@@ -80,6 +126,11 @@ func TestDecodeFrameRejectsInvalid(t *testing.T) {
 		{"empty", []byte{}, errFrameTruncated},
 		{"header truncated", []byte{0x80, 0x55, 0x22, 0x00}, errFrameTruncated},
 		{"not a fragment", []byte{0x00, 0x00, 0x22, 0x00, 0x00}, errFrameInvalid},
+		{"reserved bits", []byte{0x81, 0, 2, 0, 0, 1}, errFrameInvalid},
+		{"oversize", append([]byte{0x80, 0, 2, 0, 0}, make([]byte, udpBufferSize-smSaltLen-geckoHeaderSize+1)...), errFrameInvalid},
+		{"empty final chunk", []byte{0x80, 0, 0x12, 0, 0}, errFrameInvalid},
+		{"no bytes after padding", []byte{0x80, 0, 0x12, 0, 1, 1}, errFrameInvalid},
+		{"maximum padLen overrun", []byte{0x80, 0, 2, 0xff, 0xff, 1}, errFrameTruncated},
 		{"totalChunks zero", []byte{0x80, 0x00, 0x00, 0x00, 0x00}, errFrameInvalid},
 		{"totalChunks one", []byte{0x80, 0x00, 0x01, 0x00, 0x00}, errFrameInvalid},
 		{"totalChunks nine", []byte{0x80, 0x00, 0x09, 0x00, 0x00}, errFrameInvalid},
@@ -88,8 +139,9 @@ func TestDecodeFrameRejectsInvalid(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := decodeFrame(tc.in); !errors.Is(err, tc.err) {
-				t.Fatalf("got %v, want %v", err, tc.err)
+			h, body, err := decodeFrame(tc.in)
+			if !errors.Is(err, tc.err) || h != (frameHeader{}) || body != nil {
+				t.Fatalf("got (%+v, %d bytes, %v), want no frame and %v", h, len(body), err, tc.err)
 			}
 		})
 	}
