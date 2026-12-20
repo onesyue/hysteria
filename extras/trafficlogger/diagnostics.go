@@ -13,11 +13,13 @@ import (
 type Diagnostics struct {
 	Unauthorized, NotFound, Kicks, InvalidBodies, Oversized uint64
 	Canceled, Timeouts, WriteErrors                         uint64
+	MethodNotAllowed, InvalidQueries                        uint64
 }
 
 var counts struct {
 	unauthorized, notFound, kicks, invalidBodies, oversized atomic.Uint64
 	canceled, timeouts, writeErrors                         atomic.Uint64
+	methodNotAllowed, invalidQueries                        atomic.Uint64
 }
 
 // Snapshot returns process totals. Each field is read atomically.
@@ -26,6 +28,7 @@ func Snapshot() Diagnostics {
 		Unauthorized: counts.unauthorized.Load(), NotFound: counts.notFound.Load(), Kicks: counts.kicks.Load(),
 		InvalidBodies: counts.invalidBodies.Load(), Oversized: counts.oversized.Load(),
 		Canceled: counts.canceled.Load(), Timeouts: counts.timeouts.Load(), WriteErrors: counts.writeErrors.Load(),
+		MethodNotAllowed: counts.methodNotAllowed.Load(), InvalidQueries: counts.invalidQueries.Load(),
 	}
 }
 

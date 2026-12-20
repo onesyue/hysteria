@@ -27,6 +27,9 @@ func TestKickBody(t *testing.T) {
 	}{
 		{"exact", valid, len(valid), 200, false},
 		{"whitespace", valid + "\t\n", 100, 200, false},
+		{"null array", "null", 100, 400, false},
+		{"null id", `["sample",null]`, 100, 400, false},
+		{"empty id", `["sample",""]`, 100, 400, false},
 		{"second array", valid + " []", 100, 400, false},
 		{"trailing garbage", valid + "!", 100, 400, false},
 		{"truncated", valid[:len(valid)-1], 100, 400, false},
