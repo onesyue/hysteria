@@ -132,3 +132,58 @@ func TestDefraggerConcurrentFeed(t *testing.T) {
 		t.Fatal("expected exactly one completion")
 	}
 }
+
+func TestDefraggerRejectsImpossiblePackets(t *testing.T) {
+	d := NewDefraggerWithDiagnostics(0, nil)
+	first := fragment(0, "a")
+	d.Feed(first)
+
+	// Conflicting metadata and a new packet that cannot possibly fit must
+	// leave the original packet available for completion.
+	conflict := fragment(1, "b")
+	conflict.FragCount = 3
+	impossible := fragment(1, "")
+	impossible.PacketID++
+	impossible.Data = make([]byte, math.MaxUint16)
+	d.Feed(conflict)
+	d.Feed(impossible)
+	if got := d.Feed(fragment(1, "b")); got == nil || string(got.Data) != "ab" {
+		t.Fatal("invalid fragment displaced a valid packet")
+	}
+
+	// Even an empty final fragment could not make this a valid packet:
+	// the wire decoder requires at least one byte per fragment.
+	large := fragment(0, "")
+	large.PacketID++
+	large.FragCount = 3
+	large.Data = make([]byte, math.MaxUint16-2)
+	d.Feed(large)
+	large.FragID, large.Data = 1, []byte("ab")
+	if d.Feed(large) != nil || d.packet.parts != nil {
+		t.Fatal("retained a packet with no space for the missing fragment")
+	}
+	if got := d.Snapshot(); got != (Snapshot{Invalid: 1, Oversize: 2, Completed: 1}) {
+		t.Fatalf("unexpected diagnostic counts: %+v", got)
+	}
+}
+
+func TestDefraggerSinglePacketBounds(t *testing.T) {
+	d := NewDefraggerWithDiagnostics(0, nil)
+	m := fragment(math.MaxUint8, "x")
+	m.FragCount = 1
+	// PROTOCOL.md makes both IDs irrelevant for an unfragmented packet.
+	if d.Feed(m) != m {
+		t.Fatal("rejected a single packet with a nonzero fragment ID")
+	}
+	m.Data = nil
+	if d.Feed(m) != nil {
+		t.Fatal("accepted an empty payload")
+	}
+	m.Data = make([]byte, math.MaxUint16+1)
+	if d.Feed(m) != nil || FragUDPMessage(m, 1200) != nil {
+		t.Fatal("accepted a payload larger than the reassembly limit")
+	}
+	if got := d.Snapshot(); got != (Snapshot{Invalid: 1, Oversize: 1}) {
+		t.Fatalf("unexpected diagnostic counts: %+v", got)
+	}
+}

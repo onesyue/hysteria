@@ -162,6 +162,9 @@ func (m *udpSessionManager) shutdown(reason CloseReason) UDPCloseCounts {
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
+	if !frag.ValidMessage(msg) {
+		return
+	}
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
