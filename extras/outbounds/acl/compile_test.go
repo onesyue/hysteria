@@ -22,6 +22,35 @@ func (l *testGeoLoader) LoadGeoSite() (map[string]*v2geo.GeoSite, error) {
 	return v2geo.LoadGeoSite("v2geo/geosite.dat")
 }
 
+func TestProtoPortBounds(t *testing.T) {
+	for _, port := range []string{
+		"tcp/", "udp/-1", "*/1-", "udp/1--2", "tcp/1-2-3", "tcp/2-1", "*/1/2",
+		"tcp/65536", "udp/0-65536", "tcp/ 1-2", "tcp/1- 2", "tcp/+1", "*/1-*",
+	} {
+		t.Run(port, func(t *testing.T) {
+			rules, err := TranslateText("\nob(all, "+port+")", "acl")
+			if rules != nil || err == nil || err.Error() != "error at acl line 2: invalid protocol/port: "+port {
+				t.Fatalf("unexpected rules %v, error %v", rules, err)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		want protoPort
+	}{
+		{"UDP/0-65535", protoPort{ProtocolUDP, true, 0, 65535}},
+		{"*/65535-65535", protoPort{ProtocolBoth, true, 65535, 65535}},
+		{"tcp/0", protoPort{ProtocolTCP, true, 0, 0}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := parseProtoPort(tt.name)
+			if !ok || got != tt.want {
+				t.Fatalf("got %v, %t, want %v", got, ok, tt.want)
+			}
+		})
+	}
+}
+
 func TestCompile(t *testing.T) {
 	ob1, ob2, ob3, ob4, ob5, ob6 := 1, 2, 3, 4, 5, 6
 	rules := []TextRule{

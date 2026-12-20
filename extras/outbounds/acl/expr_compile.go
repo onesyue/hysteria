@@ -23,7 +23,8 @@ type Rule struct {
 
 type CompiledRuleSet[O Outbound] interface {
 	// Match returns the outbound of the first matching rule and its hijack
-	// address (nil if none). If no rule matches, it returns the zero value of O.
+	// address (nil if none). A nil request or no match returns the zero value
+	// of O and no hijack address.
 	Match(req *Request) (O, net.IP)
 }
 
@@ -62,6 +63,10 @@ func ipToAddr(ip net.IP) netip.Addr {
 }
 
 func (s *compiledRuleSetImpl[O]) Match(req *Request) (O, net.IP) {
+	if req == nil {
+		var zero O
+		return zero, nil
+	}
 	r := *req
 	r.Host = normalizeHost(r.Host)
 	clientIP, clientPort := clientAddrPort(r.ClientAddr)

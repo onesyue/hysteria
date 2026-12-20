@@ -96,6 +96,19 @@ func TestExprCompileErrors(t *testing.T) {
 		{"too many args", Rule{Outbound: "ob", Match: `cidr("1.1.1.1", "a", "b")`}, "takes 1 or 2 arguments"},
 		{"bad second arg", Rule{Outbound: "ob", Match: `cidr("1.1.1.1", 1)`}, "cidr"},
 		{"bad cidr", Rule{Outbound: "ob", Match: `cidr("nope")`}, "invalid CIDR or IP address: nope"},
+		{"ipv4 prefix", Rule{Outbound: "ob", Match: `cidr("10.0.0.1/33")`}, "invalid CIDR address"},
+		{"ipv6 prefix", Rule{Outbound: "ob", Match: `cidr("2001:db8::/129")`}, "invalid CIDR address"},
+		{"extra slash", Rule{Outbound: "ob", Match: `cidr("::1/64/0")`}, "invalid CIDR address"},
+		{"bad ipv6", Rule{Outbound: "ob", Match: `legacy("2001:db8:::1")`}, "invalid"},
+		{"bracketed", Rule{Outbound: "ob", Match: `legacy("[::1]:443")`}, "invalid"},
+		{"zoned", Rule{Outbound: "ob", Match: `legacy("fe80::1%en0")`}, "invalid"},
+		{"trailing dot on prefix", Rule{Outbound: "ob", Match: `legacy("10.0.0.0/8.")`}, "invalid CIDR address"},
+		{"trailing dot on ipv6", Rule{Outbound: "ob", Match: `legacy("::1.")`}, "invalid"},
+		{"blank legacy", Rule{Outbound: "ob", Match: `legacy(" ")`}, "empty"},
+		{"blank domain", Rule{Outbound: "ob", Match: `domain(" ")`}, "empty domain"},
+		{"blank suffix", Rule{Outbound: "ob", Match: `suffix(" ")`}, "empty domain suffix"},
+		{"nil target", Rule{Outbound: "ob", Match: `domain("example.com", nil)`}, "domain"},
+		{"missing parenthesis", Rule{Outbound: "ob", Match: `cidr("::1"`}, "unexpected"},
 		{"unknown geoip", Rule{Outbound: "ob", Match: `geoip("xx")`}, "GeoIP country code xx not found"},
 		{"unknown geosite", Rule{Outbound: "ob", Match: `geosite("nonexistent")`}, "GeoSite name nonexistent not found"},
 		{"empty suffix", Rule{Outbound: "ob", Match: `suffix("")`}, "empty domain suffix"},
@@ -112,6 +125,67 @@ func TestExprCompileErrors(t *testing.T) {
 				assert.Contains(t, err.Error(), "error at rules[7]: ")
 				assert.Contains(t, err.Error(), tt.wantErr)
 			}
+		})
+	}
+}
+
+func TestExprNilRequest(t *testing.T) {
+	rs, err := Compile([]Rule{{Outbound: "ob"}}, map[string]int{"ob": 1}, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ob, ip := rs.Match(nil)
+	if ob != 0 || ip != nil {
+		t.Fatalf("nil request matched %d, %v", ob, ip)
+	}
+	ob, _ = rs.Match(&Request{})
+	if ob != 1 {
+		t.Fatal("nil request affected matching of an empty request")
+	}
+}
+
+func TestExprMatcherGuards(t *testing.T) {
+	m := &compiledMatcher{Matcher: &allMatcher{}}
+	for _, tt := range []struct {
+		name string
+		args []any
+	}{
+		{"missing arguments", nil},
+		{"nil matcher", []any{(*compiledMatcher)(nil), &Env{}}},
+		{"empty matcher", []any{&compiledMatcher{}, &Env{}}},
+		{"nil environment", []any{m, (*Env)(nil)}},
+		{"nil target", []any{m, nil}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if matched, err := runMatcher("legacy", tt.args...); matched || err == nil {
+				t.Fatalf("got %t, %v, want a matcher error", matched, err)
+			}
+		})
+	}
+	assert.Equal(t, &Env{}, newEnv(nil, netip.Addr{}, 0))
+}
+
+func TestExprInvalidClientPort(t *testing.T) {
+	rs, err := Compile([]Rule{{Outbound: "ob", Match: `client.port == 65535 || client.port == 1`}},
+		map[string]int{"ob": 1}, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		addr net.Addr
+		want int
+	}{
+		{"nil tcp", (*net.TCPAddr)(nil), 0},
+		{"nil udp", (*net.UDPAddr)(nil), 0},
+		{"negative", &net.UDPAddr{Port: -1}, 0},
+		{"overflow", &net.TCPAddr{Port: 65537}, 0},
+		{"text overflow", &net.UnixAddr{Name: "[::1]:65536"}, 0},
+		{"max", &net.TCPAddr{IP: net.IPv6loopback, Port: 65535}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ob, _ := rs.Match(&Request{ClientAddr: tt.addr})
+			assert.Equal(t, tt.want, ob)
 		})
 	}
 }

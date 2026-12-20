@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-var linePattern = regexp.MustCompile(`^(\w+)\s*\(([^,]+)(?:,([^,]+))?(?:,([^,]+))?\)$`)
+var linePattern = regexp.MustCompile(`^(\w+)\s*\(([^,()]+)(?:,([^,()]+))?(?:,([^,()]+))?\)$`)
 
 type InvalidSyntaxError struct {
 	Line    string
@@ -38,11 +38,21 @@ func parseLine(line string, num int) *TextRule {
 	if matches == nil {
 		return nil
 	}
+	// An omitted field is optional, but a field containing only whitespace
+	// must not silently become a wildcard or disable a redirect.
+	for i := 2; i < len(matches); i++ {
+		if matches[i] != "" {
+			matches[i] = strings.TrimSpace(matches[i])
+			if matches[i] == "" {
+				return nil
+			}
+		}
+	}
 	return &TextRule{
 		Outbound:      matches[1],
-		Address:       strings.TrimSpace(matches[2]),
-		ProtoPort:     strings.TrimSpace(matches[3]),
-		HijackAddress: strings.TrimSpace(matches[4]),
+		Address:       matches[2],
+		ProtoPort:     matches[3],
+		HijackAddress: matches[4],
 		LineNum:       num,
 	}
 }
