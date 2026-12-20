@@ -1,15 +1,13 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 	"go.uber.org/zap"
 
 	"github.com/apernet/hysteria/core/v2/client"
@@ -42,6 +40,7 @@ func init() {
 }
 
 func initSpeedtestFlags() {
+	initNetworkDiagnosticFlags(speedtestCmd)
 	speedtestCmd.Flags().BoolVar(&skipDownload, "skip-download", false, "Skip download test")
 	speedtestCmd.Flags().BoolVar(&skipUpload, "skip-upload", false, "Skip upload test")
 	speedtestCmd.Flags().DurationVar(&testDuration, "duration", 10*time.Second, "Duration for each direction in time-based mode")
@@ -49,106 +48,151 @@ func initSpeedtestFlags() {
 	speedtestCmd.Flags().BoolVar(&useBytes, "use-bytes", false, "Use bytes per second instead of bits per second")
 }
 
+type speedtestOptions struct {
+	size             uint32
+	duration         time.Duration
+	useBytes         bool
+	download, upload bool
+}
+
+func (opts *speedtestOptions) validate(sizeBased bool) error {
+	if !opts.download && !opts.upload {
+		return errors.New("select at least one speed test direction")
+	}
+	if sizeBased {
+		if opts.size == 0 {
+			return errors.New("data size must be positive")
+		}
+		opts.duration = 0
+	} else {
+		if opts.duration <= 0 {
+			return errors.New("duration must be positive")
+		}
+		opts.size = 0
+	}
+	return nil
+}
+
+type speedtestSummary struct {
+	Download *speedtestStats `json:"download,omitempty"`
+	Upload   *speedtestStats `json:"upload,omitempty"`
+}
+
 func runSpeedtestCmd(cmd *cobra.Command, args []string) {
-	logger.Info("speed test mode")
-	sizeBased := cmd.Flags().Changed("data-size")
-	runSpeedtest(defaultViper, sizeBased)
+	log := diagnosticLogger(cmd)
+	log.Info("speed test mode")
+	var summary speedtestSummary
+	opts := speedtestOptions{
+		size: dataSize, duration: testDuration, useBytes: useBytes,
+		download: !skipDownload, upload: !skipUpload,
+	}
+	err := opts.validate(cmd.Flags().Changed("data-size"))
+	if err == nil {
+		err = runNetworkDiagnostic(cmd, log, func() {
+			if opts.download {
+				log.Info("performing download test")
+			} else {
+				log.Info("performing upload test")
+			}
+		}, func(ctx context.Context, c client.Client) error {
+			return opts.run(ctx, c, log, &summary)
+		})
+	}
+	if err == nil {
+		log.Info("speed test complete")
+	}
+	finishDiagnostic(cmd, summary, err)
 }
 
-func runSpeedtest(v *viper.Viper, sizeBased bool) {
-	config := readDiagnosticConfig(v)
-	hyConfig, err := config.Config()
-	if err != nil {
-		logger.Fatal("加载客户端配置失败", zap.Error(diagnosticConfigError(err)))
-	}
-
-	mimicInst := config.startMimic()
-	defer mimicInst.Close()
-
-	c, info, err := client.NewClient(hyConfig)
-	if err != nil {
-		logger.Fatal("failed to initialize client", zap.Error(err))
-	}
-	defer c.Close()
-	logger.Info("connected to server",
-		zap.String("addr", info.ServerAddr.String()),
-		zap.Bool("udpEnabled", info.UDPEnabled),
-		zap.Uint64("tx", info.Tx))
-
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signalChan)
-
-	runChan := make(chan struct{}, 1)
-	go func() {
-		if !skipDownload {
-			runSingleTest(c, sizeBased, true)
+func (opts speedtestOptions) run(ctx context.Context, c client.Client, log *zap.Logger, summary *speedtestSummary) error {
+	var err error
+	if opts.download {
+		summary.Download, err = opts.runSingleTest(ctx, c, log, true)
+		if err != nil {
+			return err
 		}
-		if !skipUpload {
-			runSingleTest(c, sizeBased, false)
-		}
-		runChan <- struct{}{}
-	}()
-
-	select {
-	case <-signalChan:
-		logger.Info("received signal, shutting down gracefully")
-	case <-runChan:
-		logger.Info("speed test complete")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if opts.upload {
+		if opts.download {
+			log.Info("performing upload test")
+		}
+		summary.Upload, err = opts.runSingleTest(ctx, c, log, false)
+	}
+	return err
 }
 
-func runSingleTest(c client.Client, sizeBased, download bool) {
+func (opts speedtestOptions) runSingleTest(ctx context.Context, c client.Client, log *zap.Logger, download bool) (*speedtestStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	name := "upload"
 	if download {
 		name = "download"
 	}
-	logger.Info("performing " + name + " test")
 	conn, err := c.TCP(speedtestAddr)
 	if err != nil {
 		if errors.As(err, &hyErrors.DialError{}) {
-			logger.Fatal("failed to connect (server may not support speed test)", zap.Error(err))
-		} else {
-			logger.Fatal("failed to connect", zap.Error(err))
+			return nil, errors.New("failed to connect (server may not support speed test)")
 		}
+		return nil, errors.New("failed to connect")
 	}
 	defer conn.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	sc := &speedtest.Client{Conn: conn}
-	var total speedtestStats
-	dur := testDuration
-	if sizeBased {
-		dur = 0
-	}
+	// Progress runs on the reporter goroutine. Only the synchronous final
+	// callback has authoritative totals, including the server's upload count.
+	var progress, result speedtestStats
 	cb := func(d time.Duration, b uint64, done bool) {
-		if !done {
-			total.Bytes += b
-			total.Elapsed += d
-			progress := total.progress(sizeBased, dataSize, testDuration)
-			logger.Info(name+"ing",
-				zap.Uint64("bytes", b),
-				zap.String("progress", fmt.Sprintf("%.2f%%", progress)),
-				zap.String("speed", formatSpeed(b, d, useBytes)))
-		} else {
-			logger.Info(name+" complete",
-				zap.Uint64("bytes", b),
-				zap.String("speed", formatSpeed(b, d, useBytes)))
+		if ctx.Err() != nil {
+			return
 		}
+		if done {
+			result = speedtestStats{Bytes: b, Elapsed: max(d, 0)}
+			log.Info(name+" complete",
+				zap.Uint64("bytes", b),
+				zap.String("speed", formatSpeed(b, d, opts.useBytes)))
+			return
+		}
+		progress.Bytes += b
+		progress.Elapsed += d
+		percent := progress.progress(opts.size > 0, opts.size, opts.duration)
+		log.Info(name+"ing",
+			zap.Uint64("bytes", b),
+			zap.String("progress", fmt.Sprintf("%.2f%%", percent)),
+			zap.String("speed", formatSpeed(b, d, opts.useBytes)))
 	}
 	if download {
-		err = sc.Download(dataSize, dur, cb)
+		err = sc.Download(opts.size, opts.duration, cb)
 	} else {
-		err = sc.Upload(dataSize, dur, cb)
+		err = sc.Upload(opts.size, opts.duration, cb)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if err != nil {
-		logger.Fatal(name+" test failed", zap.Error(err))
+		return nil, errors.New(name + " test failed")
 	}
-	logger.Info(name + " test complete")
+	log.Info(name + " test complete")
+	return &result, nil
 }
 
 type speedtestStats struct {
-	Bytes   uint64
-	Elapsed time.Duration
+	Bytes   uint64        `json:"bytes"`
+	Elapsed time.Duration `json:"elapsed_ns"`
+}
+
+func (s speedtestStats) MarshalJSON() ([]byte, error) {
+	type stats speedtestStats
+	return json.Marshal(struct {
+		stats
+		BytesPerSecond float64 `json:"bytes_per_second"`
+	}{stats(s), s.bytesPerSecond()})
 }
 
 func (s speedtestStats) bytesPerSecond() float64 {
