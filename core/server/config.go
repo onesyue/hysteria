@@ -61,14 +61,16 @@ type Config struct {
 // Diagnostics collects counters across the servers configured to use it.
 // Its zero value is ready for use. Do not copy it after first use.
 type Diagnostics struct {
-	preAuthReceiveRefusals atomic.Uint64
-	authTimeouts           atomic.Uint64
-	authSuccesses          atomic.Uint64
-	authRejections         atomic.Uint64
-	udpSessionsOpened      atomic.Uint64
-	udpSessionsClosed      atomic.Uint64
-	udpIdleCloses          atomic.Uint64
-	udpSessionLimitDrops   atomic.Uint64
+	preAuthReceiveRefusals      atomic.Uint64
+	authTimeouts                atomic.Uint64
+	authSuccesses               atomic.Uint64
+	authenticatorRejections     atomic.Uint64
+	connectionTrackerRejections atomic.Uint64
+	udpSessionsOpened           atomic.Uint64
+	udpSessionsClosed           atomic.Uint64
+	udpIdleCloses               atomic.Uint64
+	udpSessionLimitDrops        atomic.Uint64
+	udpClosingDrops             atomic.Uint64
 }
 
 // DiagnosticsSnapshot holds cumulative counts without client or session identifiers.
@@ -86,19 +88,41 @@ type DiagnosticsSnapshot struct {
 // Snapshot returns a detached copy. Each counter is sampled independently
 // and may advance during the read. A nil receiver returns zero counts.
 func (d *Diagnostics) Snapshot() DiagnosticsSnapshot {
+	return d.SnapshotWithReasons().DiagnosticsSnapshot
+}
+
+// DiagnosticsSnapshotWithReasons keeps the original snapshot layout intact
+// for callers that construct or compare DiagnosticsSnapshot values.
+type DiagnosticsSnapshotWithReasons struct {
+	DiagnosticsSnapshot
+	AuthenticatorRejections     uint64 // Authenticator denied the request.
+	ConnectionTrackerRejections uint64 // Authentication succeeded but registration was refused.
+	UDPClosingDrops             uint64 // Packets for closing sockets, separate from session-limit drops.
+}
+
+// SnapshotWithReasons includes the breakdown of AuthRejections and drops
+// during UDP teardown. The two rejection counts always sum to AuthRejections.
+func (d *Diagnostics) SnapshotWithReasons() DiagnosticsSnapshotWithReasons {
 	if d == nil {
-		return DiagnosticsSnapshot{}
+		return DiagnosticsSnapshotWithReasons{}
 	}
-	return DiagnosticsSnapshot{
-		PreAuthReceiveRefusals: d.preAuthReceiveRefusals.Load(),
-		AuthTimeouts:           d.authTimeouts.Load(),
-		AuthSuccesses:          d.authSuccesses.Load(),
-		AuthRejections:         d.authRejections.Load(),
-		// Read subsets first to preserve idle <= closed <= opened during churn.
-		UDPIdleCloses:        d.udpIdleCloses.Load(),
-		UDPSessionsClosed:    d.udpSessionsClosed.Load(),
-		UDPSessionsOpened:    d.udpSessionsOpened.Load(),
-		UDPSessionLimitDrops: d.udpSessionLimitDrops.Load(),
+	authenticator := d.authenticatorRejections.Load()
+	tracker := d.connectionTrackerRejections.Load()
+	return DiagnosticsSnapshotWithReasons{
+		DiagnosticsSnapshot: DiagnosticsSnapshot{
+			PreAuthReceiveRefusals: d.preAuthReceiveRefusals.Load(),
+			AuthTimeouts:           d.authTimeouts.Load(),
+			AuthSuccesses:          d.authSuccesses.Load(),
+			AuthRejections:         authenticator + tracker,
+			// Read subsets first to preserve idle <= closed <= opened during churn.
+			UDPIdleCloses:        d.udpIdleCloses.Load(),
+			UDPSessionsClosed:    d.udpSessionsClosed.Load(),
+			UDPSessionsOpened:    d.udpSessionsOpened.Load(),
+			UDPSessionLimitDrops: d.udpSessionLimitDrops.Load(),
+		},
+		AuthenticatorRejections:     authenticator,
+		ConnectionTrackerRejections: tracker,
+		UDPClosingDrops:             d.udpClosingDrops.Load(),
 	}
 }
 

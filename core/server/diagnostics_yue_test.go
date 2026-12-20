@@ -1,6 +1,7 @@
 package server
 
 import (
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -8,6 +9,36 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDiagnosticsSnapshotOnlyContainsCounts(t *testing.T) {
+	var disabled *Diagnostics
+	require.Zero(t, disabled.SnapshotWithReasons())
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[DiagnosticsSnapshotWithReasons]()) {
+		if field.Anonymous && field.Type == reflect.TypeFor[DiagnosticsSnapshot]() {
+			continue
+		}
+		require.Equal(t, reflect.Uint64, field.Type.Kind(), field.Name)
+	}
+}
+
+func TestDiagnosticsUDPAdmissionAllocations(t *testing.T) {
+	for _, d := range []*Diagnostics{nil, {}} {
+		sm := newUDPSessionManager(&idleTestIO{}, &idleTestEvents{}, time.Minute, 1)
+		sm.diagnostics = d
+		fragment := udpMsg(1)
+		fragment.FragCount = 2
+		sm.feed(fragment)
+		before := d.SnapshotWithReasons()
+		allocs := testing.AllocsPerRun(1000, func() {
+			if !sm.canAdmit(1) {
+				t.Fatal("existing session rejected at capacity")
+			}
+		})
+		require.Zero(t, allocs)
+		require.Equal(t, before, d.SnapshotWithReasons())
+		sm.cleanup(false)
+	}
+}
 
 func TestDiagnosticsPreAuthReceive(t *testing.T) {
 	var config Config

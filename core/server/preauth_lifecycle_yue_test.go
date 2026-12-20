@@ -55,10 +55,11 @@ func (l *delayedPreAuthTracker) TrackConnection(string, func() error) (func(), b
 
 // Exercise the actual HTTP/3 authentication handler and QUIC close callback.
 // NotifyConnectionClosed runs before Conn.Context is canceled, so both sides
-// of that cancellation boundary must release a late authentication's entry.
+// of that cancellation boundary must discard late authentication results.
 func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 	for _, order := range []string{
 		"authenticated_before_close", "during_close_notification", "after_context_cancellation",
+		"close_during_registration", "tracker_rejected",
 		"timeout_during_auth", "timeout_during_registration", "timeout_during_rejection",
 	} {
 		t.Run(order, func(t *testing.T) {
@@ -72,12 +73,14 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 			switch order {
 			case "timeout_during_auth":
 				timeout = time.Second
-			case "timeout_during_registration", "timeout_during_rejection":
-				timeout = time.Second
+			case "close_during_registration", "tracker_rejected", "timeout_during_registration", "timeout_during_rejection":
+				if order == "timeout_during_registration" || order == "timeout_during_rejection" {
+					timeout = time.Second
+				}
 				tracker = &delayedPreAuthTracker{
 					preAuthLifecycleLogger: logger,
 					entered:                make(chan struct{}), resume: make(chan struct{}), untracked: make(chan struct{}),
-					reject: order == "timeout_during_rejection",
+					reject: order == "timeout_during_rejection" || order == "tracker_rejected",
 				}
 				resumeTracker = sync.OnceFunc(func() { close(tracker.resume) })
 				defer resumeTracker()
@@ -86,8 +89,12 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 			notified := make(chan *quic.Conn, 1)
 			resumeClosed := make(chan struct{})
 			finishClosed := sync.OnceFunc(func() { close(resumeClosed) })
-			if order != "during_close_notification" {
+			if order != "during_close_notification" && order != "close_during_registration" {
 				finishClosed()
+			}
+			limit := uint64(64 << 10)
+			if order == "close_during_registration" {
+				limit = 0 // Teardown must also work without the receive cap.
 			}
 			cert, err := tls.LoadX509KeyPair("../internal/integration_tests/test.crt", "../internal/integration_tests/test.key")
 			require.NoError(t, err)
@@ -103,7 +110,7 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 				AuthTimeout:   timeout,
 				DisableUDP:    true,
 				QUICConfig: QUICConfig{
-					PreAuthReceiveLimit: 64 << 10,
+					PreAuthReceiveLimit: limit,
 					NotifyConnectionClosed: func(conn *quic.Conn) {
 						notified <- conn
 						<-resumeClosed
@@ -155,14 +162,20 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 				resumeAuth()
 				expectTrafficSignal(t, tracker.entered, "connection registration")
 			}
-			if order == "authenticated_before_close" {
-				resumeAuth()
-				expectTrafficSignal(t, logger.online, "authentication publication")
+			if order == "authenticated_before_close" || order == "tracker_rejected" {
+				wantStatus := http.StatusNotFound
+				if order == "authenticated_before_close" {
+					resumeAuth()
+					expectTrafficSignal(t, logger.online, "authentication publication")
+					wantStatus = protocol.StatusAuthOK
+				} else {
+					resumeTracker()
+				}
 				select {
 				case status := <-response:
-					require.Equal(t, protocol.StatusAuthOK, status)
+					require.Equal(t, wantStatus, status)
 				case <-ctx.Done():
-					t.Fatal("authenticated client did not receive its response")
+					t.Fatal("client did not receive its authentication response")
 				}
 			}
 			if timeout == 0 {
@@ -190,24 +203,55 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 					expectTrafficSignal(t, tracker.untracked, "late registration rollback")
 				}
 				require.False(t, s.preAuth.tracked(serverConn))
-				require.Equal(t, DiagnosticsSnapshot{AuthTimeouts: 1}, diagnostics.Snapshot())
+				require.Equal(t, DiagnosticsSnapshotWithReasons{
+					DiagnosticsSnapshot: DiagnosticsSnapshot{AuthTimeouts: 1},
+				}, diagnostics.SnapshotWithReasons())
 				return
 			}
-			if order == "after_context_cancellation" {
+			switch order {
+			case "after_context_cancellation":
 				expectTrafficSignal(t, serverConn.Context().Done(), "connection context cancellation")
-			} else if order == "during_close_notification" {
+			case "during_close_notification", "close_during_registration":
 				require.NoError(t, serverConn.Context().Err(), "test must reach the pre-cancellation close window")
 			}
+			if order == "during_close_notification" {
+				// The delayed authenticator holds authMutex. Join its result
+				// before letting QUIC cancel the connection context.
+				s.mutex.Lock()
+				handler := s.conns[serverConn]
+				s.mutex.Unlock()
+				require.NotNil(t, handler)
+				resumeAuth()
+				handler.authMutex.Lock()
+				published := handler.authenticated
+				handler.authMutex.Unlock()
+				require.False(t, published, "authentication published inside close notification")
+			}
 			resumeAuth()
-			expectTrafficSignal(t, logger.online, "late authentication publication")
+			if tracker != nil {
+				resumeTracker()
+				expectTrafficSignal(t, tracker.untracked, "registration rollback")
+			}
 			require.False(t, s.preAuth.tracked(serverConn), "late authentication recreated closed receive state")
 			finishClosed()
 			require.NoError(t, s.Close())
-			want := DiagnosticsSnapshot{AuthSuccesses: 1}
+			var want DiagnosticsSnapshotWithReasons
 			if order == "authenticated_before_close" {
+				want.AuthSuccesses = 1
 				want.AuthRejections = 1
+				want.AuthenticatorRejections = 1
+			} else {
+				select {
+				case <-logger.online:
+					t.Fatal("published authentication after teardown or rejection")
+				default:
+				}
 			}
-			require.Equal(t, want, diagnostics.Snapshot())
+			if order == "tracker_rejected" {
+				want.AuthRejections = 1
+				want.ConnectionTrackerRejections = 1
+			}
+			require.Equal(t, want, diagnostics.SnapshotWithReasons())
 			require.False(t, s.preAuth.tracked(serverConn), "completed HTTP/3 handlers must not retain a closed QUIC connection")
 		})
 	}
