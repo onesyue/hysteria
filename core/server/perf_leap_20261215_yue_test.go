@@ -160,7 +160,7 @@ func TestHandleTCPStreamSkipsStreamStatsWhenOptedOut(t *testing.T) {
 		stream := &memTCPStream{id: 1, ctx: context.Background()}
 		allocs := testing.AllocsPerRun(200, func() {
 			stream.reset(reqWire)
-			h.handleTCPStream(stream, "user-1")
+			h.handleTCPStream(context.Background(), stream, "user-1")
 		})
 		return allocs, logger
 	}
@@ -217,7 +217,7 @@ func TestHandleTCPStreamSkipsStreamStatsWhenOptedOut(t *testing.T) {
 		wire := append(append([]byte(nil), reqWire...), bytes.Repeat([]byte{'A'}, 16)...)
 		stream := &memTCPStream{id: 7, ctx: context.Background()}
 		stream.reset(wire)
-		h.handleTCPStream(stream, "user-hook")
+		h.handleTCPStream(context.Background(), stream, "user-hook")
 
 		wantPutback := uint64(len(hook.putback))
 		if got := tConn.written.Load(); got != wantPutback+16 {
@@ -493,7 +493,7 @@ func BenchmarkHandleTCPStreamStats(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				stream.reset(reqWire)
-				h.handleTCPStream(stream, "bench-user")
+				h.handleTCPStream(context.Background(), stream, "bench-user")
 			}
 		})
 	}
