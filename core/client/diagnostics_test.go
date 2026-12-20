@@ -3,12 +3,17 @@ package client
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	coreErrs "github.com/apernet/hysteria/core/v2/errors"
 )
 
 type unusedFactory struct{}
@@ -78,4 +83,72 @@ func TestSnapshotDuringSharedConfigUse(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, before, *cfg)
+}
+
+func TestDiagnosticsBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failure := errors.New("private-error-text")
+		c, err := NewReconnectableClientWithBackoff(func() (*Config, error) {
+			return nil, failure
+		}, nil, true, ReconnectBackoff{Initial: time.Second, Max: 2 * time.Second})
+		require.NoError(t, err)
+		d := c.(DiagnosticsProvider)
+		require.Zero(t, d.Diagnostics())
+		_, err = c.UDP()
+		require.ErrorIs(t, err, failure)
+		before := d.Diagnostics()
+		require.Equal(t, ClientDiagnostics{
+			Attempts: 1, ConsecutiveFailures: 1, Backoff: time.Second, RetryAfter: time.Second,
+		}, before)
+		time.Sleep(time.Millisecond)
+		_, err = c.TCP("private-host:80")
+		require.ErrorIs(t, err, failure)
+		s := d.Diagnostics()
+		require.Equal(t, uint64(1), s.Attempts)
+		require.Equal(t, uint64(1), s.BackoffSkips)
+		require.Equal(t, 999*time.Millisecond, s.RetryAfter)
+		data, err := json.Marshal(s)
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "private-")
+		time.Sleep(s.RetryAfter)
+		require.Zero(t, d.Diagnostics().RetryAfter)
+		_, err = c.UDP()
+		require.ErrorIs(t, err, failure)
+		require.Equal(t, 2*time.Second, d.Diagnostics().Backoff)
+		require.NoError(t, c.Close())
+		require.Equal(t, ClientDiagnostics{
+			ClientStats: ClientStats{Closed: true}, Attempts: 2, ConsecutiveFailures: 2,
+			BackoffSkips: 1, LastCloseReason: CloseClient,
+		}, d.Diagnostics())
+		require.Equal(t, time.Second, before.RetryAfter)
+	})
+}
+
+func TestDiagnosticsAcrossReconnect(t *testing.T) {
+	c, err := NewReconnectableClient(loopbackConfig(t), nil, true)
+	require.NoError(t, err)
+	defer c.Close()
+	d := c.(DiagnosticsProvider)
+	first, err := c.UDP()
+	require.NoError(t, err)
+
+	raw := c.(*reconnectableClientImpl).client.(*clientImpl)
+	require.NoError(t, raw.conn.CloseWithError(closeErrCodeOK, ""))
+	_, err = c.UDP()
+	require.ErrorAs(t, err, &coreErrs.ClosedError{})
+	_, _, err = first.Receive()
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, first.Close())
+	second, err := c.UDP()
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
+	_, err = c.UDP()
+	require.NoError(t, err)
+	s := d.Diagnostics()
+	require.Equal(t, ClientDiagnostics{
+		ClientStats: ClientStats{Connected: true, Connections: 2, UDPEnabled: true, UDPSessions: 1},
+		Attempts:    2, LastCloseReason: CloseTransport, UDPClosed: UDPCloseCounts{Transport: 1, Session: 1},
+	}, s)
+	require.NoError(t, c.Close())
+	require.Equal(t, UDPCloseCounts{Transport: 1, Session: 1, Client: 1}, d.Diagnostics().UDPClosed)
 }

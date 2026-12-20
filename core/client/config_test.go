@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go/quicvarint"
 	"github.com/stretchr/testify/require"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
@@ -78,5 +79,58 @@ func TestConfigBoundaries(t *testing.T) {
 				require.Equal(t, tt.keep, cfg.QUICConfig.KeepAlivePeriod)
 			}
 		})
+	}
+}
+
+func TestClientConfigWindowBounds(t *testing.T) {
+	const minWindow = 16384
+	for _, tt := range []struct {
+		name  string
+		q     QUICConfig
+		field string
+	}{
+		{"minimum", QUICConfig{InitialStreamReceiveWindow: minWindow, MaxStreamReceiveWindow: minWindow}, ""},
+		{"maximum", QUICConfig{InitialConnectionReceiveWindow: quicvarint.Max, MaxConnectionReceiveWindow: quicvarint.Max}, ""},
+		{"short stream", QUICConfig{InitialStreamReceiveWindow: minWindow - 1}, "InitialStreamReceiveWindow"},
+		{"short connection", QUICConfig{MaxConnectionReceiveWindow: minWindow - 1}, "MaxConnectionReceiveWindow"},
+		{"initial stream overflow", QUICConfig{InitialStreamReceiveWindow: quicvarint.Max + 1}, "InitialStreamReceiveWindow"},
+		{"max stream overflow", QUICConfig{MaxStreamReceiveWindow: math.MaxUint64}, "MaxStreamReceiveWindow"},
+		{"initial connection overflow", QUICConfig{InitialConnectionReceiveWindow: math.MaxUint64}, "InitialConnectionReceiveWindow"},
+		{"max connection overflow", QUICConfig{MaxConnectionReceiveWindow: quicvarint.Max + 1}, "MaxConnectionReceiveWindow"},
+		{"inverted stream", QUICConfig{InitialStreamReceiveWindow: minWindow + 1, MaxStreamReceiveWindow: minWindow}, "MaxStreamReceiveWindow"},
+		{"inverted connection", QUICConfig{InitialConnectionReceiveWindow: minWindow + 1, MaxConnectionReceiveWindow: minWindow}, "MaxConnectionReceiveWindow"},
+		{"only stream maximum", QUICConfig{MaxStreamReceiveWindow: minWindow}, ""},
+		{"only connection initial", QUICConfig{InitialConnectionReceiveWindow: defaultConnReceiveWindow + 1}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{ServerAddr: &net.UDPAddr{Port: 443}, ConnFactory: unusedFactory{}, QUICConfig: tt.q}
+			if tt.field != "" {
+				_, _, err := NewClient(cfg)
+				var invalid coreErrs.ConfigError
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, "QUICConfig."+tt.field, invalid.Field)
+				require.False(t, cfg.Snapshot().Valid)
+			} else {
+				got, err := cfg.validated()
+				require.NoError(t, err)
+				require.LessOrEqual(t, got.QUICConfig.InitialStreamReceiveWindow, got.QUICConfig.MaxStreamReceiveWindow)
+				require.LessOrEqual(t, got.QUICConfig.InitialConnectionReceiveWindow, got.QUICConfig.MaxConnectionReceiveWindow)
+			}
+			require.Equal(t, tt.q, cfg.QUICConfig)
+		})
+	}
+}
+
+func TestClientConfigUDPPort(t *testing.T) {
+	for _, port := range []int{-1, 0, 1, 65535, 65536} {
+		cfg := &Config{ServerAddr: &net.UDPAddr{Port: port}}
+		_, err := cfg.validated()
+		if port < 0 || port > 65535 {
+			var invalid coreErrs.ConfigError
+			require.ErrorAs(t, err, &invalid, "port %d", port)
+			require.Equal(t, "ServerAddr", invalid.Field)
+		} else {
+			require.NoError(t, err, "port %d", port)
+		}
 	}
 }
