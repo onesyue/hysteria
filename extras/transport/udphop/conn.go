@@ -3,11 +3,13 @@ package udphop
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -32,10 +34,11 @@ type udpHopPacketConn struct {
 	HopInterval   HopIntervalConfig
 	ListenUDPFunc ListenUDPFunc
 
-	connMutex   sync.RWMutex
-	prevConn    net.PacketConn
-	currentConn net.PacketConn
-	addrIndex   int
+	connMutex             sync.RWMutex
+	prevStop, currentStop chan struct{}
+	prevConn              net.PacketConn
+	currentConn           net.PacketConn
+	addrIndex             int
 
 	readBufferSize  int
 	writeBufferSize int
@@ -44,11 +47,23 @@ type udpHopPacketConn struct {
 	writeDeadline   time.Time
 
 	recvQueue chan *udpPacket
+	timeouts  chan readTimeout
+	readEpoch atomic.Pointer[readEpoch]
 	closeChan chan struct{}
 	closed    bool
 
 	bufPool sync.Pool
 	debug   bool
+}
+
+// A timeout belongs only to the deadline in effect when the read started.
+type readEpoch struct {
+	changed chan struct{}
+}
+
+type readTimeout struct {
+	epoch *readEpoch
+	err   error
 }
 
 type udpPacket struct {
@@ -78,6 +93,9 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 	if err != nil {
 		return nil, err
 	}
+	if curConn == nil {
+		return nil, errors.New("监听函数未返回连接")
+	}
 	debug, _ := strconv.ParseBool(os.Getenv(debugEnv))
 	hConn := &udpHopPacketConn{
 		Addr:          addr,
@@ -86,20 +104,23 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 		ListenUDPFunc: listenUDPFunc,
 		prevConn:      nil,
 		currentConn:   curConn,
+		currentStop:   make(chan struct{}),
+		timeouts:      make(chan readTimeout),
 		addrIndex:     rand.Intn(len(addrs)),
 		recvQueue:     make(chan *udpPacket, packetQueueSize),
 		closeChan:     make(chan struct{}),
 		bufPool: sync.Pool{
 			New: func() interface{} {
-				return make([]byte, udpBufferSize)
+				return make([]byte, udpBufferSize+1)
 			},
 		},
 		debug: debug,
 	}
+	hConn.updateReadDeadline(time.Time{})
 	if hConn.debug {
 		hConn.debugPrint("Initialized: local=%s target=%s interval=%s", curConn.LocalAddr(), addr, hopInterval)
 	}
-	go hConn.recvLoop(curConn)
+	go hConn.recvLoop(curConn, hConn.currentStop)
 	go hConn.hopLoop()
 	return hConn, nil
 }
@@ -120,26 +141,88 @@ func (c HopIntervalConfig) normalized() (HopIntervalConfig, error) {
 	return c, nil
 }
 
-func (u *udpHopPacketConn) recvLoop(conn net.PacketConn) {
+func (u *udpHopPacketConn) recvLoop(conn net.PacketConn, retired <-chan struct{}) {
 	for {
+		select {
+		case <-retired:
+			return
+		case <-u.closeChan:
+			return
+		default:
+		}
 		buf := u.bufPool.Get().([]byte)
+		epoch := u.readEpoch.Load()
 		n, addr, err := conn.ReadFrom(buf)
-		if err != nil {
-			u.bufPool.Put(buf)
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				// Pass through timeout errors, but not permanent errors such as connection closed.
-				// Connection close is normal as we close the old connection to exit this loop every time we hop.
-				u.recvQueue <- &udpPacket{nil, 0, nil, netErr}
+		d := diagnostics.Load()
+		if n < 0 || n > len(buf) {
+			if err == nil {
+				err = io.ErrShortBuffer
+			}
+			n = 0
+		}
+		// The spare byte distinguishes a full packet from a truncated prefix.
+		if n > udpBufferSize {
+			if d != nil {
+				d.oversized.Add(1)
+			}
+			if err == nil {
+				u.bufPool.Put(buf)
 				continue
+			}
+			n = 0
+		}
+		if err != nil {
+			if n == 0 {
+				u.bufPool.Put(buf)
+				buf = nil
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+			}
+			var netErr net.Error
+			timeout := errors.As(err, &netErr) && netErr.Timeout()
+			if d != nil {
+				if timeout {
+					d.readTimeouts.Add(1)
+				} else {
+					d.readErrors.Add(1)
+				}
+			}
+			if timeout && n == 0 {
+				if epoch != u.readEpoch.Load() {
+					continue
+				}
+				// An expired deadline keeps firing until reset. Do not fill
+				// the data queue with stale errors or spin without a reader.
+				select {
+				case u.timeouts <- readTimeout{epoch, err}:
+				case <-epoch.changed:
+				case <-retired:
+					return
+				case <-u.closeChan:
+					return
+				}
+				continue
+			}
+			select {
+			case u.recvQueue <- &udpPacket{buf, n, addr, err}:
+				if timeout {
+					continue
+				}
+			case <-retired:
+			case <-u.closeChan:
 			}
 			return
 		}
 		select {
 		case u.recvQueue <- &udpPacket{buf, n, addr, nil}:
-			// Packet successfully queued
+			if d != nil {
+				d.queued.Add(1)
+			}
 		default:
-			// Queue is full, drop the packet
+			if d != nil {
+				d.queueFull.Add(1)
+			}
 			u.bufPool.Put(buf)
 		}
 	}
@@ -170,16 +253,34 @@ func (u *udpHopPacketConn) nextHopInterval() time.Duration {
 }
 
 func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
-	u.connMutex.Lock()
-	defer u.connMutex.Unlock()
-	if u.closed {
+	select {
+	case <-u.closeChan:
 		return
+	default:
 	}
 	newConn, err := u.ListenUDPFunc()
-	if err != nil {
+	if err != nil || newConn == nil {
+		if d := diagnostics.Load(); d != nil {
+			d.hopErrors.Add(1)
+		}
 		// Could be temporary, just skip this hop
 		if u.debug {
 			u.debugPrint("Hop skipped: listen failed: %v", err)
+		}
+		return
+	}
+	u.connMutex.Lock()
+	defer u.connMutex.Unlock()
+	if u.closed {
+		_ = newConn.Close()
+		return
+	}
+	// Do not retire either healthy socket if the replacement cannot
+	// enforce the caller's deadlines.
+	if err := u.applyDeadlines(newConn); err != nil {
+		_ = newConn.Close()
+		if d := diagnostics.Load(); d != nil {
+			d.hopErrors.Add(1)
 		}
 		return
 	}
@@ -192,8 +293,12 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	// set newConn as currentConn,
 	// start recvLoop on newConn.
 	if u.prevConn != nil {
-		_ = u.prevConn.Close() // recvLoop for this conn will exit
+		if u.prevStop != nil {
+			close(u.prevStop)
+		}
+		_ = u.prevConn.Close()
 	}
+	u.prevStop, u.currentStop = u.currentStop, make(chan struct{})
 	u.prevConn = u.currentConn
 	u.currentConn = newConn
 	// Set buffer sizes if previously set
@@ -203,16 +308,10 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	if u.writeBufferSize > 0 {
 		_ = trySetWriteBuffer(u.currentConn, u.writeBufferSize)
 	}
-	if !u.deadline.IsZero() {
-		_ = u.currentConn.SetDeadline(u.deadline)
+	go u.recvLoop(newConn, u.currentStop)
+	if d := diagnostics.Load(); d != nil {
+		d.hops.Add(1)
 	}
-	if !u.readDeadline.IsZero() {
-		_ = u.currentConn.SetReadDeadline(u.readDeadline)
-	}
-	if !u.writeDeadline.IsZero() {
-		_ = u.currentConn.SetWriteDeadline(u.writeDeadline)
-	}
-	go u.recvLoop(newConn)
 	// Update addrIndex to a new random value
 	prevRemote := u.Addrs[u.addrIndex]
 	u.addrIndex = rand.Intn(len(u.Addrs))
@@ -225,17 +324,24 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 }
 
 func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
+	select {
+	case <-u.closeChan:
+		return 0, nil, net.ErrClosed
+	default:
+	}
 	for {
 		select {
 		case p := <-u.recvQueue:
-			if p.Err != nil {
+			if p.Buf == nil {
 				return 0, nil, p.Err
 			}
-			// Currently we do not check whether the packet is from
-			// the server or not due to performance reasons.
 			n := copy(b, p.Buf[:p.N])
 			u.bufPool.Put(p.Buf)
-			return n, u.Addr, nil
+			return n, u.Addr, p.Err
+		case timeout := <-u.timeouts:
+			if timeout.epoch == u.readEpoch.Load() {
+				return 0, nil, timeout.err
+			}
 		case <-u.closeChan:
 			return 0, nil, net.ErrClosed
 		}
@@ -244,13 +350,28 @@ func (u *udpHopPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) 
 
 func (u *udpHopPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	u.connMutex.RLock()
-	defer u.connMutex.RUnlock()
 	if u.closed {
+		u.connMutex.RUnlock()
+		if d := diagnostics.Load(); d != nil {
+			d.writeErrors.Add(1)
+		}
 		return 0, net.ErrClosed
 	}
-	// Skip the check for now, always write to the server,
-	// for the same reason as in ReadFrom.
-	return u.currentConn.WriteTo(b, u.Addrs[u.addrIndex])
+	// Close and SetWriteDeadline must be able to interrupt a blocked write.
+	conn, target := u.currentConn, u.Addrs[u.addrIndex]
+	u.connMutex.RUnlock()
+	n, err = conn.WriteTo(b, target)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if d := diagnostics.Load(); d != nil {
+		if err != nil {
+			d.writeErrors.Add(1)
+		} else {
+			d.written.Add(1)
+		}
+	}
+	return n, err
 }
 
 func (u *udpHopPacketConn) Close() error {
@@ -259,16 +380,17 @@ func (u *udpHopPacketConn) Close() error {
 	if u.closed {
 		return nil
 	}
-	// Close prevConn and currentConn
-	// Close closeChan to unblock ReadFrom & hopLoop
-	// Set closed flag to true to prevent double close
-	if u.prevConn != nil {
-		_ = u.prevConn.Close()
-	}
-	err := u.currentConn.Close()
 	close(u.closeChan)
 	u.closed = true
-	u.Addrs = nil // For GC
+	u.Addrs = nil
+	var prevErr error
+	if u.prevConn != nil {
+		prevErr = u.prevConn.Close()
+	}
+	err := u.currentConn.Close()
+	if prevErr != nil {
+		return errors.Join(prevErr, err)
+	}
 	return err
 }
 
@@ -278,38 +400,67 @@ func (u *udpHopPacketConn) LocalAddr() net.Addr {
 	return u.currentConn.LocalAddr()
 }
 
-func (u *udpHopPacketConn) SetDeadline(t time.Time) error {
+// Caller holds connMutex.
+func (u *udpHopPacketConn) updateReadDeadline(t time.Time) {
+	u.readDeadline = t
+	if prev := u.readEpoch.Swap(&readEpoch{changed: make(chan struct{})}); prev != nil {
+		close(prev.changed)
+	}
+}
+
+func (u *udpHopPacketConn) applyDeadlines(conn net.PacketConn) error {
+	if !u.deadline.IsZero() {
+		return conn.SetDeadline(u.deadline)
+	}
+	if !u.readDeadline.IsZero() {
+		if err := conn.SetReadDeadline(u.readDeadline); err != nil {
+			return err
+		}
+	}
+	if !u.writeDeadline.IsZero() {
+		return conn.SetWriteDeadline(u.writeDeadline)
+	}
+	return nil
+}
+
+// Apply to both live sockets even when one fails. Publish a new read epoch
+// only after the underlying deadlines have changed.
+func (u *udpHopPacketConn) setDeadline(t time.Time, apply func(net.PacketConn, time.Time) error, read, write bool) error {
 	u.connMutex.Lock()
 	defer u.connMutex.Unlock()
-	u.deadline = t
-	u.readDeadline = t
-	u.writeDeadline = t
+	var prevErr error
 	if u.prevConn != nil {
-		_ = u.prevConn.SetDeadline(t)
+		prevErr = apply(u.prevConn, t)
 	}
-	return u.currentConn.SetDeadline(t)
+	err := apply(u.currentConn, t)
+	if err == nil {
+		u.deadline = time.Time{}
+		if read && write {
+			u.deadline = t
+		}
+		if read {
+			u.updateReadDeadline(t)
+		}
+		if write {
+			u.writeDeadline = t
+		}
+	}
+	if prevErr != nil {
+		return errors.Join(prevErr, err)
+	}
+	return err
+}
+
+func (u *udpHopPacketConn) SetDeadline(t time.Time) error {
+	return u.setDeadline(t, net.PacketConn.SetDeadline, true, true)
 }
 
 func (u *udpHopPacketConn) SetReadDeadline(t time.Time) error {
-	u.connMutex.Lock()
-	defer u.connMutex.Unlock()
-	u.deadline = time.Time{}
-	u.readDeadline = t
-	if u.prevConn != nil {
-		_ = u.prevConn.SetReadDeadline(t)
-	}
-	return u.currentConn.SetReadDeadline(t)
+	return u.setDeadline(t, net.PacketConn.SetReadDeadline, true, false)
 }
 
 func (u *udpHopPacketConn) SetWriteDeadline(t time.Time) error {
-	u.connMutex.Lock()
-	defer u.connMutex.Unlock()
-	u.deadline = time.Time{}
-	u.writeDeadline = t
-	if u.prevConn != nil {
-		_ = u.prevConn.SetWriteDeadline(t)
-	}
-	return u.currentConn.SetWriteDeadline(t)
+	return u.setDeadline(t, net.PacketConn.SetWriteDeadline, false, true)
 }
 
 // UDP-specific methods below

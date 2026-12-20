@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,23 @@ type PortRange struct {
 // Returns nil if the input is invalid.
 // The returned PortUnion is guaranteed to be normalized.
 func ParsePortUnion(s string) PortUnion {
+	u := parsePortUnion(s)
+	if d := diagnostics.Load(); d != nil {
+		switch {
+		case u == nil:
+			d.invalid.Add(1)
+		case s == "all" || s == "*":
+			d.wildcard.Add(1)
+		case len(u) == 1:
+			d.single.Add(1)
+		default:
+			d.multiple.Add(1)
+		}
+	}
+	return u
+}
+
+func parsePortUnion(s string) PortUnion {
 	if s == "all" || s == "*" {
 		// Wildcard special case
 		return PortUnion{PortRange{0, 65535}}
@@ -56,12 +74,16 @@ func ParsePortUnion(s string) PortUnion {
 	if result == nil {
 		return nil
 	}
-	return result.Normalize()
+	return result.normalizeInPlace()
 }
 
 // Normalize normalizes a PortUnion.
 // No overlapping ranges, ranges are sorted from low to high.
 func (u PortUnion) Normalize() PortUnion {
+	return slices.Clone(u).normalizeInPlace()
+}
+
+func (u PortUnion) normalizeInPlace() PortUnion {
 	if len(u) == 0 {
 		return u
 	}
@@ -71,7 +93,7 @@ func (u PortUnion) Normalize() PortUnion {
 		}
 		return u[i].Start < u[j].Start
 	})
-	normalized := PortUnion{u[0]}
+	normalized := u[:1]
 	for _, current := range u[1:] {
 		last := &normalized[len(normalized)-1]
 		if uint32(current.Start) <= uint32(last.End)+1 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -50,6 +51,11 @@ type PortMapper struct {
 	internalPort int
 	config       PortMapConfig
 
+	// Serialize gateway operations separately so ExternalAddr stays nonblocking.
+	opMu     sync.Mutex
+	closed   bool
+	closeErr error
+
 	mu           sync.Mutex
 	externalAddr netip.AddrPort
 }
@@ -86,11 +92,19 @@ func NewPortMapper(ctx context.Context, internalPort int, config PortMapConfig) 
 // Renew (re-)requests the port mapping and refreshes the external address.
 // It reports whether the external address changed since the last call.
 func (m *PortMapper) Renew(ctx context.Context) (bool, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.closed {
+		return false, net.ErrClosed
+	}
 	opCtx, cancel := context.WithTimeout(ctx, m.config.Timeout)
 	defer cancel()
 	externalPort, err := m.gateway.AddPortMapping(opCtx, portMapProtocol, m.internalPort, portMapDescription, m.config.Lifetime)
 	if err != nil {
 		return false, fmt.Errorf("add port mapping failed: %w", err)
+	}
+	if externalPort <= 0 || externalPort > 65535 {
+		return false, fmt.Errorf("%w: 网关返回的端口无效", ErrInvalidPortMapConfig)
 	}
 	externalIP, err := m.gateway.GetExternalAddress()
 	if err != nil {
@@ -133,7 +147,14 @@ func (m *PortMapper) GatewayType() string {
 
 // Close removes the port mapping from the gateway. Best-effort.
 func (m *PortMapper) Close() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.closed {
+		return m.closeErr
+	}
+	m.closed = true
 	ctx, cancel := context.WithTimeout(context.Background(), m.config.Timeout)
 	defer cancel()
-	return m.gateway.DeletePortMapping(ctx, portMapProtocol, m.internalPort)
+	m.closeErr = m.gateway.DeletePortMapping(ctx, portMapProtocol, m.internalPort)
+	return m.closeErr
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -71,9 +72,11 @@ func Discover(ctx context.Context, conn net.PacketConn, config STUNConfig) ([]ne
 	for len(transactions) > 0 {
 		deadline, ok := ctx.Deadline()
 		if ok {
-			_ = conn.SetReadDeadline(deadline)
+			if err := conn.SetReadDeadline(deadline); err != nil {
+				return nil, err
+			}
 		}
-		n, _, err := conn.ReadFrom(buf)
+		n, _, err := readPacket(conn, buf)
 		if err != nil {
 			if ctx.Err() != nil || isTimeout(err) {
 				break
@@ -119,6 +122,23 @@ func DiscoverWithDemux(ctx context.Context, conn *PunchPacketConn, config STUNCo
 	if err != nil {
 		return nil, err
 	}
+	// One consumer owns the shared STUN event queue until its transaction
+	// set is complete. Waiting counts against the existing timeout.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-conn.done:
+		return nil, net.ErrClosed
+	case conn.discovery <- struct{}{}:
+		defer func() { <-conn.discovery }()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-conn.done:
+		return nil, net.ErrClosed
+	default:
+	}
 	transactions, err := sendSTUNRequests(conn, stunAddrs)
 	if err != nil {
 		return nil, err
@@ -129,6 +149,8 @@ func DiscoverWithDemux(ctx context.Context, conn *PunchPacketConn, config STUNCo
 		select {
 		case <-ctx.Done():
 			return finishSTUNResults(results, ctx.Err())
+		case <-conn.done:
+			return finishSTUNResults(results, net.ErrClosed)
 		case ev := <-conn.STUNEvents():
 			if _, ok := transactions[ev.Message.TransactionID]; !ok {
 				continue
@@ -169,23 +191,53 @@ func resolveSTUNServers(ctx context.Context, resolver STUNResolver, servers []st
 	return out, nil
 }
 
+func writePacket(conn net.PacketConn, packet []byte, addr net.Addr) error {
+	n, err := conn.WriteTo(packet, addr)
+	if err == nil && n != len(packet) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// Keep the underlying socket error available to errors.Is/As without
+// including endpoint details in the public error string.
+type stunSendError struct{ cause error }
+
+func (e *stunSendError) Error() string {
+	return ErrInvalidSTUNConfig.Error() + ": failed to send STUN binding requests"
+}
+
+func (e *stunSendError) Unwrap() []error {
+	return []error{ErrInvalidSTUNConfig, e.cause}
+}
+
 func sendSTUNRequests(conn net.PacketConn, addrs []*net.UDPAddr) (map[[stun.TransactionIDSize]byte]*net.UDPAddr, error) {
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("%w: no STUN server addresses match the local socket family", ErrInvalidSTUNConfig)
 	}
 	transactions := make(map[[stun.TransactionIDSize]byte]*net.UDPAddr, len(addrs))
+	var firstErr error
 	for _, addr := range addrs {
 		msg, err := stun.Build(stun.TransactionID, stun.BindingRequest)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := conn.WriteTo(msg.Raw, addr); err != nil {
+		if err := writePacket(conn, msg.Raw, addr); err != nil {
+			if d := diagnostics.Load(); d != nil {
+				d.stunSendErrors.Add(1)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
+		}
+		if d := diagnostics.Load(); d != nil {
+			d.stunSent.Add(1)
 		}
 		transactions[msg.TransactionID] = addr
 	}
 	if len(transactions) == 0 {
-		return nil, fmt.Errorf("%w: failed to send STUN binding requests", ErrInvalidSTUNConfig)
+		return nil, &stunSendError{cause: firstErr}
 	}
 	return transactions, nil
 }
@@ -298,7 +350,7 @@ func effectiveFamily(family AddrFamily, local net.Addr) AddrFamily {
 
 func localAddrFamily(addr net.Addr) AddrFamily {
 	udpAddr, ok := addr.(*net.UDPAddr)
-	if !ok || udpAddr.IP == nil || udpAddr.IP.IsUnspecified() {
+	if !ok || udpAddr == nil || udpAddr.IP == nil || udpAddr.IP.IsUnspecified() {
 		return AddrFamilyAny
 	}
 	if udpAddr.IP.To4() != nil {
