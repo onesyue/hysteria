@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -123,14 +124,27 @@ func loadACLRulesFile(filename string) ([]serverConfigACLRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	var entries []serverConfigACLRule
+	// Decoding straight into a slice of structs silently drops null entries.
+	var decoded []*serverConfigACLRule
 	dec := yaml.NewDecoder(bytes.NewReader(bs))
 	dec.KnownFields(true)
-	if err := dec.Decode(&entries); err != nil && !errors.Is(err, io.EOF) {
+	if err := dec.Decode(&decoded); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if len(entries) == 0 {
+	if len(decoded) == 0 {
 		return nil, errors.New("no rules in file")
+	}
+	if err := dec.Decode(new(yaml.Node)); err == nil {
+		return nil, errors.New("访问控制规则文件只能包含一个 YAML 文档")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	entries := make([]serverConfigACLRule, len(decoded))
+	for i, entry := range decoded {
+		if entry == nil {
+			return nil, fmt.Errorf("rules[%d] 不能为空", i)
+		}
+		entries[i] = *entry
 	}
 	return entries, nil
 }
@@ -457,8 +471,9 @@ func runACLTest(v *viper.Viper, target string, opts aclTestOptions, out io.Write
 	index, _ := indexSet.Match(&req)
 
 	// Print
+	report := bufio.NewWriter(out)
 	w := func(label, format string, a ...any) {
-		_, _ = fmt.Fprintf(out, "%-10s %s\n", label+":", fmt.Sprintf(format, a...))
+		_, _ = fmt.Fprintf(report, "%-10s %s\n", label+":", fmt.Sprintf(format, a...))
 	}
 	desc := fmt.Sprintf("%s %s", proto, net.JoinHostPort(host, portStr))
 	if opts.AuthID != "" {
@@ -490,7 +505,7 @@ func runACLTest(v *viper.Viper, target string, opts aclTestOptions, out io.Write
 	if final := chosen.Addr; final != nil && (final.Host != seen.Host || final.Port != seen.Port) {
 		w("Hijacked", "%s", final.String())
 	}
-	return nil
+	return report.Flush()
 }
 
 func formatACLTestIPs(ipv4, ipv6 net.IP) string {

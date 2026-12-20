@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,8 +16,10 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -102,8 +105,16 @@ func runCert(options certOptions) (*certResult, error) {
 	if options.KeyFile == "" {
 		return nil, errors.New("key path is empty")
 	}
-	if options.CertFile == options.KeyFile {
-		return nil, errors.New("cert and key paths must be different")
+	certPath, err := filepath.Abs(options.CertFile)
+	if err != nil {
+		return nil, err
+	}
+	keyPath, err := filepath.Abs(options.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	if certPath == keyPath {
+		return nil, errors.New("证书和私钥不能指向同一文件")
 	}
 	if options.ValidFor <= 0 {
 		return nil, errors.New("valid-for must be positive")
@@ -121,10 +132,7 @@ func runCert(options certOptions) (*certResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeCertFile(options.CertFile, certPEM, 0o644, options.Overwrite); err != nil {
-		return nil, err
-	}
-	if err := writeCertFile(options.KeyFile, keyPEM, 0o600, options.Overwrite); err != nil {
+	if err := writeCertPair(options, certPEM, keyPEM); err != nil {
 		return nil, err
 	}
 	result := &certResult{
@@ -132,7 +140,9 @@ func runCert(options certOptions) (*certResult, error) {
 		KeyFile:   options.KeyFile,
 		PinSHA256: certPinSHA256(certDER),
 	}
-	printCertResult(options.Out, result)
+	if err := printCertResult(options.Out, result); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -165,8 +175,8 @@ func parseCertHosts(hostList string) (certHosts, error) {
 			hosts.IPAddresses = append(hosts.IPAddresses, ip)
 			continue
 		}
-		if strings.Contains(host, ":") {
-			return certHosts{}, fmt.Errorf("host %q is not a valid IP address; omit ports from DNS names", host)
+		if strings.ContainsAny(host, "[]:") || strings.IndexFunc(host, unicode.IsSpace) >= 0 || strings.IndexFunc(host, unicode.IsControl) >= 0 {
+			return certHosts{}, errors.New("主机名或地址无效，请勿包含端口、空白或控制字符")
 		}
 		hosts.DNSNames = append(hosts.DNSNames, host)
 	}
@@ -235,34 +245,70 @@ func checkCertOutputPaths(paths ...string) error {
 	return nil
 }
 
-func writeCertFile(path string, data []byte, perm os.FileMode, overwrite bool) error {
+func openCertFile(path string, perm os.FileMode, overwrite bool) (*os.File, error) {
 	flags := os.O_WRONLY | os.O_CREATE
-	if overwrite {
-		flags |= os.O_TRUNC
-	} else {
+	if !overwrite {
 		flags |= os.O_EXCL
 	}
 	f, err := os.OpenFile(path, flags, perm)
+	if errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("%s already exists; use --overwrite to replace it", path)
+	}
+	return f, err
+}
+
+// Open both destinations before truncating either. Compare the handles used
+// for writing so a link or a path alias cannot turn the pair into one file.
+func writeCertPair(options certOptions, certPEM, keyPEM []byte) (err error) {
+	cert, err := openCertFile(options.CertFile, 0o644, options.Overwrite)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%s already exists; use --overwrite to replace it", path)
-		}
 		return err
 	}
+	defer func() { err = errors.Join(err, cert.Close()) }()
+	key, err := openCertFile(options.KeyFile, 0o600, options.Overwrite)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, key.Close()) }()
+	certInfo, err := cert.Stat()
+	if err != nil {
+		return err
+	}
+	keyInfo, err := key.Stat()
+	if err != nil {
+		return err
+	}
+	if os.SameFile(certInfo, keyInfo) {
+		return errors.New("证书和私钥不能指向同一文件")
+	}
+	if err := writeCertData(cert, certPEM, 0o644, options.Overwrite); err != nil {
+		return err
+	}
+	return writeCertData(key, keyPEM, 0o600, options.Overwrite)
+}
+
+func writeCertFile(path string, data []byte, perm os.FileMode, overwrite bool) error {
+	f, err := openCertFile(path, perm, overwrite)
+	if err != nil {
+		return err
+	}
+	return errors.Join(writeCertData(f, data, perm, overwrite), f.Close())
+}
+
+func writeCertData(f *os.File, data []byte, perm os.FileMode, overwrite bool) error {
+	if overwrite {
+		if err := f.Truncate(0); err != nil {
+			return err
+		}
+	}
 	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
 		return err
 	}
 	n, err := f.Write(data)
-	if err != nil {
-		_ = f.Close()
-		return err
-	}
-	if n != len(data) {
-		_ = f.Close()
+	if err == nil && n != len(data) {
 		return io.ErrShortWrite
 	}
-	return f.Close()
+	return err
 }
 
 func certPinSHA256(certDER []byte) string {
@@ -270,7 +316,8 @@ func certPinSHA256(certDER []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func printCertResult(w io.Writer, result *certResult) {
+func printCertResult(out io.Writer, result *certResult) error {
+	w := bufio.NewWriter(out)
 	fmt.Fprintf(w, "Generated self-signed certificate:\n")
 	fmt.Fprintf(w, "  Certificate: %s\n", result.CertFile)
 	fmt.Fprintf(w, "  Private key: %s\n", result.KeyFile)
@@ -286,4 +333,5 @@ func printCertResult(w io.Writer, result *certResult) {
 	fmt.Fprintf(w, "  insecure: true\n")
 	fmt.Fprintf(w, "  pinSHA256: %s\n\n", result.PinSHA256)
 	fmt.Fprintf(w, "WARNING: insecure: true is only MITM-resistant when paired with the shown pinSHA256.\n")
+	return w.Flush()
 }
