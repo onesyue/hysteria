@@ -31,6 +31,32 @@ const (
 	testKeyFile  = "./testcerts/key"
 )
 
+type noLocalAddrConn struct{ net.Conn }
+
+func (noLocalAddrConn) LocalAddr() net.Addr { return nil }
+
+func TestSNIGuardMissingInputs(t *testing.T) {
+	cert := &tls.Certificate{Leaf: &x509.Certificate{DNSNames: []string{"example.com"}}}
+	info := &tls.ClientHelloInfo{ServerName: "example.com"}
+	for _, tc := range []struct {
+		name  string
+		guard SNIGuardFunc
+	}{
+		{"strict", SNIGuardStrict},
+		{"dns san", SNIGuardDNSSAN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, tc.guard(info, nil))
+			require.Error(t, tc.guard(info, &tls.Certificate{}))
+			require.Error(t, tc.guard(nil, cert))
+			require.Error(t, tc.guard(&tls.ClientHelloInfo{}, cert))
+			require.Error(t, tc.guard(&tls.ClientHelloInfo{Conn: noLocalAddrConn{}}, cert))
+			require.NoError(t, tc.guard(info, cert))
+		})
+	}
+	require.NoError(t, SNIGuardDNSSAN(nil, &tls.Certificate{Leaf: &x509.Certificate{}}))
+}
+
 func TestCertificateLoaderPathError(t *testing.T) {
 	assert.NoError(t, os.RemoveAll(testCertFile))
 	assert.NoError(t, os.RemoveAll(testKeyFile))

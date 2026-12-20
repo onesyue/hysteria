@@ -62,4 +62,16 @@ func TestControlUDPConnNil(t *testing.T) {
 		t.Fatal("空连接不应执行控制回调")
 		return nil
 	}))
+	conn, err := net.ListenUDP("udp4", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Error(t, controlUDPConn(conn, nil))
+}
+
+func TestFDControlMissingSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.sock")
+	opts := SocketOptions{FdControlUnixSocket: &path}
+	conn, err := opts.ListenUDP()
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, unix.ENOENT)
 }

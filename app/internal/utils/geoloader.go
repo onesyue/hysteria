@@ -106,7 +106,11 @@ func loadGeo[T any](l *GeoLoader, filename, fallback, url string, load func(stri
 		return nil, fmt.Errorf("geodata path is not a regular file")
 	}
 	if !automatic {
-		return load(filename)
+		m, err := load(filename)
+		if err == nil && len(m) == 0 {
+			return nil, fmt.Errorf("empty geodata database")
+		}
+		return m, err
 	}
 	interval := l.UpdateInterval
 	if interval == 0 {

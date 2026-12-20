@@ -109,6 +109,31 @@ func TestGeoLoaderRefreshFailure(t *testing.T) {
 	}
 }
 
+func TestGeoLoaderEmptyExplicitDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local.dat")
+	l := &GeoLoader{
+		GeoIPFilename:   path,
+		GeoSiteFilename: path,
+		DownloadFunc:    func(_, _ string) { t.Fatal("unexpected download for explicit path") },
+	}
+	for _, data := range []string{"", "\x10\x01"} {
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		ips, err := l.LoadGeoIP()
+		require.Error(t, err)
+		require.Nil(t, ips)
+		sites, err := l.LoadGeoSite()
+		require.Error(t, err)
+		require.Nil(t, sites)
+	}
+	require.NoError(t, os.WriteFile(path, []byte(geoTestData), 0o600))
+	ips, err := l.LoadGeoIP()
+	require.NoError(t, err)
+	require.NotNil(t, ips["us"])
+	sites, err := l.LoadGeoSite()
+	require.NoError(t, err)
+	require.NotNil(t, sites["us"])
+}
+
 func TestGeoLoaderMissingAndRetry(t *testing.T) {
 	t.Chdir(t.TempDir())
 	enableTestDiagnostics(t)
