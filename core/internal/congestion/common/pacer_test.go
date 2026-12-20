@@ -59,3 +59,13 @@ func TestPacerFirstDatagramAfterResize(t *testing.T) {
 		t.Fatal("first packet delayed despite a full bucket")
 	}
 }
+
+func TestPacerDeadlineAtTimeZero(t *testing.T) {
+	p := NewPacer(func() congestion.ByteCount { return 1200 })
+	p.SetMaxDatagramSize(1200)
+	start := -monotime.Time(time.Second)
+	p.SentPacket(start, p.Budget(start))
+	if due := p.TimeUntilSend(); due != 1 || p.Budget(due) < 1200 {
+		t.Fatalf("deadline at the immediate-send sentinel: %v", due)
+	}
+}

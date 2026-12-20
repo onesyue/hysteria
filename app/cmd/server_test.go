@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -248,6 +249,19 @@ func TestServerKeepAlivePeriod(t *testing.T) {
 			assert.Equal(t, period, coreConfig.QUICConfig.KeepAlivePeriod)
 		})
 	}
+}
+
+func TestServerBrutalBandwidth(t *testing.T) {
+	cfg := serverConfig{Bandwidth: serverConfigBandwidth{Up: "1 gbps", Down: "8 bps"}}
+	var out server.Config
+	out.BandwidthConfig.DisableLossCompensation = true
+	assert.NoError(t, cfg.fillBandwidthConfig(&out))
+	assert.Equal(t, uint64(125_000_000), out.BandwidthConfig.MaxTx)
+	assert.Equal(t, uint64(1), out.BandwidthConfig.MaxRx)
+	assert.False(t, out.BandwidthConfig.DisableLossCompensation)
+
+	cfg.Bandwidth.Down = "18446744073709551615k"
+	assert.ErrorIs(t, cfg.fillBandwidthConfig(&out), strconv.ErrRange)
 }
 
 func TestServerFillCongestionConfig(t *testing.T) {

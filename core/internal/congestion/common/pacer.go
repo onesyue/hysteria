@@ -81,7 +81,12 @@ func (p *Pacer) TimeUntilSend() monotime.Time {
 	if p.lastSentTime > math.MaxInt64-monotime.Time(delay) {
 		return math.MaxInt64
 	}
-	return p.lastSentTime.Add(delay)
+	deadline := p.lastSentTime.Add(delay)
+	if deadline == 0 {
+		// Zero signals immediate availability, even when the bucket is empty.
+		return 1
+	}
+	return deadline
 }
 
 func (p *Pacer) SetMaxDatagramSize(s congestion.ByteCount) {
