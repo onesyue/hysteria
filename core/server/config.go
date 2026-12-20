@@ -231,7 +231,10 @@ type AuthenticatedOutbound interface {
 
 // dialOutboundTCP dials reqAddr for the authenticated client authID through
 // the AuthenticatedOutbound extension when ob has it, else through ob.TCP.
-func dialOutboundTCP(ob Outbound, info *RequestInfo, reqAddr string) (net.Conn, error) {
+func dialOutboundTCP(ctx context.Context, ob Outbound, info *RequestInfo, reqAddr string) (net.Conn, error) {
+	if _, ok := ob.(*defaultOutbound); ok {
+		return defaultOutboundDialer.DialContext(ctx, "tcp", reqAddr)
+	}
 	if ao, ok := ob.(AuthenticatedOutbound); ok {
 		return ao.TCPAuthenticated(info.AuthID, reqAddr)
 	}

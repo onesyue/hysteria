@@ -5,6 +5,7 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -27,6 +28,22 @@ const (
 
 type Server interface {
 	Serve() error
+	Close() error
+}
+
+// GracefulServer is an optional extension implemented by NewServer.
+type GracefulServer interface {
+	Server
+	// Shutdown stops accepting clients and lets established connections
+	// finish. Supply a deadline to bound the drain. Cancellation of any
+	// caller forces remaining connections closed and returns ctx.Err() to
+	// that caller. Cleanup continues in the background. Close can also
+	// interrupt the drain and always waits for cleanup and its final error.
+	Shutdown(ctx context.Context) error
+}
+
+type serverListener interface {
+	Accept(context.Context) (*quic.Conn, error)
 	Close() error
 }
 
@@ -108,28 +125,41 @@ func NewServer(config *Config) (Server, error) {
 		}
 		return nil, err
 	}
+	return newServerImpl(config, tr, listener, preAuth), nil
+}
+
+func newServerImpl(config *Config, tr io.Closer, listener serverListener, preAuth *preAuthReceive) *serverImpl {
+	acceptCtx, cancelAccept := context.WithCancel(context.Background())
 	return &serverImpl{
-		config:    config,
-		tr:        tr,
-		listener:  listener,
-		conns:     make(map[*quic.Conn]struct{}),
-		closeDone: make(chan struct{}),
-		preAuth:   preAuth,
-	}, nil
+		config:       config,
+		tr:           tr,
+		listener:     listener,
+		conns:        make(map[*quic.Conn]struct{}),
+		acceptCtx:    acceptCtx,
+		cancelAccept: cancelAccept,
+		drained:      make(chan struct{}),
+		force:        make(chan struct{}),
+		closeDone:    make(chan struct{}),
+		preAuth:      preAuth,
+	}
 }
 
 type serverImpl struct {
-	config   *Config
-	tr       *quic.Transport
-	listener *quic.Listener
+	config       *Config
+	tr           io.Closer
+	listener     serverListener
+	acceptCtx    context.Context
+	cancelAccept context.CancelFunc
 
-	mutex     sync.Mutex
-	closing   bool
-	conns     map[*quic.Conn]struct{}
-	serveWG   sync.WaitGroup
-	handlerWG sync.WaitGroup
+	mutex   sync.Mutex
+	closing bool
+	conns   map[*quic.Conn]struct{}
+	serveWG sync.WaitGroup
+	drained chan struct{} // closed under mutex when closing and conns is empty
 
 	closeOnce sync.Once
+	forceOnce sync.Once
+	force     chan struct{}
 	closeDone chan struct{}
 	closeErr  error
 
@@ -147,8 +177,11 @@ func (s *serverImpl) Serve() error {
 	defer s.serveWG.Done()
 
 	for {
-		conn, err := s.listener.Accept(context.Background())
+		conn, err := s.listener.Accept(s.acceptCtx)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && s.acceptCtx.Err() != nil {
+				return quic.ErrServerClosed
+			}
 			return err
 		}
 
@@ -162,26 +195,68 @@ func (s *serverImpl) Serve() error {
 			continue
 		}
 		s.conns[conn] = struct{}{}
-		s.handlerWG.Add(1)
 		s.mutex.Unlock()
 		go s.serveClient(conn)
 	}
 }
 
-func (s *serverImpl) Close() error {
+func (s *serverImpl) startShutdown() {
 	s.closeOnce.Do(func() {
-		defer close(s.closeDone)
-
 		s.mutex.Lock()
 		s.closing = true
+		if len(s.conns) == 0 {
+			close(s.drained)
+		}
 		s.mutex.Unlock()
+		go s.shutdown()
+	})
+}
 
-		// Stop Accept first, then wait until every accepted connection has either
-		// been registered or closed by Serve. Listener.Close deliberately leaves
-		// established QUIC connections alive.
-		s.closeErr = s.listener.Close()
-		s.serveWG.Wait()
+func (s *serverImpl) forceClose() {
+	s.forceOnce.Do(func() { close(s.force) })
+}
 
+func (s *serverImpl) Shutdown(ctx context.Context) error {
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	default:
+	}
+	s.startShutdown()
+	if err := ctx.Err(); err != nil {
+		s.forceClose()
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		s.forceClose()
+		return ctx.Err()
+	case <-s.closeDone:
+		return s.closeErr
+	}
+}
+
+func (s *serverImpl) Close() error {
+	s.forceClose()
+	s.startShutdown()
+	<-s.closeDone
+	return s.closeErr
+}
+
+func (s *serverImpl) shutdown() {
+	defer close(s.closeDone)
+	// On success let Serve drain the listener's accept queue. On failure
+	// Accept might still be blocked, so explicitly cancel it before waiting.
+	s.closeErr = s.listener.Close()
+	if s.closeErr != nil {
+		s.cancelAccept()
+		s.forceClose()
+	}
+	// No more connections can be registered once closing is set. Don't
+	// let a late accept delay the close signal to established clients.
+	select {
+	case <-s.drained:
+	case <-s.force:
 		s.mutex.Lock()
 		conns := make([]*quic.Conn, 0, len(s.conns))
 		for conn := range s.conns {
@@ -205,23 +280,25 @@ func (s *serverImpl) Close() error {
 		closeWG.Wait()
 		s.closeErr = errors.Join(s.closeErr, errors.Join(connErrs...))
 
-		// A returned Close is a lifecycle barrier: HTTP/3 handlers have observed
-		// connection closure before the UDP transport and cleanup resources go away.
-		s.handlerWG.Wait()
-		s.closeErr = errors.Join(s.closeErr, s.tr.Close(), s.config.Conn.Close())
-		if s.config.Cleanup != nil {
-			s.closeErr = errors.Join(s.closeErr, s.config.Cleanup.Close())
-		}
-	})
-	<-s.closeDone
-	return s.closeErr
+		<-s.drained
+	}
+
+	// Late accepts must also finish closing before shared resources go away.
+	s.serveWG.Wait()
+	s.cancelAccept()
+	s.closeErr = errors.Join(s.closeErr, s.tr.Close(), s.config.Conn.Close())
+	if s.config.Cleanup != nil {
+		s.closeErr = errors.Join(s.closeErr, s.config.Cleanup.Close())
+	}
 }
 
 func (s *serverImpl) serveClient(conn *quic.Conn) {
-	defer s.handlerWG.Done()
 	defer func() {
 		s.mutex.Lock()
 		delete(s.conns, conn)
+		if s.closing && len(s.conns) == 0 {
+			close(s.drained)
+		}
 		s.mutex.Unlock()
 	}()
 	s.handleClient(conn)
@@ -230,15 +307,26 @@ func (s *serverImpl) serveClient(conn *quic.Conn) {
 func (s *serverImpl) handleClient(conn *quic.Conn) {
 	handler := newH3sHandler(s.config, conn)
 	handler.preAuth = s.preAuth
+	var authTimer *time.Timer
+	var expired chan struct{}
 	if s.config.AuthTimeout > 0 {
-		authTimer := time.AfterFunc(s.config.AuthTimeout, handler.expireIfUnauthenticated)
-		defer authTimer.Stop()
+		expired = make(chan struct{})
+		authTimer = time.AfterFunc(s.config.AuthTimeout, func() {
+			defer close(expired)
+			handler.expireIfUnauthenticated()
+		})
 	}
 	h3s := http3.Server{
 		Handler:          handler,
 		StreamDispatcher: handler.ProxyStreamHijacker,
 	}
 	err := h3s.ServeQUICConn(conn)
+	if authTimer != nil && !authTimer.Stop() {
+		<-expired
+	}
+	// The UDP reader and hijacked streams depend on connection cancellation
+	// even if HTTP/3 returned before the peer closed the transport.
+	_ = conn.CloseWithError(closeErrCodeOK, "")
 	// StreamDispatcher transfers ownership of proxy streams to h3sHandler, so
 	// http3.Server's own wait group can't account for them. Join those workers
 	// before publishing this connection as fully closed.
@@ -256,7 +344,6 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 			el.Disconnect(conn.RemoteAddr(), authID, err)
 		}
 	}
-	_ = conn.CloseWithError(closeErrCodeOK, "")
 	// A slow Authenticate can publish pre-auth state after QUIC's close
 	// notification already forgot it. HTTP/3 has joined every request handler
 	// above, and CloseWithError joins the receive loop, so neither producer can
@@ -382,8 +469,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				el.Connect(h.conn.RemoteAddr(), id, actualTx)
 			}
 			// Initialize UDP session manager (if UDP is enabled)
-			// We use sync.Once to make sure that only one goroutine is started,
-			// as ServeHTTP may be called by multiple goroutines simultaneously
+			// authMutex and the authenticated check above allow one manager.
 			if !h.config.DisableUDP {
 				h.backgroundWG.Add(1)
 				go func() {
@@ -461,6 +547,20 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
 	h.handleTCPStream(stream, authID)
 }
 
+func acceptTCPStream(stream tcpRequestStream, message string) error {
+	err := protocol.WriteTCPResponse(stream, true, message)
+	if err == nil {
+		return nil
+	}
+	// A fast-open client can finish its upload and cancel the response
+	// before we acknowledge it. Its request body is still readable.
+	var streamErr *quic.StreamError
+	if errors.As(err, &streamErr) && streamErr.Remote && streamErr.ErrorCode == 0 {
+		return nil
+	}
+	return err
+}
+
 func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 	trafficLogger := h.config.TrafficLogger
 	// A logger that opted out of stream statistics (yue fork) — or a nil
@@ -505,7 +605,10 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 			if streamStats != nil {
 				streamStats.State.Store(StreamStateHooking)
 			}
-			_ = protocol.WriteTCPResponse(stream, true, "RequestHook enabled")
+			if err := acceptTCPStream(stream, "RequestHook enabled"); err != nil {
+				_ = stream.Close()
+				return
+			}
 			putback, err = h.config.RequestHook.TCP(stream, &reqAddr)
 			if err != nil {
 				_ = stream.Close()
@@ -516,6 +619,17 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 			}
 		}
 	}
+	// Stream.Context describes the send side only. STOP_SENDING can arrive
+	// before the final upload bytes, so only a disconnected client should
+	// abort target I/O in both directions.
+	ctx := stream.Context()
+	if h.conn != nil {
+		ctx = h.conn.Context()
+	}
+	if ctx.Err() != nil {
+		_ = stream.Close()
+		return
+	}
 	clientAddr := h.clientAddr()
 	// Log the event
 	if h.config.EventLogger != nil {
@@ -525,7 +639,7 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 	if streamStats != nil {
 		streamStats.State.Store(StreamStateConnecting)
 	}
-	tConn, err := dialOutboundTCP(h.config.Outbound, &RequestInfo{
+	tConn, err := dialOutboundTCP(ctx, h.config.Outbound, &RequestInfo{
 		AuthID:     authID,
 		ClientAddr: clientAddr,
 	}, reqAddr)
@@ -540,31 +654,49 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 		}
 		return
 	}
-	if !hooked {
-		_ = protocol.WriteTCPResponse(stream, true, "Connected")
+	err = ctx.Err()
+	if !hooked && err == nil {
+		err = acceptTCPStream(stream, "Connected")
 	}
-	if streamStats != nil {
+	if streamStats != nil && err == nil {
 		streamStats.State.Store(StreamStateEstablished)
 	}
-	// Put back the data if the hook requested
-	if len(putback) > 0 {
-		n, _ := tConn.Write(putback)
+	targetClosed := false
+	if len(putback) > 0 && err == nil {
+		// No copy worker is running yet to interrupt a blocked putback.
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = tConn.Close()
+			close(done)
+		})
+		var n int
+		n, err = tConn.Write(putback)
+		if !stop() {
+			<-done
+			targetClosed = true
+			err = ctx.Err()
+		} else if err == nil && n != len(putback) {
+			err = io.ErrShortWrite
+		}
 		if streamStats != nil {
 			streamStats.Tx.Add(uint64(n))
 		}
 	}
-	// Start proxying
-	if trafficLogger != nil {
-		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
+	// Both copy paths take ownership of the target and join both directions.
+	if err != nil {
+		if !targetClosed {
+			_ = tConn.Close()
+		}
+	} else if trafficLogger != nil {
+		err = copyTwoWayEx(ctx, authID, stream, tConn, trafficLogger, streamStats)
 	} else {
 		// Use the fast path if no traffic logger is set
-		err = copyTwoWay(stream, tConn)
+		err = copyTwoWay(ctx, stream, tConn)
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
 	}
 	// Cleanup
-	_ = tConn.Close()
 	_ = stream.Close()
 	// Disconnect the client if TrafficLogger requested
 	if err == errDisconnect && h.conn != nil {
@@ -613,10 +745,18 @@ type udpIOImpl struct {
 }
 
 func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
+	ctx := io.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
-		msg, err := io.Conn.ReceiveDatagram(context.Background())
+		msg, err := io.Conn.ReceiveDatagram(ctx)
 		if err != nil {
 			// Connection error, this will stop the session manager
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			// A queued datagram can win the race with disconnect.
 			return nil, err
 		}
 		udpMsg, err := protocol.ParseUDPMessageReuseAddr(msg, io.lastAddr)
