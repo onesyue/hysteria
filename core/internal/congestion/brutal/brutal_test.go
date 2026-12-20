@@ -1,6 +1,7 @@
 package brutal
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -41,5 +42,46 @@ func TestBrutalLossCompensation(t *testing.T) {
 				t.Errorf("compensation off: ackRate = %v, want 1.0", got)
 			}
 		})
+	}
+}
+
+type fixedRTT struct {
+	congestion.RTTStatsProvider
+	rtt time.Duration
+}
+
+func (s fixedRTT) SmoothedRTT() time.Duration { return s.rtt }
+
+func TestBrutalWindowBounds(t *testing.T) {
+	b := NewBrutalSender(1000000, false)
+	if b.GetCongestionWindow() != 10240 {
+		t.Fatal("missing RTT did not use startup window")
+	}
+	b.SetMaxDatagramSize(1400)
+	b.SetMaxDatagramSize(-1)
+	b.SetMaxDatagramSize(0)
+	b.SetMaxDatagramSize(math.MaxInt64)
+	for _, tc := range []struct {
+		name string
+		rtt  time.Duration
+		want congestion.ByteCount
+	}{
+		{"negative", -1, 10240},
+		{"zero", 0, 10240},
+		{"short", time.Nanosecond, 1400},
+		{"normal", time.Millisecond * 20, 40000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b.SetRTTStatsProvider(fixedRTT{rtt: tc.rtt})
+			if b.GetCongestionWindow() != tc.want {
+				t.Fatal("incorrect congestion window")
+			}
+		})
+	}
+	b = NewBrutalSender(math.MaxUint64, false)
+	b.SetRTTStatsProvider(fixedRTT{rtt: time.Second})
+	b.OnCongestionEventEx(0, -monotime.Time(time.Second), nil, make([]congestion.LostPacketInfo, 50))
+	if b.GetCongestionWindow() != math.MaxInt64 || !b.HasPacingBudget(1) || b.ackRate != minAckRate {
+		t.Fatal("compensated rate or window overflowed")
 	}
 }
