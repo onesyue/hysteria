@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
@@ -224,6 +225,31 @@ func TestSetupUDPPortRedirectWithRunnerRollback(t *testing.T) {
 	_, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.Error(t, err)
 	require.Contains(t, runner.cmds[len(runner.cmds)-1], "-X")
+}
+
+func TestUDPPortRedirectConcurrentClose(t *testing.T) {
+	t.Setenv(firewallBackendEnv, "nftables")
+	runner := &fakeRunner{}
+	addr := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 65534}
+	ports := eUtils.PortUnion{{Start: 65534, End: 65535}}
+	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
+	require.NoError(t, err)
+	require.NotNil(t, cleanup)
+	require.NotEmpty(t, runner.cmds)
+	require.Len(t, runner.cmds[0], 5)
+	before := len(runner.cmds)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := cleanup.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	require.Len(t, runner.cmds[before:], 1)
+	require.Equal(t, []string{"nft", "delete", "table", "ip", runner.cmds[0][4]}, runner.cmds[before])
 }
 
 // Wildcard listeners must only capture traffic addressed to this host, including
