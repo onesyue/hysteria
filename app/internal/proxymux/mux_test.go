@@ -183,3 +183,95 @@ func TestMuxDeliveredConnectionSurvivesClose(t *testing.T) {
 		require.ElementsMatch(t, []byte{5, 9}, got)
 	})
 }
+
+func TestMuxListenerSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base, mux := testMux()
+		hl, err := mux.ListenHTTP()
+		require.NoError(t, err)
+		defer func() { _ = hl.Close() }()
+		sl, err := mux.ListenSOCKS()
+		require.NoError(t, err)
+		defer func() { _ = sl.Close() }()
+
+		// A connection already waiting for a byte when diagnostics start
+		// must not contribute to any lifecycle or routing counter.
+		for i := range 3 {
+			left, right := net.Pipe()
+			defer func() { _ = right.Close() }()
+			base.in <- left
+			synctest.Wait()
+			if i == 0 {
+				require.Zero(t, SnapshotListener(hl))
+				EnableDiagnostics(sl)
+			}
+			if i == 1 {
+				_, err = right.Write([]byte{5})
+				require.NoError(t, err)
+			}
+		}
+		synctest.Wait()
+		first := SnapshotListener(hl)
+		require.Equal(t, ListenerSnapshot{Accepted: 2, Pending: 2}, first)
+		require.NoError(t, hl.Close())
+		close(base.fail)
+		<-base.stop
+		// A retired protocol must not consume the live protocol's error.
+		for range 8 {
+			_, err = hl.Accept()
+			require.ErrorIs(t, err, net.ErrClosed)
+		}
+		_, err = sl.Accept()
+		require.ErrorIs(t, err, errStopped)
+		require.Equal(t, ListenerSnapshot{
+			Snapshot: Snapshot{Unavailable: 2}, Accepted: 2, AcceptErrors: 1,
+		}, SnapshotListener(sl))
+		require.Equal(t, uint64(2), first.Pending)
+		require.Zero(t, SnapshotListener(base))
+	})
+}
+
+func TestMuxConcurrentAcceptClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base, mux := testMux()
+		sibling, err := mux.ListenSOCKS()
+		require.NoError(t, err)
+		defer func() { _ = sibling.Close() }()
+		d := EnableDiagnostics(sibling)
+		for i := range 32 {
+			l, err := mux.ListenHTTP()
+			require.NoError(t, err)
+			left, right := net.Pipe()
+			base.in <- left
+			_, err = right.Write([]byte("G"))
+			require.NoError(t, err)
+			synctest.Wait()
+
+			var wg sync.WaitGroup
+			wg.Go(func() { _ = l.Close() })
+			wg.Go(func() { _ = SnapshotListener(l) })
+			conn, err := l.Accept()
+			wg.Wait()
+			if err == nil {
+				// A completed handoff survives the protocol closing.
+				go func() { _, _ = right.Write([]byte("E")) }()
+				var buf [2]byte
+				_, err = io.ReadFull(conn, buf[:])
+				require.NoError(t, err)
+				require.Equal(t, "GE", string(buf[:]))
+				require.NoError(t, conn.Close())
+			} else {
+				require.ErrorIs(t, err, net.ErrClosed)
+				require.Nil(t, conn)
+			}
+			_, err = right.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+			_ = right.Close()
+			_, err = l.Accept()
+			require.ErrorIs(t, err, net.ErrClosed)
+			s := d.Snapshot()
+			require.Equal(t, uint64(i+1), s.HTTP+s.Unavailable)
+			require.Zero(t, SnapshotListener(sibling).Pending)
+		}
+	})
+}
