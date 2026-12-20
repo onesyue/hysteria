@@ -1,6 +1,7 @@
 package realm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -41,6 +42,11 @@ type PunchPacketConn struct {
 	attempts map[string]PunchMetadata
 	events   chan PunchPacketEvent
 	stun     chan STUNPacketEvent
+	closed   context.Context
+	stop     context.CancelFunc
+
+	stunMu  sync.Mutex
+	pending map[[stun.TransactionIDSize]byte]chan STUNPacketEvent
 }
 
 func NewPunchPacketConn(conn net.PacketConn, eventBuffer int) (*PunchPacketConn, error) {
@@ -51,13 +57,24 @@ func NewPunchPacketConn(conn net.PacketConn, eventBuffer int) (*PunchPacketConn,
 		eventBuffer = defaultPunchEventBuffer
 	}
 	udp, _ := conn.(*net.UDPConn)
+	closed, stop := context.WithCancel(context.Background())
 	return &PunchPacketConn{
 		PacketConn: conn,
 		udp:        udp,
+		closed:     closed,
+		stop:       stop,
+		pending:    make(map[[stun.TransactionIDSize]byte]chan STUNPacketEvent),
 		attempts:   make(map[string]PunchMetadata),
 		events:     make(chan PunchPacketEvent, eventBuffer),
 		stun:       make(chan STUNPacketEvent, eventBuffer),
 	}, nil
+}
+
+// Close wakes packet consumers without closing channels that ReadFrom
+// may still write to.
+func (c *PunchPacketConn) Close() error {
+	c.stop()
+	return c.PacketConn.Close()
 }
 
 // SyscallConn returns the underlying *net.UDPConn's syscall.RawConn. Returns
@@ -118,6 +135,9 @@ func (c *PunchPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(p)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				c.stop()
+			}
 			return n, addr, err
 		}
 		if ev, ok := c.decodeSTUNPacket(p[:n]); ok {
@@ -171,9 +191,28 @@ func (c *PunchPacketConn) emitPunch(ev PunchPacketEvent) {
 	}
 }
 
+// Register before sending so simultaneous discoveries on this socket
+// cannot consume one another's replies, even for immediate responses.
+func (c *PunchPacketConn) routeSTUN(id [stun.TransactionIDSize]byte, events chan STUNPacketEvent) func() {
+	c.stunMu.Lock()
+	c.pending[id] = events
+	c.stunMu.Unlock()
+	return func() {
+		c.stunMu.Lock()
+		delete(c.pending, id)
+		c.stunMu.Unlock()
+	}
+}
+
 func (c *PunchPacketConn) emitSTUN(ev STUNPacketEvent) {
+	c.stunMu.Lock()
+	events := c.pending[ev.Message.TransactionID]
+	c.stunMu.Unlock()
+	if events == nil {
+		events = c.stun
+	}
 	select {
-	case c.stun <- ev:
+	case events <- ev:
 	default:
 	}
 }

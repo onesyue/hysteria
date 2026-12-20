@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -33,7 +34,7 @@ func TestServerPuncherRespondsToHello(t *testing.T) {
 		done <- punchResponse{result: r, err: err}
 	}()
 
-	time.Sleep(10 * time.Millisecond)
+	readPunchPacketFrom(t, client, meta, PunchPacketHello)
 	hello, err := EncodePunchPacket(PunchPacketHello, meta)
 	require.NoError(t, err)
 	_, err = client.WriteTo(hello, server.LocalAddr())
@@ -138,7 +139,8 @@ func TestServerPuncherConcurrentAttempts(t *testing.T) {
 		doneB <- punchResponse{result: r, err: err}
 	}()
 
-	time.Sleep(10 * time.Millisecond)
+	readPunchPacketFrom(t, clientA, metaA, PunchPacketHello)
+	readPunchPacketFrom(t, clientB, metaB, PunchPacketHello)
 	sendHello(t, clientA, server.LocalAddr(), metaA)
 	sendHello(t, clientB, server.LocalAddr(), metaB)
 	readPunchPacketFrom(t, clientA, metaA, PunchPacketAck)
@@ -222,5 +224,47 @@ func readPunchPacketFrom(t *testing.T, conn net.PacketConn, meta PunchMetadata, 
 		if packet.Type == want {
 			return packet
 		}
+	}
+}
+
+func TestServerPuncherShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		closeConn bool
+	}{
+		{"connection", true},
+		{"parent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				conn, err := NewPunchPacketConn(nonUDPPacketConn{}, 1)
+				require.NoError(t, err)
+				p, err := NewServerPuncher(ctx, conn)
+				require.NoError(t, err)
+				peer := netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 1234)
+				respond := func(ctx context.Context) error {
+					_, err := p.Respond(ctx, "attempt", []netip.AddrPort{peer}, []netip.AddrPort{peer}, testPunchMetadata(), PunchConfig{})
+					return err
+				}
+				expired, stop := context.WithTimeout(t.Context(), -1)
+				defer stop()
+				require.ErrorIs(t, respond(expired), ErrPunchTimeout)
+				result := make(chan error, 1)
+				go func() { result <- respond(t.Context()) }()
+				synctest.Wait()
+				require.Len(t, conn.attempts, 1)
+				if tc.closeConn {
+					require.NoError(t, conn.Close())
+				} else {
+					cancel()
+				}
+				require.ErrorIs(t, <-result, net.ErrClosed)
+				require.ErrorIs(t, respond(t.Context()), net.ErrClosed)
+				require.Empty(t, conn.attempts)
+				require.Empty(t, p.attempts)
+			})
+		})
 	}
 }

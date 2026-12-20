@@ -2,8 +2,8 @@ package realm
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -12,7 +12,8 @@ import (
 const defaultServerPunchEventBuffer = 16
 
 type ServerPuncher struct {
-	conn *PunchPacketConn
+	conn    *PunchPacketConn
+	stopped chan struct{}
 
 	mu       sync.Mutex
 	attempts map[string]chan PunchPacketEvent
@@ -27,6 +28,7 @@ func NewServerPuncher(ctx context.Context, conn *PunchPacketConn) (*ServerPunche
 	}
 	p := &ServerPuncher{
 		conn:     conn,
+		stopped:  make(chan struct{}),
 		attempts: make(map[string]chan PunchPacketEvent),
 	}
 	go p.dispatch(ctx)
@@ -65,6 +67,14 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 		return PunchResult{}, fmt.Errorf("%w: interval must be positive", ErrInvalidPunchConfig)
 	}
 
+	if ctx.Err() != nil || p.conn.closed.Err() != nil {
+		return PunchResult{}, punchStopError(ctx)
+	}
+	select {
+	case <-p.stopped:
+		return PunchResult{}, punchStopError(ctx)
+	default:
+	}
 	events, err := p.addAttempt(attemptID, meta)
 	if err != nil {
 		return PunchResult{}, err
@@ -81,10 +91,9 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 	for {
 		select {
 		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return PunchResult{}, ErrPunchTimeout
-			}
-			return PunchResult{}, ctx.Err()
+			return PunchResult{}, punchStopError(ctx)
+		case <-p.stopped:
+			return PunchResult{}, punchStopError(ctx)
 		case <-ticker.C:
 			sendPunchPackets(p.conn, candidates, meta, PunchPacketHello)
 		case ev := <-events:
@@ -99,10 +108,24 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 	}
 }
 
+func punchStopError(ctx context.Context) error {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return ErrPunchTimeout
+	case nil:
+		return net.ErrClosed
+	default:
+		return ctx.Err()
+	}
+}
+
 func (p *ServerPuncher) dispatch(ctx context.Context) {
+	defer close(p.stopped)
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-p.conn.closed.Done():
 			return
 		case ev := <-p.conn.Events():
 			p.mu.Lock()

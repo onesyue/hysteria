@@ -35,6 +35,24 @@ type STUNConfig struct {
 // Discover queries the configured STUN servers using conn and returns the
 // externally observed addresses for that same socket.
 func Discover(ctx context.Context, conn net.PacketConn, config STUNConfig) ([]netip.AddrPort, error) {
+	return discover(ctx, conn, nil, config)
+}
+
+func DiscoverWithDemux(ctx context.Context, conn *PunchPacketConn, config STUNConfig) ([]netip.AddrPort, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("%w: conn is nil", ErrInvalidSTUNConfig)
+	}
+	if conn.closed.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	addrs, err := discover(ctx, conn, conn, config)
+	if conn.closed.Err() != nil && ctx.Err() == nil {
+		return nil, net.ErrClosed
+	}
+	return addrs, err
+}
+
+func discover(ctx context.Context, conn net.PacketConn, demux *PunchPacketConn, config STUNConfig) ([]netip.AddrPort, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("%w: conn is nil", ErrInvalidSTUNConfig)
 	}
@@ -55,28 +73,97 @@ func Discover(ctx context.Context, conn net.PacketConn, config STUNConfig) ([]ne
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if demux != nil {
+		stop := context.AfterFunc(demux.closed, cancel)
+		defer stop()
+	}
 
 	stunAddrs, err := resolveSTUNServers(ctx, resolver, config.Servers, effectiveFamily(config.Family, conn.LocalAddr()))
 	if err != nil {
 		return nil, err
 	}
-	transactions, err := sendSTUNRequests(conn, stunAddrs)
-	if err != nil {
-		return nil, err
+	if len(stunAddrs) == 0 {
+		return nil, fmt.Errorf("%w: no STUN server addresses match the local socket family", ErrInvalidSTUNConfig)
 	}
 
-	defer conn.SetReadDeadline(time.Time{})
+	var events chan STUNPacketEvent
+	if demux != nil {
+		events = make(chan STUNPacketEvent, cap(demux.stun))
+	}
+	transactions := make(map[[stun.TransactionIDSize]byte]struct{}, len(stunAddrs))
+	for _, addr := range stunAddrs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		msg, err := stun.Build(stun.TransactionID, stun.BindingRequest)
+		if err != nil {
+			return nil, err
+		}
+		if demux != nil {
+			unregister := demux.routeSTUN(msg.TransactionID, events)
+			defer unregister()
+		}
+		if _, err := conn.WriteTo(msg.Raw, addr); err == nil {
+			transactions[msg.TransactionID] = struct{}{}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(transactions) == 0 {
+		return nil, fmt.Errorf("%w: failed to send STUN binding requests", ErrInvalidSTUNConfig)
+	}
+
+	if demux != nil {
+		results := make(map[netip.AddrPort]struct{})
+		for len(transactions) > 0 {
+			select {
+			case <-ctx.Done():
+				return finishSTUNResults(results, ctx.Err())
+			case ev := <-events:
+				if _, ok := transactions[ev.Message.TransactionID]; !ok {
+					continue
+				}
+				delete(transactions, ev.Message.TransactionID)
+				results[ev.Addr] = struct{}{}
+			}
+		}
+		return finishSTUNResults(results, ctx.Err())
+	}
+
+	return readSTUNResponses(ctx, conn, transactions)
+}
+
+func readSTUNResponses(ctx context.Context, conn net.PacketConn, transactions map[[stun.TransactionIDSize]byte]struct{}) ([]netip.AddrPort, error) {
+	// This path owns the socket until discovery returns. Interrupt a
+	// pending read on cancellation and join the callback before reuse.
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+	}()
+
 	results := make(map[netip.AddrPort]struct{})
 	buf := make([]byte, 1500)
-	for len(transactions) > 0 {
-		deadline, ok := ctx.Deadline()
-		if ok {
-			_ = conn.SetReadDeadline(deadline)
-		}
+	for len(transactions) > 0 && ctx.Err() == nil {
 		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
-			if ctx.Err() != nil || isTimeout(err) {
+			if ctx.Err() != nil {
 				break
+			}
+			if isTimeout(err) {
+				// The socket deadline may fire before the context timer.
+				return finishSTUNResults(results, context.DeadlineExceeded)
 			}
 			return nil, err
 		}
@@ -93,104 +180,45 @@ func Discover(ctx context.Context, conn net.PacketConn, config STUNConfig) ([]ne
 	return finishSTUNResults(results, ctx.Err())
 }
 
-func DiscoverWithDemux(ctx context.Context, conn *PunchPacketConn, config STUNConfig) ([]netip.AddrPort, error) {
-	if conn == nil {
-		return nil, fmt.Errorf("%w: conn is nil", ErrInvalidSTUNConfig)
-	}
-	if len(config.Servers) == 0 {
-		return nil, fmt.Errorf("%w: at least one STUN server is required", ErrInvalidSTUNConfig)
-	}
-	timeout := config.Timeout
-	if timeout == 0 {
-		timeout = defaultSTUNTimeout
-	}
-	if timeout < 0 {
-		return nil, fmt.Errorf("%w: timeout must not be negative", ErrInvalidSTUNConfig)
-	}
-	resolver := config.Resolver
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	stunAddrs, err := resolveSTUNServers(ctx, resolver, config.Servers, effectiveFamily(config.Family, conn.LocalAddr()))
-	if err != nil {
-		return nil, err
-	}
-	transactions, err := sendSTUNRequests(conn, stunAddrs)
-	if err != nil {
-		return nil, err
-	}
-
-	results := make(map[netip.AddrPort]struct{})
-	for len(transactions) > 0 {
-		select {
-		case <-ctx.Done():
-			return finishSTUNResults(results, ctx.Err())
-		case ev := <-conn.STUNEvents():
-			if _, ok := transactions[ev.Message.TransactionID]; !ok {
-				continue
-			}
-			delete(transactions, ev.Message.TransactionID)
-			results[ev.Addr] = struct{}{}
-		}
-	}
-	return finishSTUNResults(results, nil)
-}
-
 func resolveSTUNServers(ctx context.Context, resolver STUNResolver, servers []string, family AddrFamily) ([]*net.UDPAddr, error) {
 	var out []*net.UDPAddr
-	seen := make(map[string]struct{})
+	seen := make(map[netip.AddrPort]struct{})
 	for _, server := range servers {
 		host, port, err := splitSTUNServer(server)
 		if err != nil {
 			return nil, err
 		}
-		ips, err := resolver.LookupIPAddr(ctx, host)
+		ips, err := retryTimeout(ctx, func() ([]net.IPAddr, error) {
+			return resolver.LookupIPAddr(ctx, host)
+		})
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}
+		portNum, _ := strconv.Atoi(port)
 		for _, ipAddr := range ips {
-			ip := ipAddr.IP
-			if ip == nil || !family.allows(ip) {
+			// Snapshot the address before the resolver can reuse its buffer.
+			ip, ok := netip.AddrFromSlice(ipAddr.IP)
+			if !ok || !family.allows(ipAddr.IP) {
 				continue
 			}
-			key := net.JoinHostPort(ip.String(), port)
+			key := netip.AddrPortFrom(ip.Unmap().WithZone(ipAddr.Zone), uint16(portNum))
 			if _, ok := seen[key]; ok {
 				continue
 			}
 			seen[key] = struct{}{}
-			portNum, _ := strconv.Atoi(port)
-			out = append(out, &net.UDPAddr{IP: ip, Port: portNum})
+			out = append(out, net.UDPAddrFromAddrPort(key))
 		}
 	}
 	return out, nil
 }
 
-func sendSTUNRequests(conn net.PacketConn, addrs []*net.UDPAddr) (map[[stun.TransactionIDSize]byte]*net.UDPAddr, error) {
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("%w: no STUN server addresses match the local socket family", ErrInvalidSTUNConfig)
-	}
-	transactions := make(map[[stun.TransactionIDSize]byte]*net.UDPAddr, len(addrs))
-	for _, addr := range addrs {
-		msg, err := stun.Build(stun.TransactionID, stun.BindingRequest)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := conn.WriteTo(msg.Raw, addr); err != nil {
-			continue
-		}
-		transactions[msg.TransactionID] = addr
-	}
-	if len(transactions) == 0 {
-		return nil, fmt.Errorf("%w: failed to send STUN binding requests", ErrInvalidSTUNConfig)
-	}
-	return transactions, nil
-}
-
 func finishSTUNResults(results map[netip.AddrPort]struct{}, err error) ([]netip.AddrPort, error) {
+	if errors.Is(err, context.Canceled) {
+		return nil, err
+	}
 	if len(results) == 0 {
 		if err != nil {
 			return nil, err
@@ -217,7 +245,7 @@ func splitSTUNServer(server string) (host, port string, err error) {
 			return "", "", fmt.Errorf("%w: STUN server host is required", ErrInvalidSTUNConfig)
 		}
 		if err := validatePort(port); err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("%w: STUN 端口无效", ErrInvalidSTUNConfig)
 		}
 		return host, port, nil
 	}
