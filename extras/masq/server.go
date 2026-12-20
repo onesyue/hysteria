@@ -32,15 +32,13 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 			return
 		}
 		if redirect {
-			counts.redirected.Add(1)
-			// Replace the incoming port, including for absolute-form requests.
-			host := (&url.URL{Host: r.Host}).Hostname()
-			if s.HTTPSPort != 0 && s.HTTPSPort != 443 {
-				host = net.JoinHostPort(host, strconv.Itoa(s.HTTPSPort))
-			} else if strings.Contains(host, ":") {
-				host = "[" + host + "]"
+			location, ok := s.redirectURL(r)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
+			counts.redirected.Add(1)
+			http.Redirect(w, r, location, http.StatusMovedPermanently)
 			return
 		}
 		counts.handled.Add(1)
@@ -48,6 +46,48 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 		s.Handler.ServeHTTP(rw, r)
 		rw.prepareImplicitHeader()
 	}
+}
+
+func (s *MasqTCPServer) redirectURL(r *http.Request) (string, bool) {
+	if r.URL == nil || r.URL.Opaque != "" || s.HTTPSPort < 0 || s.HTTPSPort > 65535 {
+		return "", false
+	}
+	// Require the entire Host field to parse as a single authority without userinfo.
+	u, err := url.Parse("https://" + r.Host)
+	if err != nil || u.Host != r.Host || u.Hostname() == "" || strings.HasSuffix(r.Host, ":") {
+		return "", false
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(r.Host, "[") {
+		if !strings.Contains(host, ":") || net.ParseIP(host) == nil {
+			return "", false
+		}
+	} else if strings.ContainsAny(host, "[],:") {
+		return "", false
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return "", false
+		}
+	}
+	if s.HTTPSPort != 0 && s.HTTPSPort != 443 {
+		host = net.JoinHostPort(host, strconv.Itoa(s.HTTPSPort))
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+
+	// RequestURI preserves escaped slashes and an empty query. RawQuery is
+	// appended verbatim, so check it before writing the Location header.
+	uri := r.URL.RequestURI()
+	if !strings.HasPrefix(uri, "/") {
+		return "", false
+	}
+	for _, c := range r.URL.RawQuery {
+		if c <= ' ' || c == 0x7f || c == '#' {
+			return "", false
+		}
+	}
+	return "https://" + host + uri, true
 }
 
 func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
@@ -87,7 +127,14 @@ type altSvcHijackResponseWriter struct {
 }
 
 func (w *altSvcHijackResponseWriter) setAltSvc() {
-	w.Header().Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
+	h := w.Header()
+	// Direct map assignments can bypass Header.Set's canonicalization.
+	for key := range h {
+		if strings.EqualFold(key, "Alt-Svc") {
+			delete(h, key)
+		}
+	}
+	h.Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
 }
 
 // net/http commits an empty response after the handler returns.
@@ -99,9 +146,9 @@ func (w *altSvcHijackResponseWriter) prepareImplicitHeader() {
 }
 
 func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
-	w.setAltSvc()
-	if statusCode >= 200 || statusCode == http.StatusSwitchingProtocols {
-		w.committed = true
+	if !w.committed {
+		w.setAltSvc()
+		w.committed = statusCode >= 200 || statusCode == http.StatusSwitchingProtocols
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
