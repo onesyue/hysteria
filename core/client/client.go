@@ -198,6 +198,9 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	if authResp.UDPEnabled {
 		c.udpSM = newUDPSessionManager(&udpIOImpl{Conn: conn})
 	}
+	// This transport and socket belong to just this connection. An idle
+	// timeout or peer close may never be followed by another client call.
+	context.AfterFunc(conn.Context(), func() { _ = c.Close() })
 	return &HandshakeInfo{
 		UDPEnabled:  authResp.UDPEnabled,
 		Tx:          actualTx,

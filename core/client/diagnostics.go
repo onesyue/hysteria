@@ -45,6 +45,10 @@ func (c *Config) Snapshot() ConfigSnapshot {
 	}
 	s.Valid = true
 	s.MaxIdleTimeout = cfg.QUICConfig.MaxIdleTimeout
+	if !cfg.QUICConfig.DisableChromeParrot {
+		// The pinned QUIC profile overrides the local transport parameter.
+		s.MaxIdleTimeout = 30 * time.Second
+	}
 	s.KeepAlivePeriod = cfg.QUICConfig.KeepAlivePeriod
 	s.MaxTx = cfg.BandwidthConfig.MaxTx
 	s.MaxRx = cfg.BandwidthConfig.MaxRx

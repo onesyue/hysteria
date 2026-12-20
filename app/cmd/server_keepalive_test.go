@@ -51,7 +51,9 @@ quic:
 		var config serverConfig
 		require.NoError(t, v.Unmarshal(&config))
 		sc, err := config.Config()
-		require.NoError(t, err)
+		if err != nil {
+			return nil, "", err
+		}
 		t.Cleanup(func() { _ = sc.Conn.Close() })
 		sc.EventLogger = nil // The command's global logger is initialized by the CLI.
 		s, err := server.NewServer(sc)

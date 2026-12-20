@@ -152,13 +152,11 @@ func (c *Config) fill() error {
 	} else if c.QUICConfig.MaxConnectionReceiveWindow < 16384 {
 		return errors.ConfigError{Field: "QUICConfig.MaxConnectionReceiveWindow", Reason: "must be at least 16384"}
 	}
+	if err := c.QUICConfig.ValidateIdleSettings(); err != nil {
+		return err
+	}
 	if c.QUICConfig.MaxIdleTimeout == 0 {
 		c.QUICConfig.MaxIdleTimeout = defaultMaxIdleTimeout
-	} else if c.QUICConfig.MaxIdleTimeout < 4*time.Second || c.QUICConfig.MaxIdleTimeout > 120*time.Second {
-		return errors.ConfigError{Field: "QUICConfig.MaxIdleTimeout", Reason: "must be between 4s and 120s"}
-	}
-	if period := c.QUICConfig.KeepAlivePeriod; period != 0 && (period < 2*time.Second || period > 60*time.Second) {
-		return errors.ConfigError{Field: "QUICConfig.KeepAlivePeriod", Reason: "must be zero or between 2s and 60s"}
 	}
 	if c.QUICConfig.MaxIncomingStreams == 0 {
 		c.QUICConfig.MaxIncomingStreams = defaultMaxIncomingStreams
@@ -218,6 +216,17 @@ type TLSConfig struct {
 	ClientCAs      *x509.CertPool
 	ECHKeys        []tls.EncryptedClientHelloKey
 	GetECHKeys     func(info *tls.ClientHelloInfo) ([]tls.EncryptedClientHelloKey, error)
+}
+
+// ValidateIdleSettings checks the configured durations before a caller opens a socket.
+func (q QUICConfig) ValidateIdleSettings() error {
+	if idle := q.MaxIdleTimeout; idle != 0 && (idle < 4*time.Second || idle > 120*time.Second) {
+		return errors.ConfigError{Field: "QUICConfig.MaxIdleTimeout", Reason: "must be between 4s and 120s"}
+	}
+	if period := q.KeepAlivePeriod; period != 0 && (period < 2*time.Second || period > 60*time.Second) {
+		return errors.ConfigError{Field: "QUICConfig.KeepAlivePeriod", Reason: "must be zero or between 2s and 60s"}
+	}
+	return nil
 }
 
 // QUICConfig contains the QUIC configuration fields that we want to expose to the user.

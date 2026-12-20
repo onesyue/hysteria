@@ -1219,7 +1219,7 @@ func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
 		// See the client side: Mimic and GSO are mutually exclusive.
 		DisableGSO: c.Mimic.Enabled,
 	}
-	return nil
+	return hyConfig.QUICConfig.ValidateIdleSettings()
 }
 
 func serverConfigOutboundDirectToOutbound(c serverConfigOutboundDirect) (outbounds.PluggableOutbound, error) {
@@ -1686,9 +1686,9 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 func (c *serverConfig) Config() (*server.Config, error) {
 	hyConfig := &server.Config{}
 	fillers := []func(*server.Config) error{
+		c.fillQUICConfig,
 		c.fillConn,
 		c.fillTLSConfig,
-		c.fillQUICConfig,
 		c.fillRequestHook,
 		c.fillOutboundConfig,
 		c.fillCongestionConfig,

@@ -518,10 +518,10 @@ func (h *h3sHandler) clientAddr() net.Addr {
 }
 
 func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
-	h.handleTCPStream(stream, authID)
+	h.handleTCPStream(h.conn.Context(), stream, authID)
 }
 
-func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
+func (h *h3sHandler) handleTCPStream(connCtx context.Context, stream tcpRequestStream, authID string) {
 	trafficLogger := h.config.TrafficLogger
 	// A logger that opted out of stream statistics (yue fork) — or a nil
 	// TrafficLogger — is neither told about the stream nor charged the
@@ -600,6 +600,11 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 		}
 		return
 	}
+	// Both copy directions can be blocked on the target, as can the hook's
+	// initial write. Only connection loss should interrupt these writes:
+	// stream.Context ends when the peer stops reading, even during upload.
+	closeTarget := sync.OnceFunc(func() { _ = tConn.Close() })
+	stopClose := context.AfterFunc(connCtx, closeTarget)
 	if !hooked {
 		_ = protocol.WriteTCPResponse(stream, true, "Connected")
 	}
@@ -624,7 +629,8 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
 	}
 	// Cleanup
-	_ = tConn.Close()
+	stopClose()
+	closeTarget()
 	_ = stream.Close()
 	// Disconnect the client if TrafficLogger requested
 	if err == errDisconnect && h.conn != nil {
@@ -673,10 +679,18 @@ type udpIOImpl struct {
 }
 
 func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
+	ctx := io.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
-		msg, err := io.Conn.ReceiveDatagram(context.Background())
+		msg, err := io.Conn.ReceiveDatagram(ctx)
 		if err != nil {
 			// Connection error, this will stop the session manager
+			return nil, err
+		}
+		// A queued datagram can win the race with connection cancellation.
+		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
 		udpMsg, err := protocol.ParseUDPMessageReuseAddr(msg, io.lastAddr)

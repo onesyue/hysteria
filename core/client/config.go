@@ -91,15 +91,14 @@ func (c *Config) verifyAndFill() error {
 	if err := fillReceiveWindow(&q.InitialConnectionReceiveWindow, &q.MaxConnectionReceiveWindow, defaultConnReceiveWindow, "Connection"); err != nil {
 		return err
 	}
-	if c.QUICConfig.MaxIdleTimeout == 0 {
-		c.QUICConfig.MaxIdleTimeout = defaultMaxIdleTimeout
-	} else if c.QUICConfig.MaxIdleTimeout < 4*time.Second || c.QUICConfig.MaxIdleTimeout > 120*time.Second {
-		return errors.ConfigError{Field: "QUICConfig.MaxIdleTimeout", Reason: "must be between 4s and 120s"}
+	if err := q.ValidateIdleSettings(); err != nil {
+		return err
 	}
-	if c.QUICConfig.KeepAlivePeriod == 0 {
-		c.QUICConfig.KeepAlivePeriod = defaultKeepAlivePeriod
-	} else if c.QUICConfig.KeepAlivePeriod < 2*time.Second || c.QUICConfig.KeepAlivePeriod > 60*time.Second {
-		return errors.ConfigError{Field: "QUICConfig.KeepAlivePeriod", Reason: "must be between 2s and 60s"}
+	if q.MaxIdleTimeout == 0 {
+		q.MaxIdleTimeout = defaultMaxIdleTimeout
+	}
+	if q.KeepAlivePeriod == 0 {
+		q.KeepAlivePeriod = defaultKeepAlivePeriod
 	}
 	c.QUICConfig.DisablePathMTUDiscovery = c.QUICConfig.DisablePathMTUDiscovery || pmtud.DisablePathMTUDiscovery
 	var err error
@@ -165,11 +164,22 @@ type QUICConfig struct {
 	MaxStreamReceiveWindow         uint64
 	InitialConnectionReceiveWindow uint64
 	MaxConnectionReceiveWindow     uint64
-	MaxIdleTimeout                 time.Duration
-	KeepAlivePeriod                time.Duration
-	DisablePathMTUDiscovery        bool // The server may still override this to true on unsupported platforms.
+	MaxIdleTimeout                 time.Duration // Chrome parroting pins this to 30s unless disabled.
+	KeepAlivePeriod                time.Duration // Zero selects 10s. QUIC caps the interval at half the negotiated idle timeout.
+	DisablePathMTUDiscovery        bool          // The server may still override this to true on unsupported platforms.
 	DisableGSO                     bool
 	DisableChromeParrot            bool // Chrome QUIC fingerprint parroting is on by default.
+}
+
+// ValidateIdleSettings checks the configured durations before a caller opens a socket.
+func (q QUICConfig) ValidateIdleSettings() error {
+	if idle := q.MaxIdleTimeout; idle != 0 && (idle < 4*time.Second || idle > 120*time.Second) {
+		return errors.ConfigError{Field: "QUICConfig.MaxIdleTimeout", Reason: "must be between 4s and 120s"}
+	}
+	if period := q.KeepAlivePeriod; period != 0 && (period < 2*time.Second || period > 60*time.Second) {
+		return errors.ConfigError{Field: "QUICConfig.KeepAlivePeriod", Reason: "must be between 2s and 60s"}
+	}
+	return nil
 }
 
 type CongestionConfig struct {

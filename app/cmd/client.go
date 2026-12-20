@@ -475,7 +475,7 @@ func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 		// every segment but the first of a GSO batch.
 		DisableGSO: c.Mimic.Enabled,
 	}
-	return nil
+	return hyConfig.QUICConfig.ValidateIdleSettings()
 }
 
 // ClientDiagnosticSnapshot counts completed initializations, including
@@ -703,11 +703,11 @@ func (c *clientConfig) Config() (_ *client.Config, err error) {
 	c.parseURI()
 	hyConfig := &client.Config{}
 	fillers := []func(*client.Config) error{
+		c.fillQUICConfig,
 		c.fillServerAddr,
 		c.fillConnFactory,
 		c.fillAuth,
 		c.fillTLSConfig,
-		c.fillQUICConfig,
 		c.fillCongestionConfig,
 		c.fillBandwidthConfig,
 		c.fillFastOpen,
