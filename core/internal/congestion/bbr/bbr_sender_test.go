@@ -4,8 +4,79 @@ import (
 	"testing"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBBRDiagnostics(t *testing.T) {
+	var d Diagnostics
+	b := NewBbrSenderWithDiagnostics(testClock{}, 1200, ProfileStandard, &d)
+	b.enterStartupMode(1)
+	b.OnCongestionEventEx(0, 1, nil, nil)
+	require.Equal(t, Snapshot{}, d.Snapshot())
+
+	b.OnPacketSent(1, 0, 0, 100, true)
+	b.OnPacketSent(2, 100, 1, 100, false)
+	b.OnPacketSent(3, 100, 2, 100, true)
+	b.OnPacketSent(4, 200, 4, 100, true)
+	b.OnCongestionEventEx(300, 10, []congestion.AckedPacketInfo{
+		{PacketNumber: 0, BytesAcked: 100}, {PacketNumber: 4, BytesAcked: 100},
+	}, []congestion.LostPacketInfo{{PacketNumber: 2, BytesLost: 100}})
+	want := Snapshot{
+		AckEvents: 1, LossEvents: 1, AckedPackets: 2, LostPackets: 1,
+		MaxQueueEntries: 3, MaxQueueSlots: 5,
+	}
+	require.Equal(t, want, d.Snapshot())
+
+	// Enter and exit PROBE_RTT while still in startup.
+	b.maybeEnterOrExitProbeRtt(11, false, true)
+	b.maybeEnterOrExitProbeRtt(11+monotime.Time(probeRttTime), true, false)
+	// A single event can pass through DRAIN and enter PROBE_BW.
+	b.isAtFullBandwidth = true
+	b.maybeExitStartupOrDrain(12 + monotime.Time(probeRttTime))
+	want.ToProbeRTT, want.ToStartup, want.ToDrain, want.ToProbeBW = 1, 1, 1, 1
+	require.Equal(t, want, d.Snapshot())
+}
+
+func TestBBRConcurrentSnapshot(t *testing.T) {
+	var d Diagnostics
+	b := NewBbrSenderWithDiagnostics(testClock{}, 1200, ProfileStandard, &d)
+	const count = 500
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range count {
+			pn := congestion.PacketNumber(i)
+			now := monotime.Time(2*i + 1)
+			b.OnPacketSent(now, 0, pn, 100, true)
+			b.OnCongestionEventEx(100, now+1, nil, []congestion.LostPacketInfo{{PacketNumber: pn, BytesLost: 100}})
+		}
+	}()
+	for range count {
+		s := d.Snapshot()
+		if s.LossEvents != s.LostPackets || s.MaxQueueEntries != s.MaxQueueSlots {
+			t.Errorf("inconsistent snapshot %+v", s)
+			break
+		}
+	}
+	<-done
+	require.Equal(t, Snapshot{LossEvents: count, LostPackets: count, MaxQueueEntries: 1, MaxQueueSlots: 1}, d.Snapshot())
+}
+
+func TestBBRDiagnosticsDisabledAllocations(t *testing.T) {
+	b := NewBbrSender(testClock{}, 1200, ProfileStandard)
+	require.Nil(t, b.sampler.diagnostics)
+	var pn congestion.PacketNumber
+	// AllocsPerRun warms up the lazy packet ring before measuring.
+	allocs := testing.AllocsPerRun(1000, func() {
+		pn++
+		now := monotime.Time(pn * 2)
+		b.OnPacketSent(now, 0, pn, 100, true)
+		b.OnCongestionEventEx(100, now+1, []congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 100}}, nil)
+	})
+	require.Zero(t, allocs)
+	require.Equal(t, Snapshot{}, b.sampler.diagnostics.Snapshot())
+}
 
 func TestSetMaxDatagramSizeRescalesPacketSizedWindows(t *testing.T) {
 	const oldMaxDatagramSize = congestion.ByteCount(1000)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apernet/quic-go/congestion"
@@ -80,6 +81,34 @@ const (
 	// the real minimum RTT.
 	bbrModeProbeRtt
 )
+
+// Snapshot counts transitions by destination (excluding initial startup).
+// A mixed sampler batch counts as both an ACK and a loss event. Packet counts
+// include all notifications, even when no timing sample can be recovered.
+// Queue slots include gaps between packet numbers.
+type Snapshot struct {
+	ToStartup, ToDrain, ToProbeBW, ToProbeRTT uint64
+	AckEvents, LossEvents                     uint64
+	AckedPackets, LostPackets                 uint64
+	MaxQueueEntries, MaxQueueSlots            int
+}
+
+// Diagnostics aggregates observations from attached senders. Its zero value
+// is ready to use. Only the send loop needs access to the sender itself.
+type Diagnostics struct {
+	mu    sync.Mutex
+	stats Snapshot
+}
+
+// Snapshot returns a copy safe to read concurrently with the send loop.
+func (d *Diagnostics) Snapshot() Snapshot {
+	if d == nil {
+		return Snapshot{}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stats
+}
 
 // Indicates how the congestion control limits the amount of bytes in flight.
 type bbrRecoveryState int
@@ -318,6 +347,14 @@ type bbrSender struct {
 
 var _ congestion.CongestionControl = &bbrSender{}
 
+// NewBbrSenderWithDiagnostics attaches optional aggregate counters at creation.
+// Passing nil disables collection, as in NewBbrSender.
+func NewBbrSenderWithDiagnostics(clock Clock, initialMaxDatagramSize congestion.ByteCount, profile Profile, d *Diagnostics) *bbrSender {
+	b := NewBbrSender(clock, initialMaxDatagramSize, profile)
+	b.sampler.diagnostics = d
+	return b
+}
+
 func NewBbrSender(
 	clock Clock,
 	initialMaxDatagramSize congestion.ByteCount,
@@ -451,6 +488,9 @@ func (b *bbrSender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
+	if packetNumber < 0 || bytes <= 0 {
+		return
+	}
 	b.pacer.SentPacket(sentTime, bytes)
 
 	b.lastSentPacket = packetNumber
@@ -575,15 +615,14 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 
 	sample := b.sampler.OnCongestionEvent(eventTime,
 		ackedPackets, lostPackets, b.maxBandwidth.GetBest(), infBandwidth, b.roundTripCount)
+	// The sampler checks the original timestamps. Phase timers must not rewind.
+	eventTime = b.sampler.lastEventTime
 	if sample.lastPacketSendState.isValid {
 		b.lastSampleIsAppLimited = sample.lastPacketSendState.isAppLimited
 		b.hasNoAppLimitedSample = b.hasNoAppLimitedSample || !b.lastSampleIsAppLimited
 	}
-	// Avoid updating |max_bandwidth_| if a) this is a loss-only event, or b) all
-	// packets in |acked_packets| did not generate valid samples. (e.g. ack of
-	// ack-only packets). In both cases, sampler_.total_bytes_acked() will not
-	// change.
-	if totalBytesAckedBefore != b.sampler.TotalBytesAcked() {
+	// Delivery accounting can advance even when no usable rate was measured.
+	if sample.sampleMaxBandwidth > 0 {
 		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.GetBest() {
 			b.maxBandwidth.Update(sample.sampleMaxBandwidth, b.roundTripCount)
 		}
@@ -608,7 +647,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	}
 
 	// Handle logic specific to STARTUP and DRAIN modes.
-	if isRoundStart && !b.isAtFullBandwidth {
+	if isRoundStart && !b.isAtFullBandwidth && sample.sampleMaxBandwidth > 0 {
 		b.checkIfFullBandwidthReached(&lastPacketSendState)
 	}
 
@@ -632,13 +671,16 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// that through OnCongestionEventEx, we will only do an estimate using acked/lost packets
 	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
 	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
-	var leastUnacked congestion.PacketNumber
 	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
+		if last := ackedPackets[len(ackedPackets)-1].PacketNumber; last > 2 {
+			b.sampler.RemoveObsoletePackets(last - 2)
+		}
 	} else {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
+		// Remove through the last loss without overflowing the packet number.
+		last := lostPackets[len(lostPackets)-1].PacketNumber
+		b.sampler.RemoveObsoletePackets(last)
+		b.sampler.connectionStateMap.Remove(last, nil)
 	}
-	b.sampler.RemoveObsoletePackets(leastUnacked)
 
 	if isRoundStart {
 		b.numLossEventsInRound = 0
@@ -719,8 +761,11 @@ func (b *bbrSender) probeRttCongestionWindow() congestion.ByteCount {
 }
 
 func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
+	if sampleMinRtt <= 0 || sampleMinRtt == infRTT || now < b.minRttTimestamp {
+		return false
+	}
 	// Do not expire min_rtt if none was ever available.
-	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
+	minRttExpired := b.minRtt != 0 && elapsedAfter(now, b.minRttTimestamp, minRttExpiry)
 	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
 		b.minRtt = sampleMinRtt
 		b.minRttTimestamp = now
@@ -729,9 +774,30 @@ func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Durat
 	return minRttExpired
 }
 
+func (b *bbrSender) setMode(mode bbrMode) {
+	if mode == b.mode {
+		return
+	}
+	b.mode = mode
+	if d := b.sampler.diagnostics; d != nil {
+		d.mu.Lock()
+		switch mode {
+		case bbrModeStartup:
+			d.stats.ToStartup++
+		case bbrModeDrain:
+			d.stats.ToDrain++
+		case bbrModeProbeBw:
+			d.stats.ToProbeBW++
+		case bbrModeProbeRtt:
+			d.stats.ToProbeRTT++
+		}
+		d.mu.Unlock()
+	}
+}
+
 // Enters the STARTUP mode.
 func (b *bbrSender) enterStartupMode(now monotime.Time) {
-	b.mode = bbrModeStartup
+	b.setMode(bbrModeStartup)
 	// b.maybeTraceStateChange(logging.CongestionStateStartup)
 	b.pacingGain = b.highGain
 	b.congestionWindowGain = b.highCwndGain
@@ -743,7 +809,7 @@ func (b *bbrSender) enterStartupMode(now monotime.Time) {
 
 // Enters the PROBE_BW mode.
 func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
-	b.mode = bbrModeProbeBw
+	b.setMode(bbrModeProbeBw)
 	// b.maybeTraceStateChange(logging.CongestionStateProbeBw)
 	b.congestionWindowGain = b.congestionWindowGainConstant
 
@@ -776,8 +842,11 @@ func (b *bbrSender) updateRoundTripCounter(lastAckedPacket congestion.PacketNumb
 
 // Updates the current gain used in PROBE_BW mode.
 func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight congestion.ByteCount, hasLosses bool) {
+	if now < b.lastCycleStart {
+		return
+	}
 	// In most cases, the cycle is advanced after an RTT passes.
-	shouldAdvanceGainCycling := now.After(b.lastCycleStart.Add(b.getMinRtt()))
+	shouldAdvanceGainCycling := elapsedAfter(now, b.lastCycleStart, b.getMinRtt())
 	// If the pacing gain is above 1.0, the connection is trying to probe the
 	// bandwidth by increasing the number of bytes in flight to at least
 	// pacing_gain * BDP.  Make sure that it actually reaches the target, as long
@@ -844,7 +913,7 @@ func (b *bbrSender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
 // appropriate.
 func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
 	if b.mode == bbrModeStartup && b.isAtFullBandwidth {
-		b.mode = bbrModeDrain
+		b.setMode(bbrModeDrain)
 		// b.maybeTraceStateChange(logging.CongestionStateDrain)
 		b.pacingGain = b.drainGain
 		b.congestionWindowGain = b.highCwndGain
@@ -861,7 +930,7 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
 // Decides whether to enter or exit PROBE_RTT.
 func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, minRttExpired bool) {
 	if minRttExpired && !b.exitingQuiescence && b.mode != bbrModeProbeRtt {
-		b.mode = bbrModeProbeRtt
+		b.setMode(bbrModeProbeRtt)
 		// b.maybeTraceStateChange(logging.CongestionStateProbRtt)
 		b.pacingGain = 1.0
 		// Do not decide on the time to exit PROBE_RTT until the |bytes_in_flight|
@@ -885,14 +954,14 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 			// we allow an extra packet since QUIC checks CWND before sending a
 			// packet.
 			if b.bytesInFlight < b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
-				b.exitProbeRttAt = now.Add(probeRttTime)
+				b.exitProbeRttAt = probeRTTDeadline(now)
 				b.probeRttRoundPassed = false
 			}
 		} else {
 			if isRoundStart {
 				b.probeRttRoundPassed = true
 			}
-			if now.Sub(b.exitProbeRttAt) >= 0 && b.probeRttRoundPassed {
+			if now >= b.exitProbeRttAt && b.probeRttRoundPassed {
 				b.minRttTimestamp = now
 				if b.debug {
 					b.debugPrint("MinRTT: %s", b.getMinRtt())
