@@ -2,18 +2,28 @@ package utils
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func enableTestDiagnostics(t *testing.T) {
+	t.Helper()
+	SetDiagnosticsEnabled(true)
+	t.Cleanup(func() { SetDiagnosticsEnabled(false) })
+}
 
 const (
 	testCAFile   = "./testcerts/ca"
@@ -82,6 +92,76 @@ func TestCertificateLoaderReplaceCertificate(t *testing.T) {
 
 	assert.Error(t, runTestTLSClient(testListen, "example.com"))
 	assert.NoError(t, runTestTLSClient(testListen, "2.example.com"))
+}
+
+func TestCertificateLoaderConcurrentReload(t *testing.T) {
+	enableTestDiagnostics(t)
+	dir := t.TempDir()
+	loader := &LocalCertificateLoader{
+		CertFile: filepath.Join(dir, "cert"),
+		KeyFile:  filepath.Join(dir, "key"),
+	}
+	// Simulate an atomic rotation that preserves the modification times.
+	stamp := time.Unix(1700000000, 0)
+	replace := func(path string, block *pem.Block) {
+		t.Helper()
+		tmp := path + ".new"
+		require.NoError(t, os.WriteFile(tmp, pem.EncodeToMemory(block), 0o600))
+		require.NoError(t, os.Chtimes(tmp, stamp, stamp))
+		require.NoError(t, os.Rename(tmp, path))
+	}
+	install := func() []byte {
+		t.Helper()
+		cert := selfSignedCert(t)
+		der, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		require.NoError(t, err)
+		replace(loader.CertFile, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+		replace(loader.KeyFile, &pem.Block{Type: "PRIVATE KEY", Bytes: der})
+		return cert.Certificate[0]
+	}
+	readConcurrently := func() {
+		t.Helper()
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Go(func() {
+				cert, err := loader.GetCertificate(nil)
+				assert.NoError(t, err)
+				if assert.NotNil(t, cert) {
+					assert.NotNil(t, cert.Leaf)
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	_, err := loader.GetCertificate(nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	first := install()
+	readConcurrently()
+	cached, err := loader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Equal(t, first, cached.Leaf.Raw)
+	require.Equal(t, OutcomeCounts{Success: 1, Failure: 1}, Diagnostics().CertReloads)
+
+	require.NoError(t, os.Remove(loader.KeyFile))
+	got, err := loader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Same(t, cached, got)
+	replace(loader.KeyFile, &pem.Block{Type: "PRIVATE-MARKER", Bytes: []byte("sensitive")})
+	err = loader.InitializeCache()
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "PRIVATE-MARKER")
+	got, err = loader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Same(t, cached, got)
+	require.Equal(t, OutcomeCounts{Success: 1, Failure: 4}, Diagnostics().CertReloads)
+
+	second := install()
+	readConcurrently()
+	got, err = loader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Equal(t, second, got.Leaf.Raw)
+	require.Equal(t, OutcomeCounts{Success: 2, Failure: 4}, Diagnostics().CertReloads)
 }
 
 func startTestTLSServer(t *testing.T, loader *LocalCertificateLoader) string {

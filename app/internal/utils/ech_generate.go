@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"net"
 	"strings"
 )
@@ -24,6 +23,9 @@ type ECHKeyOptions struct {
 // CONFIGS blocks, and the public ECHConfigList for clients. The wire encoding
 // follows RFC 9849, Section 4; the PEM container matches LoadECHKeys.
 func GenerateECHKeys(options ECHKeyOptions) (keyPEM, configList []byte, err error) {
+	if d := diagnostics.Load(); d != nil {
+		defer func() { d.echGenerations.record(err) }()
+	}
 	if err := validateECHPublicName(options.PublicName); err != nil {
 		return nil, nil, err
 	}
@@ -46,10 +48,10 @@ func GenerateECHKeys(options ECHKeyOptions) (keyPEM, configList []byte, err erro
 		case "chacha20-poly1305":
 			id = 3
 		default:
-			return nil, nil, fmt.Errorf("unsupported AEAD %q (use aes-128-gcm, aes-256-gcm, or chacha20-poly1305)", name)
+			return nil, nil, errors.New("unsupported AEAD (use aes-128-gcm, aes-256-gcm, or chacha20-poly1305)")
 		}
 		if seen[id] {
-			return nil, nil, fmt.Errorf("duplicate AEAD %q", name)
+			return nil, nil, errors.New("duplicate AEAD")
 		}
 		seen[id] = true
 		suites = binary.BigEndian.AppendUint16(suites, 1) // HKDF-SHA256
@@ -71,13 +73,13 @@ func GenerateECHKeys(options ECHKeyOptions) (keyPEM, configList []byte, err erro
 	}
 	publicKey := privateKey.PublicKey().Bytes()
 	contents := []byte{configID}
-	contents = binary.BigEndian.AppendUint16(contents, 0x0020) // DHKEM(X25519, HKDF-SHA256)
+	contents = binary.BigEndian.AppendUint16(contents, echKEMX25519)
 	contents = appendECHVector(contents, publicKey)
 	contents = appendECHVector(contents, suites)
 	contents = append(contents, options.MaxNameLength, uint8(len(options.PublicName)))
 	contents = append(contents, options.PublicName...)
 	contents = binary.BigEndian.AppendUint16(contents, 0) // no extensions
-	config := binary.BigEndian.AppendUint16(nil, 0xfe0d)
+	config := binary.BigEndian.AppendUint16(nil, echVersion)
 	config = appendECHVector(config, contents)
 	configList = appendECHVector(nil, config)
 	keyBlob := appendECHVector(nil, privateKey.Bytes())
@@ -103,10 +105,11 @@ func validateECHPublicName(name string) error {
 	}
 	for _, label := range labels {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return fmt.Errorf("invalid DNS label in public-name %q", name)
+			return errors.New("invalid DNS label in public-name")
 		}
 		for _, c := range label {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+			valid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+			if !valid {
 				return errors.New("public-name must contain only DNS labels (use ASCII or punycode for internationalized names)")
 			}
 		}

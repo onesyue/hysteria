@@ -1,12 +1,15 @@
 package utils
 
 import (
+	"bytes"
+	"crypto/hpke"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 )
@@ -21,7 +24,7 @@ import (
 //
 // The ECH KEYS block is a concatenation of entries, each being:
 //
-//	uint16 len | X25519 private key
+//	uint16 len | private key for the config's KEM
 //	uint16 len | ECHConfig
 //
 // where the embedded ECHConfig is byte-identical to the corresponding entry in
@@ -31,6 +34,8 @@ import (
 const (
 	pemBlockECHKeys    = "ECH KEYS"
 	pemBlockECHConfigs = "ECH CONFIGS"
+	echVersion         = 0xfe0d
+	echKEMX25519       = 0x0020
 )
 
 var errInvalidECHKeys = errors.New("invalid ECH keys")
@@ -40,6 +45,12 @@ var errInvalidECHKeys = errors.New("invalid ECH keys")
 // from them. All returned keys have SendAsRetry set so the server advertises
 // them as retry configs when a client offers a stale config.
 func LoadECHKeys(path string) (keys []tls.EncryptedClientHelloKey, configList []byte, err error) {
+	if d := diagnostics.Load(); d != nil {
+		defer func() { d.echKeyLoads.record(err) }()
+	}
+	if looksLikePEM(path) {
+		return nil, nil, fmt.Errorf("%w: expected a key file path", errInvalidECHKeys)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, err
@@ -51,9 +62,6 @@ func LoadECHKeys(path string) (keys []tls.EncryptedClientHelloKey, configList []
 	keys, err = parseECHKeysBlob(blob)
 	if err != nil {
 		return nil, nil, err
-	}
-	if len(keys) == 0 {
-		return nil, nil, fmt.Errorf("%w: no key entries", errInvalidECHKeys)
 	}
 	for i := range keys {
 		keys[i].SendAsRetry = true
@@ -67,7 +75,10 @@ func LoadECHKeys(path string) (keys []tls.EncryptedClientHelloKey, configList []
 //
 // The value is first tried as an inline base64 ECHConfigList; only if that does
 // not yield a structurally valid list is it treated as a file path.
-func ParseECHConfigList(s string) ([]byte, error) {
+func ParseECHConfigList(s string) (configList []byte, err error) {
+	if d := diagnostics.Load(); d != nil {
+		defer func() { d.echConfigParses.record(err) }()
+	}
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, errors.New("empty ECH config list")
@@ -78,6 +89,11 @@ func ParseECHConfigList(s string) ([]byte, error) {
 	// Fall back to treating the value as a file path.
 	data, err := os.ReadFile(s)
 	if err != nil {
+		// A PathError would echo the entire input, which may be inline PEM.
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
 		return nil, fmt.Errorf("ECH config is neither a valid base64 config list nor a readable file: %w", err)
 	}
 	if blob := findPEMBlock(data, pemBlockECHConfigs); blob != nil {
@@ -124,7 +140,11 @@ func findPEMBlock(data []byte, blockType string) []byte {
 
 // parseECHKeysBlob parses the body of an ECH KEYS PEM block into ECH keys.
 func parseECHKeysBlob(blob []byte) ([]tls.EncryptedClientHelloKey, error) {
+	if len(blob) == 0 {
+		return nil, fmt.Errorf("%w: no key entries", errInvalidECHKeys)
+	}
 	var keys []tls.EncryptedClientHelloKey
+	var total int
 	for len(blob) > 0 {
 		priv, rest, err := readU16Prefixed(blob)
 		if err != nil {
@@ -133,6 +153,18 @@ func parseECHKeysBlob(blob []byte) ([]tls.EncryptedClientHelloKey, error) {
 		config, rest2, err := readU16Prefixed(rest)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errInvalidECHKeys, err)
+		}
+		total += len(config)
+		if total > math.MaxUint16 {
+			return nil, fmt.Errorf("%w: config list too large", errInvalidECHKeys)
+		}
+		pub, trailing, err := readECHConfig(config)
+		if err != nil || len(trailing) != 0 || pub == nil {
+			return nil, fmt.Errorf("%w: expected a single supported config", errInvalidECHKeys)
+		}
+		key, err := pub.KEM().NewPrivateKey(priv)
+		if err != nil || !bytes.Equal(key.PublicKey().Bytes(), pub.Bytes()) {
+			return nil, fmt.Errorf("%w: invalid or mismatched private key", errInvalidECHKeys)
 		}
 		keys = append(keys, tls.EncryptedClientHelloKey{
 			Config:     config,
@@ -169,24 +201,75 @@ func validateECHConfigList(list []byte) error {
 	if len(rest) != 0 {
 		return errors.New("malformed ECH config list: trailing data")
 	}
-	n := 0
+	if len(body) == 0 {
+		return errors.New("ECH config list contains no configs")
+	}
 	for len(body) > 0 {
-		if len(body) < 4 {
-			return errors.New("malformed ECH config list: truncated config header")
-		}
-		// body[0:2] is the config version; body[2:4] is the config length.
-		cfg, next, err := readU16Prefixed(body[2:])
+		_, body, err = readECHConfig(body)
 		if err != nil {
 			return fmt.Errorf("malformed ECH config list: %w", err)
 		}
-		_ = cfg
-		body = next
-		n++
-	}
-	if n == 0 {
-		return errors.New("ECH config list contains no configs")
 	}
 	return nil
+}
+
+// readECHConfig checks one complete entry and returns its public key
+// when present. Clients may skip unknown versions and KEMs in a mixed list.
+func readECHConfig(data []byte) (pub hpke.PublicKey, rest []byte, err error) {
+	if len(data) < 4 {
+		return nil, nil, errors.New("truncated config header")
+	}
+	body, rest, err := readU16Prefixed(data[2:])
+	if err != nil || len(body) == 0 {
+		return nil, nil, errors.New("invalid config length")
+	}
+	if binary.BigEndian.Uint16(data) != echVersion {
+		return nil, rest, nil
+	}
+	if len(body) < 3 { // config_id and kem_id
+		return nil, nil, errors.New("truncated config contents")
+	}
+	kemID := binary.BigEndian.Uint16(body[1:])
+	kem, err := hpke.NewKEM(kemID)
+	if err != nil {
+		// Preserve opaque entries when re-encoding a client share URI.
+		// LoadECHKeys requires a usable public key and rejects these entries.
+		return nil, rest, nil
+	}
+	keyBytes, body, err := readU16Prefixed(body[3:])
+	if err != nil || len(keyBytes) == 0 {
+		return nil, nil, errors.New("invalid public key length")
+	}
+	suites, body, err := readU16Prefixed(body)
+	if err != nil || len(suites) == 0 || len(suites)%4 != 0 {
+		return nil, nil, errors.New("invalid cipher suites")
+	}
+	// maximum_name_length followed by an 8-bit length-prefixed public_name.
+	if len(body) < 2 || int(body[1]) > len(body)-2 {
+		return nil, nil, errors.New("truncated public name")
+	}
+	end := 2 + int(body[1])
+	if validateECHPublicName(string(body[2:end])) != nil {
+		return nil, nil, errors.New("invalid public name")
+	}
+	exts, trailing, err := readU16Prefixed(body[end:])
+	if err != nil || len(trailing) != 0 {
+		return nil, nil, errors.New("invalid extensions vector")
+	}
+	for len(exts) > 0 {
+		if len(exts) < 4 {
+			return nil, nil, errors.New("truncated extension header")
+		}
+		_, exts, err = readU16Prefixed(exts[2:])
+		if err != nil {
+			return nil, nil, errors.New("truncated extension data")
+		}
+	}
+	pub, err = kem.NewPublicKey(keyBytes)
+	if err != nil {
+		return nil, nil, errors.New("invalid ECH public key")
+	}
+	return pub, rest, nil
 }
 
 // readU16Prefixed reads a uint16 length prefix and that many following bytes,
@@ -199,5 +282,5 @@ func readU16Prefixed(data []byte) (payload, rest []byte, err error) {
 	if len(data) < 2+n {
 		return nil, nil, errors.New("length prefix exceeds available data")
 	}
-	return data[2 : 2+n], data[2+n:], nil
+	return data[2 : 2+n : 2+n], data[2+n:], nil
 }
