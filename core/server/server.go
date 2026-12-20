@@ -81,6 +81,9 @@ func NewServer(config *Config) (Server, error) {
 		quicConfig.InitialPacketSize = config.QUICConfig.InitialPacketSize
 	}
 	preAuth := newPreAuthReceive(config.QUICConfig.PreAuthReceiveLimit)
+	if preAuth != nil {
+		preAuth.diagnostics = config.Diagnostics
+	}
 	preAuth.wrapQUICConfig(quicConfig)
 	tr := &quic.Transport{
 		Conn:       config.Conn,
@@ -164,7 +167,7 @@ func (s *serverImpl) Serve() error {
 		s.conns[conn] = struct{}{}
 		s.handlerWG.Add(1)
 		s.mutex.Unlock()
-		go s.serveClient(conn)
+		go s.serveClient(newH3sHandler(s.config, conn))
 	}
 }
 
@@ -217,28 +220,27 @@ func (s *serverImpl) Close() error {
 	return s.closeErr
 }
 
-func (s *serverImpl) serveClient(conn *quic.Conn) {
+func (s *serverImpl) serveClient(handler *h3sHandler) {
 	defer s.handlerWG.Done()
 	defer func() {
 		s.mutex.Lock()
-		delete(s.conns, conn)
+		delete(s.conns, handler.conn)
 		s.mutex.Unlock()
 	}()
-	s.handleClient(conn)
+	s.handleClient(handler)
 }
 
-func (s *serverImpl) handleClient(conn *quic.Conn) {
-	handler := newH3sHandler(s.config, conn)
+func (s *serverImpl) handleClient(handler *h3sHandler) {
+	conn := handler.conn
 	handler.preAuth = s.preAuth
-	if s.config.AuthTimeout > 0 {
-		authTimer := time.AfterFunc(s.config.AuthTimeout, handler.expireIfUnauthenticated)
-		defer authTimer.Stop()
-	}
 	h3s := http3.Server{
 		Handler:          handler,
 		StreamDispatcher: handler.ProxyStreamHijacker,
 	}
 	err := h3s.ServeQUICConn(conn)
+	// HTTP/3 has joined the auth handlers. Stop the timer or join its
+	// callback alongside the other connection workers below.
+	handler.stopAuthTimer()
 	// StreamDispatcher transfers ownership of proxy streams to h3sHandler, so
 	// http3.Server's own wait group can't account for them. Join those workers
 	// before publishing this connection as fully closed.
@@ -257,10 +259,7 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 		}
 	}
 	_ = conn.CloseWithError(closeErrCodeOK, "")
-	// A slow Authenticate can publish pre-auth state after QUIC's close
-	// notification already forgot it. HTTP/3 has joined every request handler
-	// above, and CloseWithError joins the receive loop, so neither producer can
-	// recreate the entry after this final cleanup.
+	// Final idempotent cleanup after the receive loop has exited.
 	s.preAuth.forget(conn)
 }
 
@@ -269,7 +268,8 @@ type h3sHandler struct {
 	conn   *quic.Conn
 
 	authenticated bool
-	authExpired   bool // AuthTimeout passed before authentication (yue fork)
+	authDeadline  time.Time
+	authTimer     *time.Timer
 	authMutex     sync.Mutex
 	authID        string
 	preAuth       *preAuthReceive
@@ -287,34 +287,54 @@ func (h *h3sHandler) finish() (authenticated bool, authID string, untrack func()
 	return h.authenticated, h.authID, untrack
 }
 
-// expireIfUnauthenticated closes a connection still unauthenticated when
-// Config.AuthTimeout fires (yue fork). It decides under authMutex, so an
-// authentication either completed before it (and the connection stays) or can
-// no longer complete after it.
-func (h *h3sHandler) expireIfUnauthenticated() {
-	h.authMutex.Lock()
-	if h.authenticated {
-		h.authMutex.Unlock()
-		return
+// stopAuthTimer arbitrates publication against expiry. Only the winner of
+// Stop can publish success. The callback never waits for authMutex, which
+// can be held by an embedder's slow Authenticate or TrackConnection.
+// Called under authMutex or after the HTTP/3 request handlers have exited.
+func (h *h3sHandler) stopAuthTimer() bool {
+	if h.authTimer == nil {
+		return true
 	}
-	h.authExpired = true
-	h.authMutex.Unlock()
-	_ = h.conn.CloseWithError(closeErrCodeOK, "")
+	if !h.authTimer.Stop() {
+		return false
+	}
+	h.authTimer = nil
+	h.backgroundWG.Done()
+	return true
+}
+
+func (h *h3sHandler) authTimedOut() bool {
+	// The deadline may have passed before the timer callback is scheduled.
+	return h.authTimer != nil && !time.Now().Before(h.authDeadline)
 }
 
 func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
-	return &h3sHandler{
+	h := &h3sHandler{
 		config: config,
 		conn:   conn,
 		connID: rand.Uint32(),
 	}
+	if config.AuthTimeout > 0 {
+		h.authDeadline = time.Now().Add(config.AuthTimeout)
+		h.backgroundWG.Add(1)
+		h.authTimer = time.AfterFunc(time.Until(h.authDeadline), func() {
+			defer h.backgroundWG.Done()
+			if conn.Context().Err() == nil {
+				if d := config.Diagnostics; d != nil {
+					d.authTimeouts.Add(1)
+				}
+				_ = conn.CloseWithError(closeErrCodeOK, "")
+			}
+		})
+	}
+	return h
 }
 
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
 		h.authMutex.Lock()
 		defer h.authMutex.Unlock()
-		if h.authExpired {
+		if h.authTimedOut() {
 			// AuthTimeout already closed this connection (yue fork).
 			h.masqHandler(w, r)
 			return
@@ -332,23 +352,31 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		authReq := protocol.AuthRequestFromHeader(r.Header)
 		actualTx := authReq.Rx
 		ok, id := h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
-		if ok {
-			if tracker, ok := h.config.TrafficLogger.(ConnectionTracker); ok {
-				var accepted bool
-				h.untrack, accepted = tracker.TrackConnection(id, func() error {
-					return h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
-				})
-				if !accepted {
-					// Authorization changed between Authenticate and registration.
-					// Never publish a successful response for that stale result.
-					h.masqHandler(w, r)
-					return
-				}
+		if h.authTimedOut() {
+			return
+		}
+		var untrack func()
+		if tracker, tracking := h.config.TrafficLogger.(ConnectionTracker); ok && tracking {
+			// Authorization can change between Authenticate and registration.
+			untrack, ok = tracker.TrackConnection(id, func() error {
+				return h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
+			})
+		}
+		if h.authTimedOut() || (ok && !h.stopAuthTimer()) {
+			if untrack != nil {
+				untrack()
 			}
+			return
+		}
+		if ok {
 			// Publish the authenticated state only after registration succeeds.
+			h.untrack = untrack
 			h.authenticated = true
 			h.authID = id
 			h.preAuth.markAuthenticated(h.conn)
+			if d := h.config.Diagnostics; d != nil {
+				d.authSuccesses.Add(1)
+			}
 			if h.config.IgnoreClientBandwidth {
 				// Ignore client bandwidth and use the configured congestion controller.
 				congestion.UseConfigured(h.conn, h.config.CongestionConfig.Type, h.config.CongestionConfig.BBRProfile)
@@ -403,12 +431,19 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						h.config.UDPIdleTimeout,
 						h.config.MaxUDPSessions,
 					)
+					sm.diagnostics = h.config.Diagnostics
 					udpIO.CanAdmitSession = sm.canAdmit
 					_ = sm.Run()
 				}()
 			}
 		} else {
 			// Auth failed, pretend to be a normal HTTP server
+			if untrack != nil {
+				untrack()
+			}
+			if d := h.config.Diagnostics; d != nil {
+				d.authRejections.Add(1)
+			}
 			h.masqHandler(w, r)
 		}
 	} else {

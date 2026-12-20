@@ -127,6 +127,7 @@ func TestUDPSessionLimitRejectsBeforeAnyTrafficAccounting(t *testing.T) {
 				logger = v
 			}
 			sm := newUDPSessionManager(&idleTestIO{}, &idleTestEvents{}, time.Minute, 1)
+			sm.diagnostics = &Diagnostics{}
 			defer sm.cleanup(false)
 			sm.feed(&protocol.UDPMessage{SessionID: 2, FragCount: 2, Addr: "127.0.0.1:9", Data: []byte("x")})
 			io := &udpIOImpl{Conn: conn, AuthID: "u", TrafficLogger: logger, CanAdmitSession: sm.canAdmit}
@@ -138,6 +139,9 @@ func TestUDPSessionLimitRejectsBeforeAnyTrafficAccounting(t *testing.T) {
 			}
 			if conn.closed {
 				t.Fatal("session cap closed QUIC connection")
+			}
+			if got := sm.diagnostics.Snapshot(); got != (DiagnosticsSnapshot{UDPSessionsOpened: 1, UDPSessionLimitDrops: 1}) {
+				t.Fatalf("wrong admission counters: %+v", got)
 			}
 		})
 	}
