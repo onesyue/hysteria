@@ -68,3 +68,18 @@ my_custom_outbound2(all)
 		})
 	}
 }
+
+func TestParseTextRulesMalformedFields(t *testing.T) {
+	for _, line := range []string{
+		"ob( )", "ob(all, )", "ob(all, , 127.0.0.1)", "ob(all, *, )",
+		"ob((all))", "ob(all))", "ob(all) ob(other)",
+	} {
+		t.Run(line, func(t *testing.T) {
+			rules, err := ParseTextRules("# comment\n  " + line + " # end")
+			syntax, ok := err.(*InvalidSyntaxError)
+			if rules != nil || !ok || syntax.LineNum != 2 || syntax.Line != line {
+				t.Fatalf("got rules %v, error %v, want syntax error on line 2", rules, err)
+			}
+		})
+	}
+}
