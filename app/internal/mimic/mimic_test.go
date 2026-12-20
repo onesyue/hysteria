@@ -53,12 +53,21 @@ func TestSummarizeConfig(t *testing.T) {
 	}{
 		{"disabled", Config{Interface: "bad/name", XDPMode: "bad", ExtraArgs: args}, configSummary{}},
 		{"defaults", Config{Enabled: true}, configSummary{Enabled: true, AutoInterface: true, XDPMode: "auto"}},
-		{"native", Config{Enabled: true, Interface: "enp0s3.10", XDPMode: "native", Path: "/custom/mimic", ExtraArgs: args},
-			configSummary{Enabled: true, XDPMode: "native", CustomPath: true, ExtraArgCount: 2}},
-		{"15 bytes", Config{Enabled: true, Interface: "abcdefghijklmno", XDPMode: "skb", ExtraArgs: args},
-			configSummary{Enabled: true, XDPMode: "skb", ExtraArgCount: 2}},
-		{"unknown mode", Config{Enabled: true, XDPMode: "unknown"},
-			configSummary{Enabled: true, AutoInterface: true, Issue: "invalid_xdp_mode"}},
+		{
+			"native",
+			Config{Enabled: true, Interface: "enp0s3.10", XDPMode: "native", Path: "/custom/mimic", ExtraArgs: args},
+			configSummary{Enabled: true, XDPMode: "native", CustomPath: true, ExtraArgCount: 2},
+		},
+		{
+			"15 bytes",
+			Config{Enabled: true, Interface: "abcdefghijklmno", XDPMode: "skb", ExtraArgs: args},
+			configSummary{Enabled: true, XDPMode: "skb", ExtraArgCount: 2},
+		},
+		{
+			"unknown mode",
+			Config{Enabled: true, XDPMode: "unknown"},
+			configSummary{Enabled: true, AutoInterface: true, Issue: "invalid_xdp_mode"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
