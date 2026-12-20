@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
@@ -43,13 +44,18 @@ type HandshakeInfo struct {
 }
 
 func NewClient(config *Config) (Client, *HandshakeInfo, error) {
-	if err := config.verifyAndFill(); err != nil {
+	return newClient(context.Background(), config)
+}
+
+func newClient(ctx context.Context, config *Config) (Client, *HandshakeInfo, error) {
+	cfg, err := config.validated()
+	if err != nil {
 		return nil, nil, err
 	}
 	c := &clientImpl{
-		config: config,
+		config: cfg,
 	}
-	info, err := c.connect()
+	info, err := c.connect(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -63,13 +69,17 @@ type clientImpl struct {
 	tr      *quic.Transport
 	conn    *quic.Conn
 
-	udpSM *udpSessionManager
+	udpSM     *udpSessionManager
+	closeOnce sync.Once
 }
 
-func (c *clientImpl) connect() (*HandshakeInfo, error) {
+func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
 		return nil, err
+	}
+	if isNil(pktConn) {
+		return nil, coreErrs.ConfigError{Field: "ConnFactory", Reason: "连接工厂未返回有效连接"}
 	}
 	// Convert config to TLS config & QUIC config
 	tlsConfig := &tls.Config{
@@ -132,9 +142,13 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		Auth: c.config.Auth,
 		Rx:   c.config.BandwidthConfig.MaxRx,
 	})
-	resp, err := rt.RoundTrip(req)
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
 	if err != nil {
-		if conn != nil {
+		if ctx.Err() != nil {
+			// A canceled RoundTrip can return while the transport is still dialing.
+			// Join that dial before tearing down its socket.
+			_ = rt.Close()
+		} else if conn != nil {
 			_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		}
 		_ = tr.Close()
@@ -202,7 +216,7 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	err = protocol.WriteTCPRequest(stream, addr)
 	if err != nil {
 		_ = stream.Close()
-		return nil, wrapIfConnectionClosed(err)
+		return nil, c.streamError(err)
 	}
 	if c.config.FastOpen {
 		// Don't wait for the response when fast open is enabled.
@@ -219,7 +233,7 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	ok, msg, err := protocol.ReadTCPResponse(stream)
 	if err != nil {
 		_ = stream.Close()
-		return nil, wrapIfConnectionClosed(err)
+		return nil, c.streamError(err)
 	}
 	if !ok {
 		_ = stream.Close()
@@ -233,6 +247,15 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	}, nil
 }
 
+// A peer can reject or reset just this stream. Keep other streams and UDP
+// sessions alive unless the underlying connection has also shut down.
+func (c *clientImpl) streamError(err error) error {
+	if c.conn.Context().Err() == nil {
+		return err
+	}
+	return wrapIfConnectionClosed(err)
+}
+
 func (c *clientImpl) UDP() (HyUDPConn, error) {
 	if c.udpSM == nil {
 		return nil, coreErrs.DialError{Message: "UDP not enabled"}
@@ -241,9 +264,14 @@ func (c *clientImpl) UDP() (HyUDPConn, error) {
 }
 
 func (c *clientImpl) Close() error {
-	_ = c.conn.CloseWithError(closeErrCodeOK, "")
-	_ = c.tr.Close()
-	_ = c.pktConn.Close()
+	c.closeOnce.Do(func() {
+		if c.udpSM != nil {
+			c.udpSM.closeCleanup()
+		}
+		_ = c.conn.CloseWithError(closeErrCodeOK, "")
+		_ = c.tr.Close()
+		_ = c.pktConn.Close()
+	})
 	return nil
 }
 
@@ -256,6 +284,9 @@ var nonPermanentErrors = []error{
 // Recoverable errors are returned as-is,
 // permanent ones are wrapped as ClosedError.
 func wrapIfConnectionClosed(err error) error {
+	if err == nil {
+		return nil
+	}
 	for _, e := range nonPermanentErrors {
 		if errors.Is(err, e) {
 			return err

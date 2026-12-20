@@ -3,7 +3,9 @@ package client
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"math"
 	"net"
+	"reflect"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/errors"
@@ -27,21 +29,55 @@ type Config struct {
 	CongestionConfig CongestionConfig
 	BandwidthConfig  BandwidthConfig
 	FastOpen         bool
+}
 
-	filled bool // whether the fields have been verified and filled
+// A config may be reused for a later reconnect or shared by multiple clients.
+// Apply defaults to a private copy and revalidate it on every attempt.
+func (c *Config) validated() (*Config, error) {
+	if c != nil {
+		cfg := *c
+		c = &cfg
+	}
+	if err := c.verifyAndFill(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// A typed nil inside a network interface is not equal to nil.
+func isNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 // verifyAndFill fills the fields that are not set by the user with default values when possible,
 // and returns an error if the user has not set a required field or has set an invalid value.
 func (c *Config) verifyAndFill() error {
-	if c.filled {
-		return nil
+	if c == nil {
+		return errors.ConfigError{Field: "Config", Reason: "客户端配置不能为空"}
 	}
 	if c.ConnFactory == nil {
 		c.ConnFactory = &udpConnFactory{}
+	} else if isNil(c.ConnFactory) {
+		return errors.ConfigError{Field: "ConnFactory", Reason: "连接工厂不能为空指针"}
 	}
-	if c.ServerAddr == nil {
+	if isNil(c.ServerAddr) {
 		return errors.ConfigError{Field: "ServerAddr", Reason: "must be set"}
+	}
+	// Brutal stores bytes per second in a signed ByteCount. A zero rate
+	// selects automatic congestion control and must remain valid.
+	if c.BandwidthConfig.MaxTx > math.MaxInt64 {
+		return errors.ConfigError{Field: "BandwidthConfig.MaxTx", Reason: "发送带宽超出支持范围"}
+	}
+	if c.BandwidthConfig.MaxRx > math.MaxInt64 {
+		return errors.ConfigError{Field: "BandwidthConfig.MaxRx", Reason: "接收带宽超出支持范围"}
 	}
 	if c.QUICConfig.InitialStreamReceiveWindow == 0 {
 		c.QUICConfig.InitialStreamReceiveWindow = defaultStreamReceiveWindow
@@ -86,7 +122,6 @@ func (c *Config) verifyAndFill() error {
 		}
 	}
 
-	c.filled = true
 	return nil
 }
 

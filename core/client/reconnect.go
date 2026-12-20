@@ -1,21 +1,29 @@
 package client
 
 import (
+	"context"
 	"net"
 	"sync"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
 )
 
-// reconnectableClientImpl is a wrapper of Client, which can reconnect when the connection is closed,
-// except when the caller explicitly calls Close() to permanently close this client.
+type connectAttempt struct {
+	done   chan struct{} // closing done publishes the result to all waiters
+	client Client
+	err    error
+}
+
 type reconnectableClientImpl struct {
-	configFunc    func() (*Config, error)           // called before connecting
-	connectedFunc func(Client, *HandshakeInfo, int) // called when successfully connected
-	client        Client
-	count         int
-	m             sync.Mutex
-	closed        bool // permanent close
+	ctx           context.Context
+	cancel        context.CancelFunc
+	dial          func(context.Context) (Client, *HandshakeInfo, error)
+	connectedFunc func(Client, *HandshakeInfo, int)
+
+	m       sync.Mutex
+	client  Client
+	count   int
+	pending *connectAttempt
 }
 
 // NewReconnectableClient creates a reconnectable client.
@@ -23,68 +31,120 @@ type reconnectableClientImpl struct {
 // We use a function for config mainly to delay config evaluation
 // (which involves DNS resolution) until the actual connection attempt.
 func NewReconnectableClient(configFunc func() (*Config, error), connectedFunc func(Client, *HandshakeInfo, int), lazy bool) (Client, error) {
+	if configFunc == nil {
+		return nil, coreErrs.ConfigError{Field: "ConfigFunc", Reason: "必须提供客户端配置函数"}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	rc := &reconnectableClientImpl{
-		configFunc:    configFunc,
+		ctx: ctx, cancel: cancel,
+		dial: func(ctx context.Context) (Client, *HandshakeInfo, error) {
+			config, err := configFunc()
+			if err != nil {
+				return nil, nil, err
+			}
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			return newClient(ctx, config)
+		},
 		connectedFunc: connectedFunc,
 	}
 	if !lazy {
-		if err := rc.reconnect(); err != nil {
+		if _, err := rc.acquire(); err != nil {
+			cancel()
 			return nil, err
 		}
 	}
 	return rc, nil
 }
 
-func (rc *reconnectableClientImpl) reconnect() error {
-	if rc.client != nil {
-		_ = rc.client.Close()
-	}
-	var info *HandshakeInfo
-	config, err := rc.configFunc()
-	if err != nil {
-		return err
-	}
-	rc.client, info, err = NewClient(config)
-	if err != nil {
-		return err
-	} else {
-		rc.count++
-		if rc.connectedFunc != nil {
-			rc.connectedFunc(rc, info, rc.count)
-		}
-		return nil
-	}
-}
-
-// clientDo calls f with the current client.
-// If the client is nil, it will first reconnect.
-// It will also detect if the client is closed, and if so,
-// set it to nil for reconnect next time.
-func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error)) (interface{}, error) {
+// acquire shares one in-flight dial. Neither config lookup, network I/O nor
+// caller callbacks may hold m, so Close and Stats can always make progress.
+func (rc *reconnectableClientImpl) acquire() (Client, error) {
 	rc.m.Lock()
-	if rc.closed {
+	if rc.ctx.Err() != nil {
 		rc.m.Unlock()
 		return nil, coreErrs.ClosedError{}
 	}
-	if rc.client == nil {
-		// No active connection, connect first
-		if err := rc.reconnect(); err != nil {
+	if c := rc.client; c != nil {
+		rc.m.Unlock()
+		return c, nil
+	}
+	if a := rc.pending; a != nil {
+		// A callback may reenter this client. If its connection has already
+		// been detached, neither wait for ourselves nor start a nested dial.
+		if a.client != nil {
 			rc.m.Unlock()
-			return nil, err
+			return nil, coreErrs.ClosedError{}
+		}
+		rc.m.Unlock()
+		select {
+		case <-rc.ctx.Done():
+			return nil, coreErrs.ClosedError{}
+		case <-a.done:
+			rc.m.Lock()
+			defer rc.m.Unlock()
+			if rc.ctx.Err() != nil || (a.err == nil && rc.client != a.client) {
+				return nil, coreErrs.ClosedError{}
+			}
+			return a.client, a.err
 		}
 	}
-	client := rc.client
+	a := &connectAttempt{done: make(chan struct{})}
+	rc.pending = a
 	rc.m.Unlock()
 
+	c, info, err := rc.dial(rc.ctx)
+	rc.m.Lock()
+	if rc.ctx.Err() != nil {
+		err = coreErrs.ClosedError{}
+	} else if err == nil {
+		rc.client = c
+		a.client = c
+		rc.count++
+		if rc.connectedFunc != nil {
+			// Keep this generation pending until its callback returns, but
+			// allow the callback to use the live connection or close it.
+			count := rc.count
+			rc.m.Unlock()
+			rc.connectedFunc(rc, info, count)
+			rc.m.Lock()
+			if rc.client == nil {
+				err = coreErrs.ClosedError{}
+			}
+		}
+	}
+	rc.pending = nil
+	a.err = err
+	close(a.done)
+	rc.m.Unlock()
+
+	if err != nil {
+		if c != nil && a.client == nil {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error)) (interface{}, error) {
+	client, err := rc.acquire()
+	if err != nil {
+		return nil, err
+	}
 	ret, err := f(client)
-	if _, ok := err.(coreErrs.ClosedError); ok {
-		// Connection closed, set client to nil for reconnect next time
+	if err != nil && coreErrs.Classify(err).Kind == coreErrs.KindClosed {
 		rc.m.Lock()
-		if rc.client == client {
-			// This check is in case the client is already changed by another goroutine
+		// A delayed failure from an old connection must not evict its successor.
+		current := rc.client == client
+		if current {
 			rc.client = nil
 		}
 		rc.m.Unlock()
+		if current {
+			_ = client.Close()
+		}
 	}
 	return ret, err
 }
@@ -111,10 +171,12 @@ func (rc *reconnectableClientImpl) UDP() (HyUDPConn, error) {
 
 func (rc *reconnectableClientImpl) Close() error {
 	rc.m.Lock()
-	defer rc.m.Unlock()
-	rc.closed = true
-	if rc.client != nil {
-		return rc.client.Close()
+	rc.cancel()
+	c := rc.client
+	rc.client = nil
+	rc.m.Unlock()
+	if c != nil {
+		return c.Close()
 	}
 	return nil
 }
