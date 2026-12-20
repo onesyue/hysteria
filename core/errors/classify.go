@@ -25,8 +25,8 @@ type Classification struct {
 // Classify returns the first core error in depth-first order, so an outer
 // core error takes precedence over its cause. Nil pointers are treated as
 // absent. A non-nil error with no match has KindUnknown. Inspection skips
-// repeated pointers and stops after 4096 nodes, even for malformed chains
-// that keep producing new errors.
+// repeated pointers and branches whose Unwrap panics. It stops after 4096
+// nodes, even for malformed chains that keep producing new errors.
 func Classify(err error) Classification {
 	if nonNil(err) == nil {
 		return Classification{}
@@ -69,10 +69,10 @@ func (c *classifier) first(err error) Classification {
 		case ProtocolError, *ProtocolError:
 			return Classification{Kind: KindProtocol}
 		case interface{ Unwrap() error }:
-			err = e.Unwrap()
+			err = unwrapSafely(e)
 			continue
 		case interface{ Unwrap() []error }:
-			for _, child := range e.Unwrap() {
+			for _, child := range unwrapSafely(e) {
 				if c.remaining == 0 {
 					break
 				}
@@ -84,4 +84,11 @@ func (c *classifier) first(err error) Classification {
 		break
 	}
 	return Classification{Kind: KindUnknown}
+}
+
+// A wrapper can promote Unwrap from a nil embedded pointer. Treat a panic
+// from either form of Unwrap as no children and keep inspecting siblings.
+func unwrapSafely[T any](wrapper interface{ Unwrap() T }) (children T) {
+	defer func() { recover() }()
+	return wrapper.Unwrap()
 }
