@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -37,8 +38,10 @@ func (c PortMapConfig) withDefaults() (PortMapConfig, error) {
 	if c.Lifetime == 0 {
 		c.Lifetime = defaultPortMapLifetime
 	}
-	if c.Lifetime < 0 {
-		return c, fmt.Errorf("%w: lifetime must not be negative", ErrInvalidPortMapConfig)
+	// Gateways encode the lease in whole uint32 seconds. A zero lease can
+	// mean deletion or a permanent mapping, depending on the protocol.
+	if c.Lifetime < time.Second || c.Lifetime/time.Second > math.MaxUint32 {
+		return c, fmt.Errorf("%w: 映射租期超出有效范围", ErrInvalidPortMapConfig)
 	}
 	return c, nil
 }
@@ -61,7 +64,8 @@ type PortMapper struct {
 }
 
 // NewPortMapper discovers the local gateway and maps internalPort for UDP.
-// It blocks for up to 2x config.Timeout (discovery + mapping).
+// Discovery and mapping each get config.Timeout. Gateway calls without
+// context support can finish later, but their stale results are discarded.
 func NewPortMapper(ctx context.Context, internalPort int, config PortMapConfig) (*PortMapper, error) {
 	if internalPort <= 0 || internalPort > 65535 {
 		return nil, fmt.Errorf("%w: invalid internal port %d", ErrInvalidPortMapConfig, internalPort)
@@ -72,10 +76,16 @@ func NewPortMapper(ctx context.Context, internalPort int, config PortMapConfig) 
 	}
 
 	discoverCtx, cancel := context.WithTimeout(ctx, config.Timeout)
+	defer cancel()
+	if err := discoverCtx.Err(); err != nil {
+		return nil, err
+	}
 	gateway, err := nat.DiscoverGateway(discoverCtx)
-	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("gateway discovery failed: %w", err)
+	}
+	if err := discoverCtx.Err(); err != nil {
+		return nil, err
 	}
 
 	m := &PortMapper{
@@ -83,7 +93,7 @@ func NewPortMapper(ctx context.Context, internalPort int, config PortMapConfig) 
 		internalPort: internalPort,
 		config:       config,
 	}
-	if _, err := m.Renew(ctx); err != nil {
+	if _, err := m.renew(ctx, true); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -92,32 +102,57 @@ func NewPortMapper(ctx context.Context, internalPort int, config PortMapConfig) 
 // Renew (re-)requests the port mapping and refreshes the external address.
 // It reports whether the external address changed since the last call.
 func (m *PortMapper) Renew(ctx context.Context) (bool, error) {
+	return m.renew(ctx, false)
+}
+
+func (m *PortMapper) renew(ctx context.Context, initial bool) (changed bool, err error) {
+	opCtx, cancel := context.WithTimeout(ctx, m.config.Timeout)
+	defer cancel()
+	if err := opCtx.Err(); err != nil {
+		return false, err
+	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if m.closed {
 		return false, net.ErrClosed
 	}
-	opCtx, cancel := context.WithTimeout(ctx, m.config.Timeout)
-	defer cancel()
+	if err := opCtx.Err(); err != nil {
+		return false, err
+	}
 	externalPort, err := m.gateway.AddPortMapping(opCtx, portMapProtocol, m.internalPort, portMapDescription, m.config.Lifetime)
 	if err != nil {
 		return false, fmt.Errorf("add port mapping failed: %w", err)
+	}
+	// A failed constructor leaves no owner to call Close. Never delete an
+	// existing lease when a subsequent refresh fails.
+	if initial {
+		defer func() {
+			if err != nil {
+				_ = m.deleteMapping()
+			}
+		}()
+	}
+	if err := opCtx.Err(); err != nil {
+		return false, err
 	}
 	if externalPort <= 0 || externalPort > 65535 {
 		return false, fmt.Errorf("%w: 网关返回的端口无效", ErrInvalidPortMapConfig)
 	}
 	externalIP, err := m.gateway.GetExternalAddress()
+	if ctxErr := opCtx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
 	if err != nil {
 		return false, fmt.Errorf("get external address failed: %w", err)
 	}
 	addr, ok := netip.AddrFromSlice(externalIP)
-	if !ok || addr.IsUnspecified() || addr.IsLoopback() {
+	if !ok || !addr.Unmap().IsGlobalUnicast() {
 		return false, fmt.Errorf("gateway returned unusable external address: %s", externalIP)
 	}
 	externalAddr := netip.AddrPortFrom(addr.Unmap(), uint16(externalPort))
 
 	m.mu.Lock()
-	changed := externalAddr != m.externalAddr
+	changed = externalAddr != m.externalAddr
 	m.externalAddr = externalAddr
 	m.mu.Unlock()
 	return changed, nil
@@ -153,8 +188,12 @@ func (m *PortMapper) Close() error {
 		return m.closeErr
 	}
 	m.closed = true
+	m.closeErr = m.deleteMapping()
+	return m.closeErr
+}
+
+func (m *PortMapper) deleteMapping() error {
 	ctx, cancel := context.WithTimeout(context.Background(), m.config.Timeout)
 	defer cancel()
-	m.closeErr = m.gateway.DeletePortMapping(ctx, portMapProtocol, m.internalPort)
-	return m.closeErr
+	return m.gateway.DeletePortMapping(ctx, portMapProtocol, m.internalPort)
 }

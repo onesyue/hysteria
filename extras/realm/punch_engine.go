@@ -66,16 +66,25 @@ func Punch(ctx context.Context, conn net.PacketConn, localAddrs, peerAddrs []net
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	defer conn.SetReadDeadline(time.Time{})
+	// Interrupt a blocked read even when the next probe is far away. Join
+	// the callback before handing the socket back to QUIC.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+	}()
 
 	nextSend := time.Now()
 	// Read one byte past the limit to detect truncated oversized datagrams.
 	buf := make([]byte, punchMaxWireLen+1)
 	for {
-		if err := ctx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return PunchResult{}, ErrPunchTimeout
-			}
+		if err := punchContextError(ctx); err != nil {
 			return PunchResult{}, err
 		}
 		now := time.Now()
@@ -91,7 +100,14 @@ func Punch(ctx context.Context, conn net.PacketConn, localAddrs, peerAddrs []net
 		if err := conn.SetReadDeadline(deadline); err != nil {
 			return PunchResult{}, err
 		}
+		// The deadline above may have overwritten a concurrent cancellation.
+		if ctx.Err() != nil {
+			continue
+		}
 		n, addr, err := readPacket(conn, buf)
+		if ctx.Err() != nil {
+			continue
+		}
 		if err != nil {
 			if isTimeout(err) {
 				continue
@@ -114,6 +130,14 @@ func Punch(ctx context.Context, conn net.PacketConn, localAddrs, peerAddrs []net
 			Packet:   packet,
 		}, nil
 	}
+}
+
+func punchContextError(ctx context.Context) error {
+	err := ctx.Err()
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrPunchTimeout
+	}
+	return err
 }
 
 func sendPunchPackets(conn net.PacketConn, addrs []netip.AddrPort, meta PunchMetadata, packetType PunchPacketType) {

@@ -110,8 +110,11 @@ func (c *PunchPacketConn) AddPunchAttempt(id string, meta PunchMetadata) error {
 		return err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.attempts == nil {
+		return net.ErrClosed
+	}
 	c.attempts[id] = meta
-	c.mu.Unlock()
 	return nil
 }
 
@@ -125,7 +128,10 @@ func (c *PunchPacketConn) RemovePunchAttempt(id string) {
 // have in-flight producers and must not be closed here.
 func (c *PunchPacketConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.attempts = nil
 		close(c.done)
+		c.mu.Unlock()
 		c.closeErr = c.PacketConn.Close()
 	})
 	return c.closeErr
