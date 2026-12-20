@@ -273,7 +273,7 @@ func BenchmarkExprMatchMiss(b *testing.B) {
 	req := &Request{Proto: ProtocolTCP, Host: "www.example.com", Port: 443, AuthID: "alice"}
 	b.ReportAllocs()
 	for b.Loop() {
-		impl.match(req, netip.Addr{}, 0)
+		impl.match(req, netip.Addr{}, 0, nil)
 	}
 }
 
