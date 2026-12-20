@@ -1,13 +1,21 @@
 package cmd
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apernet/hysteria/app/v2/internal/utils"
 	"github.com/apernet/hysteria/core/v2/client"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/spf13/viper"
 )
@@ -390,4 +398,219 @@ func stringRef(s string) *string {
 
 func uint32Ref(i uint32) *uint32 {
 	return &i
+}
+
+func TestClientBandwidthBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, up, down, badField string
+		tx, rx                   uint64
+	}{
+		{"defaults", "", "", "", 0, 0},
+		{"zero and low rate", "0 bps", "512 kbps", "", 0, 64000},
+		{"largest signed kbps", "73786976294838206 kbps", "1 Mbps", "", 9223372036854775750, 125000},
+		{"up exceeds signed rate", "73786976294838207 kbps", "", "bandwidth.up", 0, 0},
+		{"down exceeds signed rate", "1 Mbps", "73786976294838207 kbps", "bandwidth.down", 0, 0},
+		{"negative", "-1 Mbps", "", "bandwidth.up", 0, 0},
+		{"malformed down", "8 Mbps", "12.5 Mbps", "bandwidth.down", 0, 0},
+		{"unit missing", "123", "", "bandwidth.up", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := clientConfig{Bandwidth: clientConfigBandwidth{Up: tc.up, Down: tc.down, DisableLossCompensation: true}}
+			before := client.BandwidthConfig{MaxTx: 123, MaxRx: 456}
+			cfg := client.Config{BandwidthConfig: before}
+			err := c.fillBandwidthConfig(&cfg)
+			if tc.badField != "" {
+				var ce configError
+				require.ErrorAs(t, err, &ce)
+				require.Equal(t, tc.badField, ce.Field)
+				require.Equal(t, before, cfg.BandwidthConfig)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, client.BandwidthConfig{MaxTx: tc.tx, MaxRx: tc.rx, DisableLossCompensation: true}, cfg.BandwidthConfig)
+		})
+	}
+}
+
+func TestClientDiagnostics(t *testing.T) {
+	require.Nil(t, clientDiagnostics.Load())
+	var cfg client.Config
+	var c clientConfig
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_ = c.fillCongestionConfig(&cfg)
+		_ = c.fillBandwidthConfig(&cfg)
+		_ = ClientDiagnostics()
+	}))
+	require.Zero(t, ClientDiagnostics())
+
+	SetClientDiagnosticsEnabled(true)
+	t.Cleanup(func() { SetClientDiagnosticsEnabled(false) })
+	c.Server = "realm://example.com/realm"
+	_, err := c.Config()
+	require.Error(t, err)
+	c.Server = "127.0.0.1:443"
+	c.Congestion.Type = "invalid"
+	_, err = c.Config()
+	require.Error(t, err)
+	c.Congestion.Type = "BBR"
+	c.Bandwidth.Up = "-1 Mbps"
+	_, err = c.Config()
+	require.Error(t, err)
+	c.Bandwidth.Up = "1 Mbps"
+	_, err = c.Config()
+	require.NoError(t, err)
+	SetClientDiagnosticsEnabled(true)
+	require.Equal(t, ClientDiagnosticSnapshot{
+		Config:     utils.OutcomeCounts{Success: 1, Failure: 3},
+		Congestion: utils.OutcomeCounts{Success: 2, Failure: 1},
+		Bandwidth:  utils.OutcomeCounts{Success: 1, Failure: 1},
+	}, ClientDiagnostics())
+
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			cc := clientConfig{Server: "127.0.0.1:443"}
+			SetClientDiagnosticsEnabled(i%2 == 0)
+			_, _ = cc.Config()
+			_ = ClientDiagnostics()
+		})
+	}
+	wg.Wait()
+	SetClientDiagnosticsEnabled(false)
+	require.Zero(t, ClientDiagnostics())
+	SetClientDiagnosticsEnabled(true)
+	require.Zero(t, ClientDiagnostics())
+}
+
+func TestClientStartupErrorRedaction(t *testing.T) {
+	raw := errors.New("hy2://private-value@example.invalid")
+	for _, err := range []error{raw, configError{Field: "server", Err: raw}} {
+		enc := zapcore.NewMapObjectEncoder()
+		clientErrorField(err).AddTo(enc)
+		require.NotEmpty(t, enc.Fields)
+		require.NotContains(t, enc.Fields["error"], "private-value")
+	}
+}
+
+func TestClientStartupFailures(t *testing.T) {
+	tunField := "tun"
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows", "android":
+		tunField = "tun.name"
+	}
+	for _, tc := range []struct {
+		name   string
+		config clientConfig
+		field  string
+	}{
+		{"missing server", clientConfig{}, "server"},
+		{"invalid TUN", clientConfig{Lazy: true, TUN: &tunConfig{}}, tunField},
+		{"mode startup", clientConfig{Lazy: true, SOCKS5: &socks5Config{}}, "listen"},
+		{"missing mode", clientConfig{Lazy: true}, ""},
+		{"mimic zero port", clientConfig{Server: "127.0.0.1:0", Mimic: mimicConfig{Enabled: true}}, "server"},
+		{"mimic port overflow", clientConfig{Server: "127.0.0.1:65536", Mimic: mimicConfig{Enabled: true}}, "server"},
+		{"mimic hopping", clientConfig{Server: "127.0.0.1:1-2", Mimic: mimicConfig{Enabled: true}}, "mimic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := runClientSession(&tc.config)
+			require.False(t, result.OK)
+			if tc.field == "" {
+				require.Equal(t, "no mode specified", result.Msg)
+				require.NoError(t, result.Err)
+				return
+			}
+			var ce configError
+			require.ErrorAs(t, result.Err, &ce)
+			require.Equal(t, tc.field, ce.Field)
+		})
+	}
+}
+
+type countedClientCloser struct {
+	calls atomic.Int32
+	err   error
+}
+
+func (c *countedClientCloser) Close() error {
+	c.calls.Add(1)
+	return c.err
+}
+
+func TestClientShutdownDuringBind(t *testing.T) {
+	var runner clientModeRunner
+	var wg sync.WaitGroup
+	var listeners [32]countedClientCloser
+	for i := range listeners {
+		wg.Go(func() {
+			err := runner.track(&listeners[i])
+			if err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+		})
+	}
+	require.NoError(t, runner.Close())
+	wg.Wait()
+	late := new(countedClientCloser)
+	require.ErrorIs(t, runner.track(late), net.ErrClosed)
+	require.NoError(t, runner.Close())
+	require.Equal(t, int32(1), late.calls.Load())
+	for i := range listeners {
+		require.Equal(t, int32(1), listeners[i].calls.Load())
+	}
+}
+
+func TestClientMimicExitBeforeModes(t *testing.T) {
+	exit := make(chan error, 1)
+	cause := errors.New("mimic exited during startup")
+	exit <- cause
+	runner := clientModeRunner{mimicExit: exit}
+	runner.Add("unexpected", func() error {
+		t.Error("started a mode after Mimic exited")
+		return nil
+	})
+	result := runner.Run()
+	require.False(t, result.OK)
+	require.ErrorIs(t, result.Err, cause)
+}
+
+func TestClientModeShutdown(t *testing.T) {
+	for _, stop := range []string{"signal", "mimic", "mode failure"} {
+		t.Run(stop, func(t *testing.T) {
+			signals := make(chan os.Signal, 1)
+			exit := make(chan error, 1)
+			runner := clientModeRunner{signals: signals, mimicExit: exit}
+			cause := errors.New("startup failed")
+			closeErr := errors.New("cleanup failed")
+			resource := &countedClientCloser{err: closeErr}
+			require.NoError(t, runner.track(resource))
+			release, stopped := make(chan struct{}), make(chan struct{})
+			runner.Add("blocking", func() error {
+				defer close(stopped)
+				switch stop {
+				case "signal":
+					signals <- os.Interrupt
+				case "mimic":
+					exit <- cause
+				}
+				<-release
+				return nil
+			})
+			if stop == "mode failure" {
+				runner.Add("bad", func() error { return cause })
+			}
+			result := runner.Run()
+			close(release)
+			<-stopped
+			require.Equal(t, stop == "signal", result.OK)
+			msg := result.Msg
+			result.close(&runner)
+			require.False(t, result.OK)
+			require.ErrorIs(t, result.Err, closeErr)
+			require.Equal(t, int32(1), resource.calls.Load())
+			if stop != "signal" {
+				require.Equal(t, msg, result.Msg)
+				require.ErrorIs(t, result.Err, cause)
+			}
+		})
+	}
 }

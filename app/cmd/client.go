@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	stdHTTP "net/http"
 	"net/netip"
@@ -19,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +41,7 @@ import (
 	"github.com/apernet/hysteria/app/v2/internal/url"
 	"github.com/apernet/hysteria/app/v2/internal/utils"
 	"github.com/apernet/hysteria/core/v2/client"
+	coreErrors "github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/extras/v2/correctnet"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/realm"
@@ -474,38 +478,105 @@ func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 	return nil
 }
 
-func (c *clientConfig) fillBandwidthConfig(hyConfig *client.Config) error {
-	// New core now allows users to omit bandwidth values and use built-in congestion control
-	var err error
-	if c.Bandwidth.Up != "" {
-		hyConfig.BandwidthConfig.MaxTx, err = utils.ConvBandwidth(c.Bandwidth.Up)
-		if err != nil {
-			return configError{Field: "bandwidth.up", Err: err}
-		}
+// ClientDiagnosticSnapshot counts completed initializations, including
+// reconnects. A failed config can stop before reaching either substep.
+type ClientDiagnosticSnapshot struct {
+	Config, Congestion, Bandwidth utils.OutcomeCounts
+}
+
+type clientOutcomes struct {
+	success, failure atomic.Uint64
+}
+
+func (o *clientOutcomes) record(err *error) {
+	if *err != nil {
+		o.failure.Add(1)
+	} else {
+		o.success.Add(1)
 	}
-	if c.Bandwidth.Down != "" {
-		hyConfig.BandwidthConfig.MaxRx, err = utils.ConvBandwidth(c.Bandwidth.Down)
-		if err != nil {
-			return configError{Field: "bandwidth.down", Err: err}
-		}
+}
+
+func (o *clientOutcomes) snapshot() utils.OutcomeCounts {
+	return utils.OutcomeCounts{Success: o.success.Load(), Failure: o.failure.Load()}
+}
+
+type clientCounters struct {
+	config, congestion, bandwidth clientOutcomes
+}
+
+var clientDiagnostics atomic.Pointer[clientCounters]
+
+// SetClientDiagnosticsEnabled opts into numeric counters. Disabling drops
+// the current counters, including any pending updates from in-flight calls.
+func SetClientDiagnosticsEnabled(enabled bool) {
+	if !enabled {
+		clientDiagnostics.Store(nil)
+	} else if clientDiagnostics.Load() == nil {
+		clientDiagnostics.CompareAndSwap(nil, new(clientCounters))
 	}
-	hyConfig.BandwidthConfig.DisableLossCompensation = c.Bandwidth.DisableLossCompensation
+}
+
+// ClientDiagnostics samples each counter independently. The default is off.
+func ClientDiagnostics() ClientDiagnosticSnapshot {
+	d := clientDiagnostics.Load()
+	if d == nil {
+		return ClientDiagnosticSnapshot{}
+	}
+	return ClientDiagnosticSnapshot{
+		Config: d.config.snapshot(), Congestion: d.congestion.snapshot(), Bandwidth: d.bandwidth.snapshot(),
+	}
+}
+
+func clientBandwidth(value string) (uint64, error) {
+	if value == "" {
+		return 0, nil
+	}
+	rate, err := utils.StringToBps(value)
+	if err != nil {
+		return 0, err
+	}
+	// Core's congestion control represents rates as signed bytes per second.
+	if rate > math.MaxInt64 {
+		return 0, strconv.ErrRange
+	}
+	return rate, nil
+}
+
+func (c *clientConfig) fillBandwidthConfig(hyConfig *client.Config) (err error) {
+	if d := clientDiagnostics.Load(); d != nil {
+		defer d.bandwidth.record(&err)
+	}
+	up, err := clientBandwidth(c.Bandwidth.Up)
+	if err != nil {
+		return configError{Field: "bandwidth.up", Err: err}
+	}
+	down, err := clientBandwidth(c.Bandwidth.Down)
+	if err != nil {
+		return configError{Field: "bandwidth.down", Err: err}
+	}
+	hyConfig.BandwidthConfig = client.BandwidthConfig{
+		MaxTx: up, MaxRx: down, DisableLossCompensation: c.Bandwidth.DisableLossCompensation,
+	}
 	return nil
 }
 
-func (c *clientConfig) fillCongestionConfig(hyConfig *client.Config) error {
+func (c *clientConfig) fillCongestionConfig(hyConfig *client.Config) (err error) {
+	if d := clientDiagnostics.Load(); d != nil {
+		defer d.congestion.record(&err)
+	}
 	normalizedType, err := normalizeCongestionType(c.Congestion.Type)
 	if err != nil {
 		return configError{Field: "congestion.type", Err: err}
 	}
-	hyConfig.CongestionConfig.Type = normalizedType
+	cfg := client.CongestionConfig{Type: normalizedType}
 	if normalizedType == congestionTypeBBR {
 		normalizedProfile, err := normalizeBBRProfile(c.Congestion.BBRProfile)
 		if err != nil {
 			return configError{Field: "congestion.bbrProfile", Err: err}
 		}
-		hyConfig.CongestionConfig.BBRProfile = normalizedProfile
+		cfg.BBRProfile = normalizedProfile
 	}
+	hyConfig.CongestionConfig = cfg
 	return nil
 }
 
@@ -619,7 +690,10 @@ func (c *clientConfig) parseURI() bool {
 }
 
 // Config validates the fields and returns a ready-to-use Hysteria client config
-func (c *clientConfig) Config() (*client.Config, error) {
+func (c *clientConfig) Config() (_ *client.Config, err error) {
+	if d := clientDiagnostics.Load(); d != nil {
+		defer d.config.record(&err)
+	}
 	if realmAddr, ok, err := c.parseRealmAddr(); ok || err != nil {
 		if err != nil {
 			return nil, configError{Field: "server", Err: err}
@@ -837,18 +911,57 @@ func runClientCmd(cmd *cobra.Command, args []string) {
 
 func runClient(v *viper.Viper) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read client config", zap.Error(err))
+		logger.Fatal("failed to read client config", clientErrorField(err))
+		return
 	}
 	var config clientConfig
 	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse client config", zap.Error(err))
+		logger.Fatal("failed to parse client config", clientErrorField(err))
+		return
 	}
 
-	if err := config.validateMimic(); err != nil {
-		logger.Fatal("failed to load client config", zap.Error(err))
+	// Fatal exits without running defers. Release all owned resources first.
+	r := runClientSession(&config)
+	if !r.OK {
+		logger.Fatal(r.Msg, clientErrorField(r.Err))
+		return
 	}
-	mimicInst := config.startMimic()
-	defer mimicInst.Close()
+	logger.Info(r.Msg)
+}
+
+// Startup errors can contain a URI, credentials, or configuration values.
+func clientErrorField(err error) zap.Field {
+	if err == nil {
+		return zap.Skip()
+	}
+	var cfg configError
+	if errors.As(err, &cfg) {
+		return zap.Error(diagnosticConfigError(cfg))
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return zap.Error(errno)
+	}
+	return zap.String("error", string(coreErrors.Classify(err).Kind))
+}
+
+func runClientSession(config *clientConfig) (result clientModeRunnerResult) {
+	signalChan := make(chan os.Signal, 1)
+	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signalChan)
+
+	var mimicExit chan error
+	if config.Mimic.Enabled {
+		config.parseURI()
+		mimicExit = make(chan error, 1)
+	}
+	mimicInst, err := config.startMimicWithExit(func(err error) { mimicExit <- err })
+	if err != nil {
+		return clientModeRunnerResult{Msg: "failed to start mimic", Err: err}
+	}
+	if mimicInst != nil {
+		defer result.close(mimicInst)
+	}
 
 	c, err := client.NewReconnectableClient(
 		config.Config,
@@ -864,38 +977,37 @@ func runClient(v *viper.Viper) {
 		}, config.Lazy,
 	)
 	if err != nil {
-		logger.Fatal("failed to initialize client", zap.Error(err))
+		return clientModeRunnerResult{Msg: "failed to initialize client", Err: err}
 	}
-	defer c.Close()
+	defer result.close(c)
 
-	uri := config.URI()
 	if showQR {
 		logger.Warn("--qr flag is deprecated and will be removed in future release, " +
 			"please use `share` subcommand to generate share URI and QR code")
-		logger.Info("use this URI to share your server", zap.String("uri", uri))
-		utils.PrintQR(uri)
+		utils.PrintQR(config.URI())
 	}
 
 	// Register modes
-	var runner clientModeRunner
+	runner := clientModeRunner{signals: signalChan, mimicExit: mimicExit}
+	defer result.close(&runner)
 	if config.SOCKS5 != nil {
 		runner.Add("SOCKS5 server", func() error {
-			return clientSOCKS5(*config.SOCKS5, c)
+			return runner.clientSOCKS5(*config.SOCKS5, c)
 		})
 	}
 	if config.HTTP != nil {
 		runner.Add("HTTP proxy server", func() error {
-			return clientHTTP(*config.HTTP, c)
+			return runner.clientHTTP(*config.HTTP, c)
 		})
 	}
 	if len(config.TCPForwarding) > 0 {
 		runner.Add("TCP forwarding", func() error {
-			return clientTCPForwarding(config.TCPForwarding, c)
+			return runner.clientTCPForwarding(config.TCPForwarding, c)
 		})
 	}
 	if len(config.UDPForwarding) > 0 {
 		runner.Add("UDP forwarding", func() error {
-			return clientUDPForwarding(config.UDPForwarding, c)
+			return runner.clientUDPForwarding(config.UDPForwarding, c)
 		})
 	}
 	if config.TCPTProxy != nil {
@@ -913,59 +1025,72 @@ func runClient(v *viper.Viper) {
 			return clientTCPRedirect(*config.TCPRedirect, c)
 		})
 	}
-	var tunServer *tun.Server
 	if config.TUN != nil {
-		tunServer, err = newTUNServer(*config.TUN, c)
+		tunServer, err := newTUNServer(*config.TUN, c)
 		if err != nil {
-			_ = c.Close()
-			logger.Fatal("failed to load client config", zap.Error(err))
+			return clientModeRunnerResult{Msg: "failed to load client config", Err: err}
 		}
 		// The TUN adds routes and rules to the system, remove them on exit
-		defer tunServer.Close()
+		defer result.close(tunServer)
 		runner.Add("TUN", func() error {
 			logger.Info("TUN listening", zap.String("interface", config.TUN.Name))
 			return tunServer.Serve()
 		})
 	}
 
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signalChan)
-
-	runnerChan := make(chan clientModeRunnerResult, 1)
-	go func() {
-		runnerChan <- runner.Run()
-	}()
-
-	select {
-	case <-signalChan:
-		logger.Info("received signal, shutting down gracefully")
-	case r := <-runnerChan:
-		if r.OK {
-			logger.Info(r.Msg)
-		} else {
-			// Close these here as Fatal will exit the program without running defer
-			if tunServer != nil {
-				_ = tunServer.Close()
-			}
-			_ = c.Close()
-			if r.Err != nil {
-				logger.Fatal(r.Msg, zap.Error(r.Err))
-			} else {
-				logger.Fatal(r.Msg)
-			}
-		}
-	}
+	return runner.Run()
 }
 
 type clientModeRunner struct {
-	ModeMap map[string]func() error
+	ModeMap   map[string]func() error
+	signals   <-chan os.Signal
+	mimicExit <-chan error
+
+	mu        sync.Mutex
+	closed    bool
+	listeners []io.Closer
 }
 
 type clientModeRunnerResult struct {
 	OK  bool
 	Msg string
 	Err error
+}
+
+func (r *clientModeRunnerResult) close(c io.Closer) {
+	if err := c.Close(); err != nil {
+		if r.OK {
+			r.OK = false
+			r.Msg = "failed to shut down client cleanly"
+		}
+		r.Err = errors.Join(r.Err, err)
+	}
+}
+
+// A mode may finish binding after a signal or another mode's startup error.
+func (r *clientModeRunner) track(l io.Closer) error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return errors.Join(net.ErrClosed, l.Close())
+	}
+	r.listeners = append(r.listeners, l)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *clientModeRunner) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	listeners := r.listeners
+	r.listeners = nil
+	r.mu.Unlock()
+
+	var errs []error
+	for _, l := range slices.Backward(listeners) {
+		errs = append(errs, l.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (r *clientModeRunner) Add(name string, f func() error) {
@@ -976,6 +1101,16 @@ func (r *clientModeRunner) Add(name string, f func() error) {
 }
 
 func (r *clientModeRunner) Run() clientModeRunnerResult {
+	// Startup may have spent time connecting. Don't start any listeners
+	// or add TUN routes after a shutdown request or an early Mimic exit.
+	signalResult := clientModeRunnerResult{OK: true, Msg: "received signal, shutting down gracefully"}
+	select {
+	case <-r.signals:
+		return signalResult
+	case err := <-r.mimicExit:
+		return clientModeRunnerResult{Msg: "mimic stopped", Err: err}
+	default:
+	}
 	if len(r.ModeMap) == 0 {
 		return clientModeRunnerResult{OK: false, Msg: "no mode specified"}
 	}
@@ -993,9 +1128,15 @@ func (r *clientModeRunner) Run() clientModeRunnerResult {
 	}
 	// Fatal if any one of the modes fails
 	for i := 0; i < len(r.ModeMap); i++ {
-		e := <-errChan
-		if e.Err != nil {
-			return clientModeRunnerResult{OK: false, Msg: "failed to run " + e.Name, Err: e.Err}
+		select {
+		case <-r.signals:
+			return signalResult
+		case err := <-r.mimicExit:
+			return clientModeRunnerResult{Msg: "mimic stopped", Err: err}
+		case e := <-errChan:
+			if e.Err != nil {
+				return clientModeRunnerResult{Msg: "failed to run " + e.Name, Err: e.Err}
+			}
 		}
 	}
 
@@ -1004,13 +1145,16 @@ func (r *clientModeRunner) Run() clientModeRunnerResult {
 	return clientModeRunnerResult{OK: true, Msg: "finished without error"}
 }
 
-func clientSOCKS5(config socks5Config, c client.Client) error {
+func (r *clientModeRunner) clientSOCKS5(config socks5Config, c client.Client) error {
 	if config.Listen == "" {
 		return configError{Field: "listen", Err: errors.New("listen address is empty")}
 	}
 	l, err := proxymux.ListenSOCKS(config.Listen)
 	if err != nil {
 		return configError{Field: "listen", Err: err}
+	}
+	if err := r.track(l); err != nil {
+		return err
 	}
 	var authFunc func(username, password string) bool
 	username, password := config.Username, config.Password
@@ -1029,13 +1173,16 @@ func clientSOCKS5(config socks5Config, c client.Client) error {
 	return s.Serve(l)
 }
 
-func clientHTTP(config httpConfig, c client.Client) error {
+func (r *clientModeRunner) clientHTTP(config httpConfig, c client.Client) error {
 	if config.Listen == "" {
 		return configError{Field: "listen", Err: errors.New("listen address is empty")}
 	}
 	l, err := proxymux.ListenHTTP(config.Listen)
 	if err != nil {
 		return configError{Field: "listen", Err: err}
+	}
+	if err := r.track(l); err != nil {
+		return err
 	}
 	var authFunc func(username, password string) bool
 	username, password := config.Username, config.Password
@@ -1057,7 +1204,10 @@ func clientHTTP(config httpConfig, c client.Client) error {
 	return h.Serve(l)
 }
 
-func clientTCPForwarding(entries []tcpForwardingEntry, c client.Client) error {
+func (r *clientModeRunner) clientTCPForwarding(entries []tcpForwardingEntry, c client.Client) error {
+	if len(entries) == 0 {
+		return configError{Field: "tcpForwarding", Err: errors.New("no forwarding rules")}
+	}
 	errChan := make(chan error, len(entries))
 	for _, e := range entries {
 		if e.Listen == "" {
@@ -1069,6 +1219,9 @@ func clientTCPForwarding(entries []tcpForwardingEntry, c client.Client) error {
 		l, err := correctnet.Listen("tcp", e.Listen)
 		if err != nil {
 			return configError{Field: "listen", Err: err}
+		}
+		if err := r.track(l); err != nil {
+			return err
 		}
 		logger.Info("TCP forwarding listening", zap.String("addr", e.Listen), zap.String("remote", e.Remote))
 		go func(remote string) {
@@ -1084,7 +1237,10 @@ func clientTCPForwarding(entries []tcpForwardingEntry, c client.Client) error {
 	return <-errChan
 }
 
-func clientUDPForwarding(entries []udpForwardingEntry, c client.Client) error {
+func (r *clientModeRunner) clientUDPForwarding(entries []udpForwardingEntry, c client.Client) error {
+	if len(entries) == 0 {
+		return configError{Field: "udpForwarding", Err: errors.New("no forwarding rules")}
+	}
 	errChan := make(chan error, len(entries))
 	for _, e := range entries {
 		if e.Listen == "" {
@@ -1096,6 +1252,9 @@ func clientUDPForwarding(entries []udpForwardingEntry, c client.Client) error {
 		l, err := correctnet.ListenPacket("udp", e.Listen)
 		if err != nil {
 			return configError{Field: "listen", Err: err}
+		}
+		if err := r.track(l); err != nil {
+			return err
 		}
 		logger.Info("UDP forwarding listening", zap.String("addr", e.Listen), zap.String("remote", e.Remote))
 		go func(remote string, timeout time.Duration) {
@@ -1502,17 +1661,25 @@ func (l *tunLogger) UDPError(addr string, err error) {
 // opens a connection needs this, not just "client": Mimic has to be attached
 // before the first packet, or the server sees plain UDP and drops it.
 func (c *clientConfig) startMimic() *mimic.Instance {
+	inst, err := c.startMimicWithExit(func(err error) { logger.Fatal("mimic stopped", clientErrorField(err)) })
+	if err != nil {
+		logger.Fatal("failed to start mimic", clientErrorField(err))
+	}
+	return inst
+}
+
+func (c *clientConfig) startMimicWithExit(onExit func(error)) (*mimic.Instance, error) {
 	if err := c.validateMimic(); err != nil {
-		logger.Fatal("failed to load client config", zap.Error(err))
+		return nil, err
 	}
 	if !c.Mimic.Enabled {
-		return nil
+		return nil, nil
 	}
 	addrs, err := c.mimicServerAddrs()
 	if err != nil {
-		logger.Fatal("failed to resolve server address for mimic", zap.Error(err))
+		return nil, configError{Field: "server", Err: err}
 	}
-	inst, err := mimic.Start(
+	return mimic.Start(
 		mimic.Config{
 			Enabled:   c.Mimic.Enabled,
 			Interface: c.Mimic.Interface,
@@ -1520,13 +1687,8 @@ func (c *clientConfig) startMimic() *mimic.Instance {
 			Path:      c.Mimic.Path,
 			ExtraArgs: c.Mimic.ExtraArgs,
 		},
-		mimic.RoleClient, addrs, logger,
-		func(err error) { logger.Fatal("mimic stopped", zap.Error(err)) },
+		mimic.RoleClient, addrs, logger, onExit,
 	)
-	if err != nil {
-		logger.Fatal("failed to start mimic", zap.Error(err))
-	}
-	return inst
 }
 
 // mimicServerAddrs resolves the server address for Mimic's filters. Mimic needs
@@ -1534,10 +1696,13 @@ func (c *clientConfig) startMimic() *mimic.Instance {
 // families, so every one of them gets a filter: the client re-resolves on each
 // reconnect and may pick a different one than it did at startup.
 func (c *clientConfig) mimicServerAddrs() ([]*net.UDPAddr, error) {
-	host, portStr, hostPort := parseServerAddrString(c.Server)
+	host, portStr, _ := parseServerAddrString(c.Server)
+	if host == "" {
+		return nil, errors.New("server address is empty")
+	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid server port %q: %w", portStr, err)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("invalid server port")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return []*net.UDPAddr{{IP: ip, Port: port}}, nil
@@ -1547,7 +1712,7 @@ func (c *clientConfig) mimicServerAddrs() ([]*net.UDPAddr, error) {
 		return nil, err
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("no addresses for %s", hostPort)
+		return nil, errors.New("no server addresses found")
 	}
 	addrs := make([]*net.UDPAddr, 0, len(ips))
 	for _, ip := range ips {
