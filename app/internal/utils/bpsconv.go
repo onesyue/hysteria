@@ -3,6 +3,7 @@ package utils
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -15,10 +16,17 @@ const (
 	Terabyte = Gigabyte * 1000
 )
 
+func rejectBandwidth(err error) (uint64, error) {
+	if d := diagnostics.Load(); d != nil {
+		d.bpsRejections.Add(1)
+	}
+	return 0, err
+}
+
 // StringToBps converts a string to a bandwidth value in bytes per second.
 // E.g. "100 Mbps", "512 kbps", "1g" are all valid.
 func StringToBps(s string) (uint64, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
 	spl := 0
 	for i, c := range s {
 		if c < '0' || c > '9' {
@@ -28,28 +36,34 @@ func StringToBps(s string) (uint64, error) {
 	}
 	if spl == 0 {
 		// No unit or no value
-		return 0, errors.New("invalid format")
+		return rejectBandwidth(errors.New("invalid format"))
 	}
 	v, err := strconv.ParseUint(s[:spl], 10, 64)
 	if err != nil {
-		return 0, err
+		return rejectBandwidth(err)
 	}
 	unit := strings.TrimSpace(s[spl:])
 
+	// Divide the scale first so an intermediate bit count cannot overflow.
+	var bytesPerUnit uint64
 	switch strings.ToLower(unit) {
 	case "b", "bps":
-		return v * Byte / 8, nil
+		return v / 8, nil
 	case "k", "kb", "kbps":
-		return v * Kilobyte / 8, nil
+		bytesPerUnit = Kilobyte / 8
 	case "m", "mb", "mbps":
-		return v * Megabyte / 8, nil
+		bytesPerUnit = Megabyte / 8
 	case "g", "gb", "gbps":
-		return v * Gigabyte / 8, nil
+		bytesPerUnit = Gigabyte / 8
 	case "t", "tb", "tbps":
-		return v * Terabyte / 8, nil
+		bytesPerUnit = Terabyte / 8
 	default:
-		return 0, errors.New("unsupported unit")
+		return rejectBandwidth(errors.New("unsupported unit"))
 	}
+	if v > math.MaxUint64/bytesPerUnit {
+		return rejectBandwidth(strconv.ErrRange)
+	}
+	return v * bytesPerUnit, nil
 }
 
 // ConvBandwidth handles both string and int types for bandwidth.
@@ -61,8 +75,11 @@ func ConvBandwidth(bw interface{}) (uint64, error) {
 	case string:
 		return StringToBps(bwT)
 	case int:
+		if bwT < 0 {
+			return rejectBandwidth(errors.New("negative bandwidth"))
+		}
 		return uint64(bwT), nil
 	default:
-		return 0, fmt.Errorf("invalid type %T for bandwidth", bwT)
+		return rejectBandwidth(fmt.Errorf("invalid type %T for bandwidth", bwT))
 	}
 }

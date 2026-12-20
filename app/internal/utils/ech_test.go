@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,6 +18,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // buildTestECHKeyPEM produces an ECH key file in the same format as
@@ -118,6 +121,138 @@ func TestLoadECHKeysErrors(t *testing.T) {
 	}
 }
 
+func TestECHKeysMalformed(t *testing.T) {
+	data, list := buildTestECHKeyPEM(t, "decoy.example.com")
+	block := findPEMBlock(data, pemBlockECHKeys)
+	priv, _, err := readU16Prefixed(block)
+	require.NoError(t, err)
+	config := list[2:]
+	pair := func(key, cfg []byte) []byte {
+		return appendECHVector(appendECHVector(nil, key), cfg)
+	}
+	wrong := bytes.Clone(priv)
+	wrong[10] ^= 1
+	for name, blob := range map[string][]byte{
+		"empty":              nil,
+		"short prefix":       {1},
+		"empty key":          pair(nil, config),
+		"wrong key":          pair(wrong, config),
+		"empty config":       pair(priv, nil),
+		"two configs in one": pair(priv, bytes.Repeat(config, 2)),
+		"truncated config":   pair(priv, config[:len(config)-1]),
+		"truncated tail":     append(bytes.Clone(block), 0),
+		"list overflow":      bytes.Repeat(block, 65535/len(config)+1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "keys.pem")
+			raw := pem.EncodeToMemory(&pem.Block{Type: pemBlockECHKeys, Bytes: blob})
+			require.NoError(t, os.WriteFile(path, raw, 0o600))
+			keys, got, err := LoadECHKeys(path)
+			require.ErrorIs(t, err, errInvalidECHKeys)
+			require.True(t, keys == nil && got == nil)
+			require.NotContains(t, err.Error(), base64.StdEncoding.EncodeToString(priv))
+		})
+	}
+}
+
+func TestECHKeysMixedKEMs(t *testing.T) {
+	data, list := buildTestECHKeyPEM(t, "decoy.example.com")
+	p256, err := ecdh.P256().GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	// Reuse the cipher suites, name, and extensions from the X25519 entry.
+	_, suffix, err := readU16Prefixed(list[2+4+3:])
+	require.NoError(t, err)
+	body := appendECHVector([]byte{1, 0, 0x10}, p256.PublicKey().Bytes())
+	config := appendECHVector([]byte{0xfe, 0x0d}, append(body, suffix...))
+	blob := appendECHVector(nil, p256.Bytes())
+	blob = appendECHVector(blob, config)
+	blob = append(blob, findPEMBlock(data, pemBlockECHKeys)...)
+	path := filepath.Join(t.TempDir(), "keys.pem")
+	raw := pem.EncodeToMemory(&pem.Block{Type: pemBlockECHKeys, Bytes: blob})
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	keys, got, err := LoadECHKeys(path)
+	require.NoError(t, err)
+	require.Len(t, keys, 2)
+	require.Equal(t, appendECHVector(nil, append(config, list[2:]...)), got)
+	assertECHHandshake(t, keys, got, true)
+}
+
+func TestECHUnknownKEM(t *testing.T) {
+	// Clients must be able to round-trip a framed entry with an unknown KEM.
+	config := []byte{0xfe, 0x0d, 0, 4, 1, 0xff, 0xff, 0}
+	list := appendECHVector(nil, config)
+	got, err := ParseECHConfigList(base64.StdEncoding.EncodeToString(list))
+	require.NoError(t, err)
+	require.Equal(t, list, got)
+	blob := appendECHVector(appendECHVector(nil, make([]byte, 32)), config)
+	_, err = parseECHKeysBlob(blob)
+	require.ErrorIs(t, err, errInvalidECHKeys)
+}
+
+func TestECHConfigListMalformed(t *testing.T) {
+	_, list := buildTestECHKeyPEM(t, "decoy.example.com")
+	for name, raw := range map[string][]byte{
+		"empty body":      {0, 4, 0xfe, 0x0d, 0, 0},
+		"missing fields":  {0, 5, 0xfe, 0x0d, 0, 1, 1},
+		"trailing data":   append(bytes.Clone(list), 1),
+		"truncated entry": list[:len(list)-1],
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseECHConfigList(base64.StdEncoding.EncodeToString(raw))
+			require.Error(t, err)
+		})
+	}
+	// Mutate inner vectors while leaving both outer lengths intact.
+	for name, offset := range map[string]int{
+		"key length": 10, "suites length": 44, "name length": 58, "extensions length": len(list) - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := bytes.Clone(list)
+			raw[offset] = 0xff
+			path := filepath.Join(t.TempDir(), "configs.pem")
+			data := pem.EncodeToMemory(&pem.Block{Type: pemBlockECHConfigs, Bytes: raw})
+			require.NoError(t, os.WriteFile(path, data, 0o600))
+			_, err := ParseECHConfigList(path)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestECHDiagnostics(t *testing.T) {
+	enableTestDiagnostics(t)
+	data, list, err := GenerateECHKeys(ECHKeyOptions{PublicName: "decoy.example.com"})
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "keys.pem")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	_, _, err = LoadECHKeys(path)
+	require.NoError(t, err)
+	got, err := ParseECHConfigList(path)
+	require.NoError(t, err)
+	require.Equal(t, list, got)
+	_, _, err = GenerateECHKeys(ECHKeyOptions{})
+	require.Error(t, err)
+	_, _, err = LoadECHKeys(path + ".missing")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = ParseECHConfigList(path + ".missing")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	both := OutcomeCounts{Success: 1, Failure: 1}
+	require.Equal(t, DiagnosticSnapshot{ECHGenerations: both, ECHKeyLoads: both, ECHConfigParses: both}, Diagnostics())
+}
+
+func TestInlinePEMErrorsRedacted(t *testing.T) {
+	const input = "-----BEGIN PRIVATE KEY-----\nSENSITIVE-MARKER\n-----END PRIVATE KEY-----"
+	certFile := filepath.Join(t.TempDir(), "cert")
+	require.NoError(t, os.WriteFile(certFile, nil, 0o600))
+	loader := &LocalCertificateLoader{CertFile: certFile, KeyFile: input}
+	_, _, loadErr := LoadECHKeys(input)
+	_, parseErr := ParseECHConfigList(input)
+	_, _, generateErr := GenerateECHKeys(ECHKeyOptions{PublicName: "decoy.example.com", AEADs: []string{input}})
+	for _, err := range []error{loader.InitializeCache(), loadErr, parseErr, generateErr} {
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "SENSITIVE-MARKER")
+	}
+}
+
 func TestParseECHConfigList(t *testing.T) {
 	_, list := buildTestECHKeyPEM(t, "decoy.example.com")
 	b64 := base64.StdEncoding.EncodeToString(list)
@@ -196,8 +331,10 @@ func assertECHHandshake(t *testing.T, keys []tls.EncryptedClientHelloKey, config
 	}
 
 	cConn, sConn := net.Pipe()
-	defer cConn.Close()
-	defer sConn.Close()
+	defer func() {
+		_ = cConn.Close()
+		_ = sConn.Close()
+	}()
 
 	errCh := make(chan error, 1)
 	go func() {
