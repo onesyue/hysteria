@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/apernet/hysteria/extras/v2/correctnet"
 )
 
@@ -31,8 +33,13 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+		host, ok := requestHostname(r)
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		if redirect {
-			location, ok := s.redirectURL(r)
+			location, ok := s.redirectURL(host, r.URL)
 			if !ok {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -41,16 +48,38 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 			http.Redirect(w, r, location, http.StatusMovedPermanently)
 			return
 		}
+		r = requestForHandler(r)
+		if r == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if s.Handler == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		counts.handled.Add(1)
 		rw := newAltSvcHijackResponseWriter(w, s.QUICPort)
 		s.Handler.ServeHTTP(rw, r)
-		rw.prepareImplicitHeader()
+		rw.finish()
 	}
 }
 
-func (s *MasqTCPServer) redirectURL(r *http.Request) (string, bool) {
-	if r.URL == nil || r.URL.Opaque != "" || s.HTTPSPort < 0 || s.HTTPSPort > 65535 {
+// The proxy may preserve the client Host. File and HTTPS redirects can
+// both copy RawQuery verbatim into Location.
+func requestHostname(r *http.Request) (string, bool) {
+	if r.URL == nil || r.URL.Opaque != "" || r.URL.User != nil || !httpguts.ValidHostHeader(r.Host) {
 		return "", false
+	}
+	if r.URL.Host != "" && !strings.EqualFold(r.URL.Host, r.Host) {
+		return "", false
+	}
+	if path := r.URL.Path; path != "" && !strings.HasPrefix(path, "/") {
+		return "", false
+	}
+	for _, c := range r.URL.RawQuery {
+		if c <= ' ' || c == 0x7f || c == '#' {
+			return "", false
+		}
 	}
 	// Require the entire Host field to parse as a single authority without userinfo.
 	u, err := url.Parse("https://" + r.Host)
@@ -70,22 +99,23 @@ func (s *MasqTCPServer) redirectURL(r *http.Request) (string, bool) {
 			return "", false
 		}
 	}
+	return host, true
+}
+
+func (s *MasqTCPServer) redirectURL(host string, u *url.URL) (string, bool) {
+	if s.HTTPSPort < 0 || s.HTTPSPort > 65535 {
+		return "", false
+	}
 	if s.HTTPSPort != 0 && s.HTTPSPort != 443 {
 		host = net.JoinHostPort(host, strconv.Itoa(s.HTTPSPort))
 	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
 
-	// RequestURI preserves escaped slashes and an empty query. RawQuery is
-	// appended verbatim, so check it before writing the Location header.
-	uri := r.URL.RequestURI()
+	// RequestURI preserves escaped slashes and an empty query.
+	uri := u.RequestURI()
 	if !strings.HasPrefix(uri, "/") {
 		return "", false
-	}
-	for _, c := range r.URL.RawQuery {
-		if c <= ' ' || c == 0x7f || c == '#' {
-			return "", false
-		}
 	}
 	return "https://" + host + uri, true
 }
@@ -116,6 +146,7 @@ func (s *MasqTCPServer) ListenAndServeHTTPS(addr string) error {
 type altSvcWriter interface {
 	http.ResponseWriter
 	prepareImplicitHeader()
+	finish()
 }
 
 // altSvcHijackResponseWriter makes sure that the Alt-Svc's port
@@ -123,31 +154,68 @@ type altSvcWriter interface {
 type altSvcHijackResponseWriter struct {
 	Port      int
 	committed bool
+	hijacked  bool
+	options   map[string]bool
 	http.ResponseWriter
 }
 
-func (w *altSvcHijackResponseWriter) setAltSvc() {
+func (w *altSvcHijackResponseWriter) prepareHeader(status int) {
 	h := w.Header()
-	// Direct map assignments can bypass Header.Set's canonicalization.
+	w.options = connectionOptions(h)
+	upgrade := h.Get("Upgrade")
+	var trailers []string
+	for key, values := range h {
+		name := http.CanonicalHeaderKey(key)
+		switch {
+		case name == "Alt-Svc" || hopHeader(name, w.options):
+			delete(h, key)
+		case name == "Trailer":
+			delete(h, key)
+			for _, line := range values {
+				for field := range strings.SplitSeq(line, ",") {
+					field = http.CanonicalHeaderKey(strings.TrimSpace(field))
+					if allowedTrailer(field, w.options) {
+						trailers = append(trailers, field)
+					}
+				}
+			}
+		}
+	}
+	if len(trailers) > 0 {
+		h.Set("Trailer", strings.Join(trailers, ", "))
+	}
+	if status == http.StatusSwitchingProtocols && w.options["Upgrade"] && upgrade != "" {
+		h.Set("Connection", "Upgrade")
+		h.Set("Upgrade", upgrade)
+	}
+	h.Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
+}
+
+func (w *altSvcHijackResponseWriter) finish() {
+	if w.hijacked {
+		return
+	}
+	w.prepareImplicitHeader()
+	// ReverseProxy can discover unannounced trailers after writing the body.
+	h := w.Header()
 	for key := range h {
-		if strings.EqualFold(key, "Alt-Svc") {
+		if name, ok := strings.CutPrefix(key, http.TrailerPrefix); ok && !allowedTrailer(http.CanonicalHeaderKey(name), w.options) {
 			delete(h, key)
 		}
 	}
-	h.Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=2592000`, w.Port))
 }
 
 // net/http commits an empty response after the handler returns.
 func (w *altSvcHijackResponseWriter) prepareImplicitHeader() {
 	if !w.committed {
-		w.setAltSvc()
+		w.prepareHeader(http.StatusOK)
 		w.committed = true
 	}
 }
 
 func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
 	if !w.committed {
-		w.setAltSvc()
+		w.prepareHeader(statusCode)
 		w.committed = statusCode >= 200 || statusCode == http.StatusSwitchingProtocols
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
@@ -172,6 +240,7 @@ func (w *altSvcHijackResponseWriterHijacker) Hijack() (net.Conn, *bufio.ReadWrit
 	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
 	if err == nil {
 		w.committed = true
+		w.hijacked = true
 	}
 	recordError(err)
 	return conn, rw, err
