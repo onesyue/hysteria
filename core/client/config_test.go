@@ -26,6 +26,7 @@ func TestNewClientInvalidConfig(t *testing.T) {
 		{"nil", nil, "Config"},
 		{"no address", &Config{}, "ServerAddr"},
 		{"typed nil address", &Config{ServerAddr: (*net.UDPAddr)(nil)}, "ServerAddr"},
+		{"malformed UDP IP", &Config{ServerAddr: &net.UDPAddr{IP: net.IP{1, 2, 3}, Port: 443}, ConnFactory: &nilPacketFactory{}}, "ServerAddr"},
 		{"typed nil factory", &Config{ServerAddr: addr, ConnFactory: (*nilPacketFactory)(nil)}, "ConnFactory"},
 		{"nil socket", &Config{ServerAddr: addr, ConnFactory: &nilPacketFactory{}}, "ConnFactory"},
 		{"typed nil socket", &Config{ServerAddr: addr, ConnFactory: &nilPacketFactory{(*net.UDPConn)(nil)}}, "ConnFactory"},
@@ -41,6 +42,32 @@ func TestNewClientInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestClientAuthHeaderValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name, auth string
+		valid      bool
+	}{
+		{"empty", "", true},
+		{"tab and unicode", "user\t密码", true},
+		{"newline", "secret\r\nother", false},
+		{"nul", "secret\x00", false},
+		{"control", "secret\x1f", false},
+		{"delete", "secret\x7f", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{ServerAddr: &net.UDPAddr{Port: 443}, ConnFactory: unusedFactory{}, Auth: tt.auth}
+			require.Equal(t, tt.valid, cfg.Snapshot().Valid)
+			if !tt.valid {
+				_, _, err := NewClient(cfg)
+				var invalid coreErrs.ConfigError
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, "Auth", invalid.Field)
+				require.NotContains(t, err.Error(), "secret")
+			}
+		})
+	}
+}
+
 func TestConfigBoundaries(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
@@ -51,9 +78,14 @@ func TestConfigBoundaries(t *testing.T) {
 		{"defaults", 0, 0, 0, 0, ""},
 		{"minimum durations", 4 * time.Second, 2 * time.Second, 64000, 0, ""},
 		{"maximum durations", 120 * time.Second, 60 * time.Second, 0, 64000, ""},
+		{"minimum nonzero bandwidth", 0, 0, 1, 1, ""},
+		{"maximum signed bandwidth", 0, 0, math.MaxInt64, math.MaxInt64, ""},
 		{"negative idle", -1, 0, 0, 0, "QUICConfig.MaxIdleTimeout"},
+		{"long idle", 120*time.Second + 1, 0, 0, 0, "QUICConfig.MaxIdleTimeout"},
 		{"short keepalive", 0, 2*time.Second - 1, 0, 0, "QUICConfig.KeepAlivePeriod"},
+		{"long keepalive", 0, 60*time.Second + 1, 0, 0, "QUICConfig.KeepAlivePeriod"},
 		{"oversized tx", 0, 0, math.MaxInt64 + 1, 0, "BandwidthConfig.MaxTx"},
+		{"rx just over maximum", 0, 0, 0, math.MaxInt64 + 1, "BandwidthConfig.MaxRx"},
 		{"oversized rx", 0, 0, 0, math.MaxUint64, "BandwidthConfig.MaxRx"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -71,6 +103,8 @@ func TestConfigBoundaries(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			require.Equal(t, tt.tx, cfg.BandwidthConfig.MaxTx)
+			require.Equal(t, tt.rx, cfg.BandwidthConfig.MaxRx)
 			if tt.idle == 0 {
 				require.Equal(t, 30*time.Second, cfg.QUICConfig.MaxIdleTimeout)
 				require.Equal(t, 10*time.Second, cfg.QUICConfig.KeepAlivePeriod)

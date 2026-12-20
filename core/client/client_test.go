@@ -2,6 +2,7 @@ package client
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"sync"
@@ -76,7 +77,7 @@ func loopbackServer(t *testing.T, cfg *server.Config) func() (*Config, error) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = socket.Close() })
 	cfg.Conn = socket
-	cfg.TLSConfig = server.TLSConfig{Certificates: []tls.Certificate{cert}}
+	cfg.TLSConfig.Certificates = []tls.Certificate{cert}
 	s, err := server.NewServer(cfg)
 	require.NoError(t, err)
 	stopped := make(chan struct{})
@@ -91,6 +92,29 @@ func loopbackServer(t *testing.T, cfg *server.Config) func() (*Config, error) {
 
 	return func() (*Config, error) {
 		return &Config{ServerAddr: socket.LocalAddr(), TLSConfig: TLSConfig{InsecureSkipVerify: true}}, nil
+	}
+}
+
+func TestNilClientCertificate(t *testing.T) {
+	cfg, err := loopbackServer(t, &server.Config{
+		Authenticator: testAuthenticator{},
+		TLSConfig:     server.TLSConfig{ClientCAs: x509.NewCertPool()},
+	})()
+	require.NoError(t, err)
+	cfg.QUICConfig.DisableChromeParrot = true
+	called := make(chan struct{})
+	cfg.TLSConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		close(called)
+		return nil, nil
+	}
+	c, info, err := NewClient(cfg)
+	require.ErrorAs(t, err, &coreErrs.ConnectError{})
+	require.Nil(t, c)
+	require.Nil(t, info)
+	select {
+	case <-called:
+	default:
+		t.Fatal("server did not request a client certificate")
 	}
 }
 
