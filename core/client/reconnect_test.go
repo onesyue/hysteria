@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"sync"
@@ -334,4 +335,66 @@ func TestCloseDuringBackoffRetry(t *testing.T) {
 			require.ErrorAs(t, <-results, &coreErrs.ClosedError{})
 		}
 	})
+}
+
+func TestReconnectPanicReleasesWaiters(t *testing.T) {
+	for _, stage := range []string{"config", "connected"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				aborted := errors.New("callback aborted")
+				release := make(chan struct{})
+				c, err := NewReconnectableClient(func() (*Config, error) {
+					<-release
+					panic(aborted)
+				}, func(Client, *HandshakeInfo, int) { panic(aborted) }, true)
+				require.NoError(t, err)
+				defer c.Close()
+				rc := c.(*reconnectableClientImpl)
+				raw := &countedClient{}
+				if stage == "connected" {
+					rc.dial = func(context.Context) (Client, *HandshakeInfo, error) {
+						<-release
+						return raw, nil, nil
+					}
+				}
+				panicked := make(chan any, 1)
+				go func() {
+					defer func() { panicked <- recover() }()
+					_, _ = c.TCP("test:80")
+				}()
+				synctest.Wait()
+				waiter := make(chan error, 1)
+				go func() {
+					_, err := c.UDP()
+					waiter <- err
+				}()
+				synctest.Wait()
+				close(release)
+				require.Same(t, aborted, <-panicked)
+				synctest.Wait()
+				require.Len(t, waiter, 1)
+				require.ErrorAs(t, <-waiter, &coreErrs.ClosedError{})
+				if stage == "connected" {
+					require.Equal(t, 1, raw.closes)
+				}
+				retry := errors.New("new attempt")
+				rc.dial = func(context.Context) (Client, *HandshakeInfo, error) { return nil, nil, retry }
+				_, err = c.UDP()
+				require.ErrorIs(t, err, retry)
+			})
+		})
+	}
+}
+
+func TestLateOpenFailureAfterClose(t *testing.T) {
+	c, err := NewReconnectableClient(unusedConfig, nil, true)
+	require.NoError(t, err)
+	rc := c.(*reconnectableClientImpl)
+	rc.client = &countedClient{}
+	_, err = rc.clientDo(func(Client) (any, error) {
+		require.NoError(t, c.Close())
+		return nil, io.EOF
+	})
+	require.ErrorAs(t, err, &coreErrs.ClosedError{})
+	require.ErrorIs(t, err, io.EOF)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/core/v2/server"
@@ -55,13 +56,18 @@ func TestCloseDuringPacketFactory(t *testing.T) {
 	require.Equal(t, 1, p.closes)
 }
 
-type testAuthenticator struct{}
+type testAuthenticator struct{ reject bool }
 
-func (testAuthenticator) Authenticate(net.Addr, string, uint64) (bool, string) {
-	return true, "test"
+func (a testAuthenticator) Authenticate(net.Addr, string, uint64) (bool, string) {
+	return !a.reject, "test"
 }
 
 func loopbackConfig(t *testing.T) func() (*Config, error) {
+	t.Helper()
+	return loopbackServer(t, &server.Config{Authenticator: testAuthenticator{}})
+}
+
+func loopbackServer(t *testing.T, cfg *server.Config) func() (*Config, error) {
 	t.Helper()
 	const fixtures = "../internal/integration_tests/"
 	cert, err := tls.LoadX509KeyPair(fixtures+"test.crt", fixtures+"test.key")
@@ -69,11 +75,9 @@ func loopbackConfig(t *testing.T) func() (*Config, error) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = socket.Close() })
-	s, err := server.NewServer(&server.Config{
-		Conn:          socket,
-		TLSConfig:     server.TLSConfig{Certificates: []tls.Certificate{cert}},
-		Authenticator: testAuthenticator{},
-	})
+	cfg.Conn = socket
+	cfg.TLSConfig = server.TLSConfig{Certificates: []tls.Certificate{cert}}
+	s, err := server.NewServer(cfg)
 	require.NoError(t, err)
 	stopped := make(chan struct{})
 	t.Cleanup(func() {
@@ -88,6 +92,16 @@ func loopbackConfig(t *testing.T) func() (*Config, error) {
 	return func() (*Config, error) {
 		return &Config{ServerAddr: socket.LocalAddr(), TLSConfig: TLSConfig{InsecureSkipVerify: true}}, nil
 	}
+}
+
+func TestAuthRejectionReleasesRequest(t *testing.T) {
+	before := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, before) })
+	cfg, err := loopbackServer(t, &server.Config{Authenticator: testAuthenticator{reject: true}})()
+	require.NoError(t, err)
+	c, _, err := NewClient(cfg)
+	require.ErrorAs(t, err, &coreErrs.AuthError{})
+	require.Nil(t, c)
 }
 
 func TestClientStatsAndClose(t *testing.T) {
