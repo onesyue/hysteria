@@ -198,6 +198,12 @@ func (d *directOutbound) resolve(reqAddr *AddrEx) {
 }
 
 func (d *directOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	if d == nil {
+		return nil, errMissingOutbound
+	}
+	if reqAddr == nil {
+		return nil, errMissingAddress
+	}
 	if reqAddr.ResolveInfo == nil {
 		// AddrEx.ResolveInfo is nil (no resolver in the pipeline),
 		// we need to resolve the address ourselves.
@@ -249,11 +255,14 @@ func (d *directOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 }
 
 func (d *directOutbound) dialTCP(ip net.IP, port uint16) (net.Conn, error) {
+	network, dial := "tcp6", d.DialFunc6
 	if ip.To4() != nil {
-		return d.DialFunc4("tcp4", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
-	} else {
-		return d.DialFunc6("tcp6", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+		network, dial = "tcp4", d.DialFunc4
 	}
+	if dial == nil {
+		return nil, errMissingDialer
+	}
+	return dial(network, net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
 }
 
 type dialResult struct {
@@ -333,6 +342,9 @@ func (u *directOutboundUDPConn) ReadFrom(b []byte) (int, *AddrEx, error) {
 }
 
 func (u *directOutboundUDPConn) WriteTo(b []byte, addr *AddrEx) (int, error) {
+	if addr == nil {
+		return 0, errMissingAddress
+	}
 	// Only IP literals are cached, host names are resolved every time
 	isLiteral := false
 	if addr.ResolveInfo == nil {
@@ -435,6 +447,9 @@ func (d *directOutbound) CheckUDP(reqAddr *AddrEx) error {
 }
 
 func (d *directOutbound) UDP(reqAddr *AddrEx) (UDPConn, error) {
+	if d == nil {
+		return nil, errMissingOutbound
+	}
 	if d.BindIP4 == nil && d.BindIP6 == nil {
 		// No bind address specified, use default dual stack implementation
 		c, err := net.ListenUDP("udp", nil)
@@ -457,6 +472,9 @@ func (d *directOutbound) UDP(reqAddr *AddrEx) (UDPConn, error) {
 		// Bind address specified,
 		// need to check what kind of address is in reqAddr
 		// to determine which address family to bind to
+		if reqAddr == nil {
+			return nil, errMissingAddress
+		}
 		if reqAddr.ResolveInfo == nil {
 			d.resolve(reqAddr)
 		}
