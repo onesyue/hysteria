@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -85,6 +86,26 @@ func NewServer(config *Config) (Server, error) {
 		preAuth.diagnostics = config.Diagnostics
 	}
 	preAuth.wrapQUICConfig(quicConfig)
+	s := &serverImpl{
+		config:    config,
+		conns:     make(map[*quic.Conn]*h3sHandler),
+		closeDone: make(chan struct{}),
+		preAuth:   preAuth,
+	}
+	// QUIC cancels the connection context only after the close callback.
+	// Invalidate pending auth first, even if the embedder delays that callback.
+	// Never wait for authMutex here: registration may itself close the connection.
+	nextClosed := quicConfig.NotifyConnectionClosed
+	quicConfig.NotifyConnectionClosed = func(conn *quic.Conn) {
+		s.mutex.Lock()
+		if h := s.conns[conn]; h != nil {
+			h.closed.Store(true)
+		}
+		s.mutex.Unlock()
+		if nextClosed != nil {
+			nextClosed(conn)
+		}
+	}
 	tr := &quic.Transport{
 		Conn:       config.Conn,
 		DisableGSO: config.QUICConfig.DisableGSO,
@@ -111,14 +132,9 @@ func NewServer(config *Config) (Server, error) {
 		}
 		return nil, err
 	}
-	return &serverImpl{
-		config:    config,
-		tr:        tr,
-		listener:  listener,
-		conns:     make(map[*quic.Conn]struct{}),
-		closeDone: make(chan struct{}),
-		preAuth:   preAuth,
-	}, nil
+	s.tr = tr
+	s.listener = listener
+	return s, nil
 }
 
 type serverImpl struct {
@@ -128,7 +144,7 @@ type serverImpl struct {
 
 	mutex     sync.Mutex
 	closing   bool
-	conns     map[*quic.Conn]struct{}
+	conns     map[*quic.Conn]*h3sHandler
 	serveWG   sync.WaitGroup
 	handlerWG sync.WaitGroup
 
@@ -164,10 +180,11 @@ func (s *serverImpl) Serve() error {
 			_ = conn.CloseWithError(closeErrCodeOK, "")
 			continue
 		}
-		s.conns[conn] = struct{}{}
+		handler := newH3sHandler(s.config, conn)
+		s.conns[conn] = handler
 		s.handlerWG.Add(1)
 		s.mutex.Unlock()
-		go s.serveClient(newH3sHandler(s.config, conn))
+		go s.serveClient(handler)
 	}
 }
 
@@ -187,7 +204,8 @@ func (s *serverImpl) Close() error {
 
 		s.mutex.Lock()
 		conns := make([]*quic.Conn, 0, len(s.conns))
-		for conn := range s.conns {
+		for conn, handler := range s.conns {
+			handler.closed.Store(true)
 			conns = append(conns, conn)
 		}
 		s.mutex.Unlock()
@@ -268,6 +286,7 @@ type h3sHandler struct {
 	conn   *quic.Conn
 
 	authenticated bool
+	closed        atomic.Bool
 	authDeadline  time.Time
 	authTimer     *time.Timer
 	authMutex     sync.Mutex
@@ -303,9 +322,10 @@ func (h *h3sHandler) stopAuthTimer() bool {
 	return true
 }
 
-func (h *h3sHandler) authTimedOut() bool {
+func (h *h3sHandler) authAborted() bool {
 	// The deadline may have passed before the timer callback is scheduled.
-	return h.authTimer != nil && !time.Now().Before(h.authDeadline)
+	return h.closed.Load() || h.conn.Context().Err() != nil ||
+		(h.authTimer != nil && !time.Now().Before(h.authDeadline))
 }
 
 func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
@@ -319,7 +339,7 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 		h.backgroundWG.Add(1)
 		h.authTimer = time.AfterFunc(time.Until(h.authDeadline), func() {
 			defer h.backgroundWG.Done()
-			if conn.Context().Err() == nil {
+			if !h.closed.Load() && conn.Context().Err() == nil {
 				if d := config.Diagnostics; d != nil {
 					d.authTimeouts.Add(1)
 				}
@@ -334,8 +354,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
 		h.authMutex.Lock()
 		defer h.authMutex.Unlock()
-		if h.authTimedOut() {
-			// AuthTimeout already closed this connection (yue fork).
+		if h.authAborted() {
 			h.masqHandler(w, r)
 			return
 		}
@@ -352,9 +371,10 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		authReq := protocol.AuthRequestFromHeader(r.Header)
 		actualTx := authReq.Rx
 		ok, id := h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
-		if h.authTimedOut() {
+		if h.authAborted() {
 			return
 		}
+		authOK := ok
 		var untrack func()
 		if tracker, tracking := h.config.TrafficLogger.(ConnectionTracker); ok && tracking {
 			// Authorization can change between Authenticate and registration.
@@ -362,7 +382,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 			})
 		}
-		if h.authTimedOut() || (ok && !h.stopAuthTimer()) {
+		if h.authAborted() || (ok && !h.stopAuthTimer()) {
 			if untrack != nil {
 				untrack()
 			}
@@ -442,7 +462,11 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				untrack()
 			}
 			if d := h.config.Diagnostics; d != nil {
-				d.authRejections.Add(1)
+				if authOK {
+					d.connectionTrackerRejections.Add(1)
+				} else {
+					d.authenticatorRejections.Add(1)
+				}
 			}
 			h.masqHandler(w, r)
 		}
