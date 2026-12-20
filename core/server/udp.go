@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"math/rand/v2"
 	"net"
@@ -18,7 +19,11 @@ import (
 const (
 	idleCleanupInterval = 1 * time.Second
 	maxSessionACLCache  = 256
+	maxHookPackets      = 8 // Matches the built-in QUIC sniffer's window.
+	maxHookBytes        = 64 << 10
 )
+
+var errUDPHookLimit = errors.New("UDP hook packet buffer limit reached")
 
 type udpIO interface {
 	ReceiveMessage() (*protocol.UDPMessage, error)
@@ -117,23 +122,35 @@ func (e *udpSessionEntry) touch() bool {
 // Until the connection is established, messages are held back instead, and are
 // written together once the hook is done with them.
 func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
-	if !e.touch() {
+	if e.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	// The first fragment reserves a slot. Only a complete datagram can
+	// refresh it, so repeated or constantly replaced partial packets expire.
 	dfMsg := e.D.Feed(msg)
 	if dfMsg == nil {
 		return 0, nil
+	}
+	if !e.touch() {
+		return 0, net.ErrClosed
 	}
 	if e.conn != nil {
 		return e.write(dfMsg)
 	}
 
-	e.held = append(e.held, dfMsg)
-	packets := make([][]byte, len(e.held))
-	for i, m := range e.held {
+	held := append(e.held, dfMsg)
+	e.held = nil
+	packets := make([][]byte, len(held))
+	size := 0
+	for i, m := range held {
+		size += len(m.Data)
 		packets[i] = m.Data
 	}
-	firstAddr := e.held[0].Addr
+	if size > maxHookBytes {
+		e.CloseWithErr(errUDPHookLimit)
+		return 0, errUDPHookLimit
+	}
+	firstAddr := held[0].Addr
 	addr := firstAddr
 	done, err := e.IO.Hook(packets, &addr)
 	if err != nil {
@@ -141,6 +158,15 @@ func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
 		return 0, err
 	}
 	if !done {
+		if len(held) >= maxHookPackets || size >= maxHookBytes {
+			e.CloseWithErr(errUDPHookLimit)
+			return 0, errUDPHookLimit
+		}
+		// Retain only the payload, not the receive buffer backing it.
+		saved := *dfMsg
+		saved.Data = bytes.Clone(dfMsg.Data)
+		held[len(held)-1] = &saved
+		e.held = held
 		return 0, nil
 	}
 	if err := e.initConn(firstAddr, addr); err != nil {
@@ -149,8 +175,6 @@ func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
 	if e.OverrideAddr == "" {
 		e.aclCache = map[string]error{firstAddr: nil}
 	}
-	held := e.held
-	e.held = nil
 	total := 0
 	for _, m := range held {
 		n, err := e.write(m)
@@ -461,6 +485,9 @@ func (m *udpSessionManager) recordLimitDrop() {
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
+	if !frag.ValidMessage(msg) {
+		return
+	}
 	m.mutex.Lock()
 	entry := m.m[msg.SessionID]
 
@@ -475,9 +502,10 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			m.recordLimitDrop()
 			return
 		}
+		id := msg.SessionID
 		dialFunc := func(addr string) (UDPConn, error) {
 			// Log the event
-			m.eventLogger.New(msg.SessionID, addr)
+			m.eventLogger.New(id, addr)
 			// Dial target
 			return m.io.UDP(addr)
 		}
@@ -497,10 +525,10 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			m.eventLogger.Close(entry.ID, err)
 		}
 
-		entry = newUDPSessionEntry(msg.SessionID, m.io, dialFunc, exitFunc, &m.workers)
+		entry = newUDPSessionEntry(id, m.io, dialFunc, exitFunc, &m.workers)
 
 		// Insert the session into the map
-		m.m[msg.SessionID] = entry
+		m.m[id] = entry
 		if d := m.diagnostics; d != nil {
 			d.udpSessionsOpened.Add(1)
 		}

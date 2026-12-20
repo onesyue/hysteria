@@ -261,8 +261,9 @@ type CongestionConfig struct {
 // Return a non-nil error to abort the connection.
 // For UDP, the first packets of a session are held back until the hook is done with them:
 // UDP is called with all the packets held so far each time a new one arrives, and returns
-// false to wait for the next one. The hook must give up eventually, as held packets are only
-// sent (as-is, to the possibly modified reqAddr) once it returns true.
+// false to wait for the next one. The server closes the session if the hook needs
+// more than 8 packets or 64 KiB of payload. Returning true at either limit sends
+// the held packets as-is to the possibly modified reqAddr.
 type RequestHook interface {
 	Check(isUDP bool, reqAddr string) bool
 	TCP(stream HyStream, reqAddr *string) ([]byte, error)

@@ -150,7 +150,7 @@ func TestUDPConcurrentIOAndCleanup(t *testing.T) {
 		})
 		for j := range 2 {
 			m.feed(&protocol.UDPMessage{
-				SessionID: u.ID, PacketID: uint16(i + 1), FragID: uint8(j), FragCount: 2, Data: []byte{byte(j + 1)},
+				SessionID: u.ID, PacketID: uint16(i + 1), FragID: uint8(j), FragCount: 2, Addr: "test", Data: []byte{byte(j + 1)},
 			})
 		}
 	}
@@ -159,7 +159,7 @@ func TestUDPConcurrentIOAndCleanup(t *testing.T) {
 	for range 16 {
 		wg.Go(func() { _ = c.Close() })
 		wg.Go(func() { m.shutdown(CloseClient) })
-		wg.Go(func() { m.feed(&protocol.UDPMessage{SessionID: u.ID, FragCount: 1, Data: []byte{1}}) })
+		wg.Go(func() { m.feed(&protocol.UDPMessage{SessionID: u.ID, FragCount: 1, Addr: "test", Data: []byte{1}}) })
 		wg.Go(func() { _, _ = m.NewUDP() })
 		wg.Go(func() { _ = c.Send([]byte{1}, "example:53") })
 	}
@@ -208,7 +208,7 @@ func TestUDPCloseReleasesQueuedPackets(t *testing.T) {
 	require.NoError(t, err)
 	u := c.(*udpConn)
 	for range udpMessageChanSize {
-		m.feed(&protocol.UDPMessage{SessionID: u.ID, FragCount: 1, Data: []byte{1}})
+		m.feed(&protocol.UDPMessage{SessionID: u.ID, FragCount: 1, Addr: "test", Data: []byte{1}})
 	}
 	require.NoError(t, c.Close())
 	require.NoError(t, c.Close())
@@ -231,4 +231,21 @@ func TestUDPSessionIDWrap(t *testing.T) {
 	require.Equal(t, 3, m.Count())
 	require.NoError(t, first.Close())
 	require.Equal(t, 2, m.Count())
+}
+
+func TestUDPInvalidFragmentsDoNotFillQueue(t *testing.T) {
+	m := &udpSessionManager{io: &udpIOImpl{}, m: make(map[uint32]*udpConn)}
+	defer m.shutdown(CloseClient)
+	c, err := m.NewUDP()
+	require.NoError(t, err)
+	u := c.(*udpConn)
+	msg := &protocol.UDPMessage{SessionID: u.ID, Addr: "test", FragCount: 2, FragID: 2, Data: []byte{1}}
+	for range udpMessageChanSize {
+		m.feed(msg)
+	}
+	valid := &protocol.UDPMessage{SessionID: u.ID, Addr: "test", FragCount: 1, FragID: 2, Data: []byte{2}}
+	m.feed(valid)
+	queue := u.session.Load().receiveCh
+	require.Len(t, queue, 1)
+	require.Same(t, valid, <-queue)
 }

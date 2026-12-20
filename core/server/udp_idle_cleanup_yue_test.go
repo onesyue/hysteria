@@ -101,6 +101,7 @@ func (e *idleCloseCallback) Close(id uint32, err error) {
 func TestUDPIdleScanReusesSlotAndPreservesRefresh(t *testing.T) {
 	events := &idleCloseCallback{}
 	sm := newUDPSessionManager(&idleTestIO{}, events, time.Minute, 2)
+	defer sm.workers.Wait()
 	defer sm.cleanup(false)
 	fragment := func(id uint32) *protocol.UDPMessage {
 		msg := udpMsg(id)
@@ -117,7 +118,9 @@ func TestUDPIdleScanReusesSlotAndPreservesRefresh(t *testing.T) {
 			t.Error("closed session still occupies a slot during notification")
 		}
 		sm.feed(fragment(id))
-		sm.feed(fragment(3 - id))
+		last := fragment(3 - id)
+		last.FragID = 1
+		sm.feed(last)
 	}
 	sm.cleanup(true)
 	if sm.Count() != 2 || events.closedCount() != 1 || sm.canAdmit(3) {

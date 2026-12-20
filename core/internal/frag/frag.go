@@ -11,7 +11,7 @@ import (
 )
 
 func FragUDPMessage(m *protocol.UDPMessage, maxSize int) []protocol.UDPMessage {
-	if m == nil || maxSize < m.HeaderSize() {
+	if m == nil || len(m.Data) > maxReassembledSize || maxSize < m.HeaderSize() {
 		return nil
 	}
 	fullPayload := m.Data
@@ -50,6 +50,18 @@ func FragUDPMessage(m *protocol.UDPMessage, maxSize int) []protocol.UDPMessage {
 // A single reassembled datagram must fit the UDP length field. Do not
 // apply the smaller local serialization buffer size to inbound datagrams.
 const maxReassembledSize = math.MaxUint16
+
+// ValidMessage checks a decoded datagram before it can reserve a session or
+// queue slot. Every missing fragment must contribute at least one byte.
+func ValidMessage(m *protocol.UDPMessage) bool {
+	return validHeader(m) && len(m.Data) <= maxReassembledSize-(int(m.FragCount)-1)
+}
+
+func validHeader(m *protocol.UDPMessage) bool {
+	// The protocol ignores both IDs on an unfragmented packet.
+	return m != nil && (m.FragCount == 1 || m.FragID < m.FragCount) &&
+		len(m.Addr) > 0 && len(m.Addr) <= protocol.MaxMessageLength && len(m.Data) > 0
+}
 
 // Defragger tracks one fragmented packet at a time. The zero value is ready
 // to use and has neither diagnostics nor an expiration policy.
@@ -106,10 +118,11 @@ func (d *Defragger) Snapshot() Snapshot {
 
 func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
 	diag := d.diagnostics
+	valid := ValidMessage(m)
 	var now time.Time
 	if diag != nil && diag.timeout > 0 {
 		now = diag.now()
-	} else if m != nil && m.FragCount == 1 {
+	} else if valid && m.FragCount == 1 {
 		return m
 	}
 
@@ -121,18 +134,23 @@ func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
 		diag.stats.Timeouts++
 		*p = assembly{}
 	}
-	if m != nil && m.FragCount == 1 {
-		return m
-	}
-	if m == nil || m.FragID >= m.FragCount || len(m.Data) == 0 || len(m.Addr) > protocol.MaxMessageLength {
+	if !valid {
 		if diag != nil {
-			diag.stats.Invalid++
+			if validHeader(m) {
+				diag.stats.Oversize++
+			} else {
+				diag.stats.Invalid++
+			}
 		}
 		return nil
 	}
-	if len(m.Data) > maxReassembledSize {
+	if m.FragCount == 1 {
+		return m
+	}
+	if p.parts != nil && m.PacketID == p.packetID && m.FragCount != p.fragCount {
+		// A conflicting count must not replace an in-flight packet.
 		if diag != nil {
-			diag.stats.Oversize++
+			diag.stats.Invalid++
 		}
 		return nil
 	}
@@ -161,7 +179,8 @@ func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
 		}
 		return nil
 	}
-	if len(m.Data) > maxReassembledSize-p.size {
+	missing := len(p.parts) - p.count - 1
+	if len(m.Data) > maxReassembledSize-p.size-missing {
 		if diag != nil {
 			diag.stats.Oversize++
 		}
