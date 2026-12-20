@@ -26,8 +26,11 @@ func TestDiagACL(t *testing.T) {
 		{"translated file", serverConfigACL{RulesFile: file}, aclDiagnostics{Status: diagOK, Rules: 3, Compiled: 3}},
 		{"conflicting sources", serverConfigACL{RulesFile: file, Inline: []string{"direct(all)"}}, aclDiagnostics{Status: diagInvalid}},
 		{"parse error", serverConfigACL{Inline: []string{"malformed"}}, aclDiagnostics{Status: diagInvalid}},
-		{"geo offline", serverConfigACL{Inline: []string{"reject(geoip:xx)", "direct(geosite:test)"}},
-			aclDiagnostics{Status: diagNeedsGeo, Rules: 2, NeedsGeo: 2}},
+		{
+			"geo offline",
+			serverConfigACL{Inline: []string{"reject(geoip:xx)", "direct(geosite:test)"}},
+			aclDiagnostics{Status: diagNeedsGeo, Rules: 2, NeedsGeo: 2},
+		},
 		{"mixed", serverConfigACL{Rules: []serverConfigACLRule{
 			{Outbound: "PRIVATE", Match: `auth.id == "synthetic"`},
 			{Outbound: "unknown"},
