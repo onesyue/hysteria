@@ -1,11 +1,16 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -35,38 +40,86 @@ func init() {
 }
 
 func initShareFlags() {
+	shareCmd.Flags().Bool("summary-json", false, "Print a redacted JSON summary instead of the URI or QR code")
 	shareCmd.Flags().BoolVar(&noText, "notext", false, "do not show URI as text")
 	shareCmd.Flags().BoolVar(&withQR, "qr", false, "show URI as QR code")
 }
 
 func runShareCmd(cmd *cobra.Command, args []string) {
-	runShare(defaultViper)
-}
-
-func runShare(v *viper.Viper) {
-	u, err := buildShareURI(readDiagnosticConfig(v))
+	config, err := readDiagnosticConfig(defaultViper)
+	if summary, _ := cmd.Flags().GetBool("summary-json"); summary {
+		var stats shareURISummary
+		if err == nil {
+			// Inspect an input URI as supplied, without DNS, ECH file access or
+			// re-encoding that might discard malformed or duplicate fields.
+			raw := config.Server
+			if !strings.Contains(raw, "://") {
+				raw, err = buildShareURI(config)
+			}
+			if err == nil {
+				stats, err = summarizeShareURI(raw)
+			}
+		}
+		finishDiagnostic(cmd, stats, err)
+		return
+	}
+	if err != nil {
+		logger.Fatal(err.Error())
+	}
+	u, err := buildShareURI(config)
 	if err != nil {
 		logger.Fatal("生成分享链接失败", zap.Error(err))
 	}
-
 	if !noText {
-		fmt.Println(u)
+		fmt.Fprintln(cmd.OutOrStdout(), u)
 	}
 	if withQR {
 		utils.PrintQR(u)
 	}
 }
 
+// The error text may contain credentials or peer-controlled data. Only a
+// fixed status and the command's value-free summary belong in JSON.
+func writeDiagnosticJSON(w io.Writer, stats any, err error) error {
+	status := "ok"
+	switch {
+	case errors.Is(err, context.Canceled):
+		status = "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		status = "timeout"
+	case err != nil:
+		status = "error"
+	}
+	return json.NewEncoder(w).Encode(struct {
+		Status string `json:"status"`
+		Stats  any    `json:"stats"`
+	}{status, stats})
+}
+
+// Callers supply only fixed messages or sanitized configuration errors.
+func finishDiagnostic(cmd *cobra.Command, stats any, err error, fields ...zap.Field) {
+	if summary, _ := cmd.Flags().GetBool("summary-json"); summary {
+		if writeDiagnosticJSON(cmd.OutOrStdout(), stats, err) != nil {
+			logger.Fatal("failed to write diagnostic summary")
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		logger.Info("received signal, shutting down gracefully")
+	} else if err != nil {
+		logger.Fatal(err.Error(), fields...)
+	}
+}
+
 // Parser errors may quote the configuration, including authentication values.
-func readDiagnosticConfig(v *viper.Viper) clientConfig {
+func readDiagnosticConfig(v *viper.Viper) (clientConfig, error) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("读取客户端配置失败")
+		return clientConfig{}, errors.New("读取客户端配置失败")
 	}
 	var config clientConfig
 	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("解析客户端配置失败")
+		return clientConfig{}, errors.New("解析客户端配置失败")
 	}
-	return config
+	return config, nil
 }
 
 // Keep the field name supplied by Config, never the underlying error or its values.
@@ -109,29 +162,37 @@ func buildShareURI(config clientConfig) (string, error) {
 
 // shareURISummary deliberately retains no input values beyond the allowed scheme.
 type shareURISummary struct {
-	RedactedURI string
-	HasAuth     bool
-	HasPort     bool
-	PortHopping bool
-	IPv6        bool
-	HasObfs     bool
-	HasSNI      bool
-	Insecure    bool
-	HasPin      bool
-	HasECH      bool
+	RedactedURI string `json:"redacted_uri"`
+	HasAuth     bool   `json:"has_auth"`
+	HasPort     bool   `json:"has_port"`
+	PortHopping bool   `json:"port_hopping"`
+	IPv6        bool   `json:"ipv6"`
+	HasObfs     bool   `json:"has_obfs"`
+	HasSNI      bool   `json:"has_sni"`
+	Insecure    bool   `json:"insecure"`
+	HasPin      bool   `json:"has_pin"`
+	HasECH      bool   `json:"has_ech"`
 }
 
 // summarizeShareURI checks syntax without resolving names or loading client config.
 // Neither parser errors nor URL.Redacted are safe here: both can contain secrets.
 func summarizeShareURI(raw string) (shareURISummary, error) {
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "hysteria2" && u.Scheme != "hy2") {
+	if err != nil || !utf8.ValidString(raw) || (u.Scheme != "hysteria2" && u.Scheme != "hy2") {
 		return shareURISummary{}, errors.New("分享链接格式或协议无效")
 	}
 	if path := u.EscapedPath(); path != "" && path != "/" {
 		return shareURISummary{}, errors.New("分享链接路径无效")
 	}
+	if u.User != nil && u.User.Username() == "" {
+		if _, hasPassword := u.User.Password(); !hasPassword {
+			return shareURISummary{}, errors.New("分享链接中的认证信息为空")
+		}
+	}
 	host, port := u.Hostname(), u.Port()
+	if !utf8.ValidString(host) || strings.IndexFunc(host, unicode.IsSpace) >= 0 || strings.IndexFunc(host, unicode.IsControl) >= 0 {
+		return shareURISummary{}, errors.New("分享链接中的服务器地址无效")
+	}
 	ipv6 := strings.HasPrefix(u.Host, "[")
 	if ipv6 {
 		addr, err := netip.ParseAddr(host)
@@ -150,6 +211,13 @@ func summarizeShareURI(raw string) (shareURISummary, error) {
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return shareURISummary{}, errors.New("分享链接中的查询参数无效")
+	}
+	// parseURI uses only the first value. Reject ambiguous settings before
+	// they can be silently dropped, while allowing repeated extension keys.
+	for _, key := range []string{"obfs", "obfs-password", "sni", "insecure", "pinSHA256", "ech"} {
+		if len(q[key]) > 1 {
+			return shareURISummary{}, errors.New("分享链接中的查询参数重复")
+		}
 	}
 	var insecure bool
 	if q.Has("insecure") {

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -76,6 +77,14 @@ func TestShareRejectsMalformedURI(t *testing.T) {
 		{"empty port", "hy2://private@127.0.0.1:/"},
 		{"zero port", "hy2://private@127.0.0.1:0/"},
 		{"port overflow", "hy2://private@127.0.0.1:65536/"},
+		{"empty auth", "hy2://@127.0.0.1/"},
+		{"duplicate security option", "hy2://private@127.0.0.1/?insecure=1&%69nsecure=0"},
+		{"duplicate server name", "hy2://private@127.0.0.1/?sni=a&sni=b"},
+		{"unicode space", "hy2://private@bad\u00a0host/"},
+		{"invalid host encoding", "hy2://private@%ff/"},
+		{"zero in range", "hy2://private@127.0.0.1:65535-0/"},
+		{"zero in list", "hy2://private@127.0.0.1:443,0/"},
+		{"overflow in range", "hy2://private@127.0.0.1:65535-65536/"},
 		{"bad range", "hy2://private@127.0.0.1:443,80-/"},
 		{"path", "hy2://private@127.0.0.1/unexpected"},
 	} {
@@ -133,6 +142,33 @@ func TestShareSpecialCharacters(t *testing.T) {
 			again, err := buildShareURI(clientConfig{Server: uri})
 			if err != nil || again != uri {
 				t.Error("重新分享链接时发生重复转义")
+			}
+		})
+	}
+}
+
+func TestShareSummaryJSON(t *testing.T) {
+	t.Parallel()
+	stats, err := summarizeShareURI("hy2://private@private.invalid:1-65535/?sni=private&ext=a&ext=b#private")
+	if err != nil || !stats.PortHopping || !stats.HasSNI {
+		t.Fatal("valid port range or extension rejected")
+	}
+	for _, tt := range []struct {
+		name   string
+		err    error
+		status string
+	}{
+		{"success", nil, "ok"},
+		{"failure", errors.New("private"), "error"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := writeDiagnosticJSON(&buf, stats, tt.err); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(buf.String(), "private") || !strings.Contains(buf.String(), `"status":"`+tt.status+`"`) ||
+				!strings.Contains(buf.String(), `"redacted_uri":"hy2://***@***/"`) {
+				t.Fatal("summary exposed an input or omitted the redacted URI or status")
 			}
 		})
 	}
