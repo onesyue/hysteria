@@ -123,7 +123,7 @@ func TestStreamIDOutsideStatsLock(t *testing.T) {
 func TestInvalidStreams(t *testing.T) {
 	type unhashable struct {
 		syntheticStream
-		data []byte
+		_ []byte
 	}
 	s := NewTrafficStatsServer("")
 	for _, stream := range []server.HyStream{nil, (*checkingStream)(nil), unhashable{}} {

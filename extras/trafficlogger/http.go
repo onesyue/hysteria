@@ -102,7 +102,7 @@ type tracedStream struct {
 
 func validStreamKey(stream server.HyStream) bool {
 	v := reflect.ValueOf(stream)
-	return v.IsValid() && v.Comparable() && !(v.Kind() == reflect.Pointer && v.IsNil())
+	return v.IsValid() && v.Comparable() && (v.Kind() != reflect.Pointer || !v.IsNil())
 }
 
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
