@@ -14,7 +14,20 @@ func TestServerNameFraming(t *testing.T) {
 	sni := func(names string) string { return "\x00\x00" + vector(vector(names)) }
 	name := "\x00" + vector("valid.test")
 	// Version, random, empty session ID, one cipher suite and null compression.
-	prefix := "\x03\x03" + strings.Repeat("\x00", 32) + "\x00\x00\x02\x13\x01\x01\x00"
+	header := "\x03\x03" + strings.Repeat("\x00", 32)
+	prefix := header + "\x00\x00\x02\x13\x01\x01\x00"
+	for _, tc := range []struct {
+		name, fields string
+	}{
+		{"oversize session ID", "\x21" + strings.Repeat("s", 33) + "\x00\x02\x13\x01\x01\x00"},
+		{"empty cipher suites", "\x00\x00\x00\x01\x00"},
+		{"partial cipher suite", "\x00\x00\x01\x13\x01\x00"},
+		{"empty compression methods", "\x00\x00\x02\x13\x01\x00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Empty(t, serverName([]byte(header+tc.fields+vector(sni(name)))))
+		})
+	}
 	for _, tc := range []struct {
 		name, extensions, want string
 	}{
