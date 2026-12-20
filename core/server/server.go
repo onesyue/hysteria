@@ -5,6 +5,7 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -571,7 +572,10 @@ func (h *h3sHandler) handleTCPStream(connCtx context.Context, stream tcpRequestS
 			if streamStats != nil {
 				streamStats.State.Store(StreamStateHooking)
 			}
-			_ = protocol.WriteTCPResponse(stream, true, "RequestHook enabled")
+			if err := protocol.WriteTCPResponse(stream, true, "RequestHook enabled"); err != nil {
+				_ = stream.Close()
+				return
+			}
 			putback, err = h.config.RequestHook.TCP(stream, &reqAddr)
 			if err != nil {
 				_ = stream.Close()
@@ -595,9 +599,13 @@ func (h *h3sHandler) handleTCPStream(connCtx context.Context, stream tcpRequestS
 		AuthID:     authID,
 		ClientAddr: clientAddr,
 	}, reqAddr)
+	if err == nil && (tConn == nil || typedNil(tConn)) {
+		err = errors.New("outbound returned no TCP connection")
+	}
 	if err != nil {
 		if !hooked {
-			_ = protocol.WriteTCPResponse(stream, false, err.Error())
+			// Outbound errors can contain credentials. Keep the cause local.
+			_ = protocol.WriteTCPResponse(stream, false, "Failed to connect")
 		}
 		_ = stream.Close()
 		// Log the error
@@ -612,24 +620,24 @@ func (h *h3sHandler) handleTCPStream(connCtx context.Context, stream tcpRequestS
 	closeTarget := sync.OnceFunc(func() { _ = tConn.Close() })
 	stopClose := context.AfterFunc(connCtx, closeTarget)
 	if !hooked {
-		_ = protocol.WriteTCPResponse(stream, true, "Connected")
+		err = protocol.WriteTCPResponse(stream, true, "Connected")
 	}
-	if streamStats != nil {
+	if err == nil && streamStats != nil {
 		streamStats.State.Store(StreamStateEstablished)
 	}
-	// Put back the data if the hook requested
-	if len(putback) > 0 {
-		n, _ := tConn.Write(putback)
-		if streamStats != nil {
+	// Never forward later bytes if the hook's prefix was truncated.
+	if err == nil && len(putback) > 0 {
+		var n int
+		n, err = tConn.Write(putback)
+		if n > 0 && n <= len(putback) && streamStats != nil {
 			streamStats.Tx.Add(uint64(n))
 		}
+		if err == nil && n != len(putback) {
+			err = io.ErrShortWrite
+		}
 	}
-	// Start proxying
-	if trafficLogger != nil {
+	if err == nil {
 		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
-	} else {
-		// Use the fast path if no traffic logger is set
-		err = copyTwoWay(stream, tConn)
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
