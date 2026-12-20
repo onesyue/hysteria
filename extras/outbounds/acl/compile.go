@@ -137,7 +137,7 @@ func compileHostMatcher(addr string, geoLoader GeoLoader) (hostMatcher, string) 
 		return compileGeoSiteMatcher(addr[8:], geoLoader)
 	}
 	if strings.HasPrefix(addr, "suffix:") {
-		return compileSuffixMatcher(addr[7:])
+		return compileDomainMatcher(addr[7:], domainMatchSuffix)
 	}
 	// Do not remove trailing dots from prefixes or IPv6 literals, or
 	// reinterpret malformed IP syntax as an exact domain.
@@ -148,7 +148,7 @@ func compileHostMatcher(addr string, geoLoader GeoLoader) (hostMatcher, string) 
 		// Single IP matcher
 		return &ipMatcher{ip}, ""
 	}
-	return compileDomainMatcher(addr), ""
+	return compileDomainMatcher(addr, domainMatchExact)
 }
 
 // compileIPMatcher accepts either a CIDR prefix or a single IP literal.
@@ -166,31 +166,22 @@ func compileIPMatcher(pattern string) (hostMatcher, string) {
 	return nil, fmt.Sprintf("invalid CIDR or IP address: %s", pattern)
 }
 
-// compileDomainMatcher compiles an exact or wildcard domain pattern.
-// The pattern must already be normalized.
-func compileDomainMatcher(pattern string) hostMatcher {
-	if strings.Contains(pattern, "*") {
-		return &domainMatcher{
-			Pattern: pattern,
-			Mode:    domainMatchWildcard,
+// Patterns and request names must use the same representation for IDNs.
+func compileDomainMatcher(pattern string, mode uint8) (hostMatcher, string) {
+	if mode == domainMatchExact && strings.Contains(pattern, "*") {
+		mode = domainMatchWildcard
+	}
+	pattern = unicodeDomain(pattern)
+	if strings.TrimSpace(pattern) == "" {
+		if mode == domainMatchSuffix {
+			return nil, "empty domain suffix"
 		}
+		return nil, "empty domain"
 	}
-	return &domainMatcher{
-		Pattern: pattern,
-		Mode:    domainMatchExact,
+	if strings.HasPrefix(pattern, ".") || strings.Contains(pattern, "..") {
+		return nil, "invalid domain pattern: empty label"
 	}
-}
-
-// compileSuffixMatcher compiles a domain suffix pattern.
-// The pattern must already be normalized.
-func compileSuffixMatcher(suffix string) (hostMatcher, string) {
-	if strings.TrimSpace(suffix) == "" {
-		return nil, "empty domain suffix"
-	}
-	return &domainMatcher{
-		Pattern: suffix,
-		Mode:    domainMatchSuffix,
-	}, ""
+	return &domainMatcher{Pattern: pattern, Mode: mode}, ""
 }
 
 // compileGeoIPMatcher compiles a GeoIP country code.

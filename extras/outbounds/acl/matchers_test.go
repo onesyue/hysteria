@@ -2,8 +2,28 @@ package acl
 
 import (
 	"net"
+	"strings"
 	"testing"
 )
+
+func TestWildcardBacktracking(t *testing.T) {
+	for _, tt := range []struct {
+		name, pattern, host string
+		want                bool
+	}{
+		{"empty stars", "a**b*", "ab", true},
+		{"expand latest star", "*a*b", "aa中bb", true},
+		{"no partial match", "a*b", "a.b.c", false},
+		{"many stars near miss", strings.Repeat("*a", 32) + "b", strings.Repeat("a", 64), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := domainMatcher{Pattern: tt.pattern, Mode: domainMatchWildcard}
+			if got := m.Match(HostInfo{Name: tt.host}); got != tt.want {
+				t.Fatalf("match = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
 
 func Test_ipMatcher_Match(t *testing.T) {
 	tests := []struct {

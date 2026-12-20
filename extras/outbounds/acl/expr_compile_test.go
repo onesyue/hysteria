@@ -3,7 +3,11 @@ package acl
 import (
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/apernet/hysteria/extras/v2/outbounds/acl/v2geo"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -110,6 +114,91 @@ func TestMatchWithTraceParallel(t *testing.T) {
 				}
 				trace[0].RuleIndex = -1
 			}
+		})
+	}
+}
+
+func TestConcurrentRecompile(t *testing.T) {
+	// Publish only complete sets. Requests already in flight can retain an
+	// older set, even after its loader reuses the original address bytes.
+	type snapshot struct {
+		TraceableRuleSet[int]
+		version int
+	}
+	var active atomic.Pointer[snapshot]
+	loader := testGeoIPList{entries: []*v2geo.CIDR{{Ip: []byte{192, 0, 2, 1}, Prefix: 32}}}
+	reload := func(version int, match string) error {
+		loader.entries[0].Ip[3] = byte(version)
+		rules := []Rule{{Match: match, Outbound: "ob", Hijack: fmt.Sprintf("2001:db8::%d", version)}}
+		rs, _, err := CompileWithTrace(rules, map[string]int{"ob": version}, 2, loader)
+		if err == nil {
+			active.Store(&snapshot{rs, version})
+		}
+		return err
+	}
+	const match = `geoip("test") && suffix("example.test")`
+	if err := reload(1, match); err != nil {
+		t.Fatal(err)
+	}
+	first := active.Load()
+	check := func(s *snapshot) {
+		req := &Request{Host: "example.test", IPv4: net.IPv4(192, 0, 2, byte(s.version))}
+		want := net.ParseIP(fmt.Sprintf("2001:db8::%d", s.version))
+		ob, ip := s.Match(req)
+		if ob != s.version || !ip.Equal(want) {
+			t.Errorf("version %d matched (%d, %v)", s.version, ob, ip)
+			return
+		}
+		ip[15] ^= 1
+		ob, ip, _ = s.MatchWithTrace(req)
+		if ob != s.version || !ip.Equal(want) {
+			t.Errorf("version %d traced (%d, %v)", s.version, ob, ip)
+		}
+	}
+	check(first)
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for range 64 {
+				check(active.Load())
+			}
+		})
+	}
+	defer readers.Wait()
+	for v := 2; v <= 8; v++ {
+		if err := reload(v, match); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reload(9, `geoip("test") && cidr("::/129")`); err == nil {
+		t.Fatal("accepted invalid replacement")
+	}
+	check(first)
+	check(active.Load())
+}
+
+func TestLiteralHostCacheConsistency(t *testing.T) {
+	rules := []Rule{{Outbound: "ob", Match: `cidr("192.0.2.0/24") && dst.ipv4 == "" && dst.ipv6 == ""`}}
+	rs, _, err := CompileWithTrace(rules, map[string]int{"ob": 1}, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name     string
+		ip4, ip6 net.IP
+	}{
+		{"absent", nil, nil},
+		{"empty", net.IP{}, net.IP{}},
+		{"invalid length", net.IP{1}, net.IP{1, 2, 3}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &Request{Host: "192.0.2.1", IPv4: tt.ip4, IPv6: tt.ip6}
+			got, _ := rs.Match(req)
+			traced, _, _ := rs.MatchWithTrace(req)
+			assert.Equal(t, 1, got)
+			assert.Equal(t, got, traced)
+			assert.Equal(t, tt.ip4, req.IPv4)
+			assert.Equal(t, tt.ip6, req.IPv6)
 		})
 	}
 }

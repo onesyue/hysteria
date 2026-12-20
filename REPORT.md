@@ -1,58 +1,42 @@
-# QUIC idle timeout, keepalive and teardown
+# ACL 规则编译与并发匹配
 
-Base `origin/master` at `c932cb7af203`. Only the lane branch is a push target.
+基线为 `origin/master@c932cb7`。末行标记指向已验证的源码和测试提交，后一笔签名提交只添加本报告。
 
-- The app checks the core timing limits before resolving or binding sockets. Zero still selects 30s idle, 10s client keepalive and disabled server keepalive. Nonzero bounds remain 4–120s and 2–60s, inclusive. The transport caps the requested keepalive at half the negotiated idle timeout.
-- The client snapshot reflects Chrome mode’s fixed 30s idle parameter. A custom client idle timeout takes effect with `quic.disableChromeParrot: true`. A real silent peer reproduced the socket leak. Connection loss now releases the transport, socket and UDP sessions once, without another request.
-- Server connection loss interrupts blocked TCP copies and hook writes. Closing only the peer’s read side still lets the upload drain. A datagram received during cancellation is discarded before admission or accounting.
+- 访问控制列表（ACL）在没有解析结果时也能匹配 IP 字面量。无效地址切片按缺失处理，缓存和追踪结果一致。GeoIP 按值保存规范化网段，消除嵌套网段对二分查找的干扰。
+- 域名规则和请求统一处理 Punycode 与 Unicode，通配符改为迭代匹配。拒绝空白表达式、含空标签的域名和无效 GeoIP 前缀。省略表达式仍表示无条件匹配。错误保留来源，缺省时标注规则下标。测试覆盖跨协议、闭区间端点、端口 0 和 65535。
+- 每次匹配返回独立的重定向地址。仓库没有原地热重载入口，测试在并发读期间重新编译并原子替换成功的规则集，验证旧请求、加载器复用地址和失败替换的隔离。
 
-## Verification
+## 验证
 
-Before the fix, the socket stayed open, all three blocked target cases timed out, the canceled datagram was delivered, and a snapshot showed 4s for a 30s transport. The new tests cover those failures and invalid durations just outside the accepted ranges. Independent review confirmed the connection and stream cancellation paths are separate.
+修复前定向测试复现了地址与域名漏配、错误定位缺失、嵌套前缀漏配、重定向地址共享和缓存不一致。修复后全部通过，独立审阅提出的无效 IP 缓存问题已复核关闭。
+
+Linux 容器内 `extras` 全部 15 个包通过。本机 Go 1.27.1 竞态检测通过 3 个包，命令行 ACL 测试通过 13 项。以上均无跳过。供应链检查与 5 项自测、安装脚本契约、格式、静态检查、增量 lint、差异与暂存区密钥扫描通过。gopls 只有未修改行的 3 条类型参数简化提示。
+
+从仓库根目录运行的回归和门禁命令如下。相同命令只列一次，省略本机日志重定向。
 
 ```sh
-UV_COMPILE_BYTECODE=1 uv sync --frozen
-source .venv/bin/activate
+mkdir -p .lane-check
+gofumpt -w -extra extras/outbounds/acl/{compile,expr_compile,matchers_v2geo}_test.go
+go test -count=1 ./extras/outbounds/acl -run 'Test(CompiledRuleBoundaries|InvalidRuleLocation|ConcurrentRecompile|GeoIPOverlappingPrefixes|GeoIPInvalidPrefix)$'
+gofumpt -w -extra extras/outbounds/acl/{compile,compile_test,expr_compile,expr_compile_test,expr_env,expr_funcs,matchers,matchers_test,matchers_v2geo,matchers_v2geo_test}.go
+go test -count=1 ./extras/outbounds/acl -run '^TestLiteralHostCacheConsistency$'
+gofumpt -w -extra extras/outbounds/acl/{expr_compile,expr_compile_test,matchers_v2geo_test}.go
+go test -count=1 ./extras/outbounds/acl -run 'Test(LiteralHostCacheConsistency|GeoIPOverlappingPrefixes)$'
+TZ=UTC go test -race -v -count=1 ./extras/outbounds/acl/... ./extras/outbounds
+TZ=UTC go test -count=1 -v ./app/cmd -run ACL
+nohup docker run --rm --name codex-hy2-w9-acl-rule-compiler -v "$PWD:/src" -v "$(go env GOMODCACHE):/go/pkg/mod:ro" -w /src/extras -e GOPROXY=off -e TZ=UTC golang:1.27.2-bookworm go test -v -count=1 ./... >.lane-check/linux.log 2>&1 < /dev/null &
+pid=$!
+echo "$pid" > .lane-check/linux.pid
+wait "$pid"
 python3 scripts/ci/check_supply_chain.py
 python3 -m unittest scripts.ci.test_check_supply_chain
-python hyperbole.py format-check
-go vet ./core/... ./extras/... ./app/...
-golangci-lint run --new-from-rev=c932cb7 --timeout=4m ./core/... ./extras/... ./app/...
-gopls check core/server/{server.go,perf_leap_20261215_yue_test.go,quic_teardown_test.go}
-go test -race -count=1 -timeout=2m -run 'TestIdleTimeoutReleasesClientSocket|TestIdleSnapshotMatchesTransport|TestQUICCancel|TestQUICIdleSettingsBeforeNetworkSetup|TestServerKeepAlive|TestClientStatsAndClose|TestDiagnosticsAcrossReconnect|TestRealQUICCloseCancelsBothTrafficWaits|TestClientServerServerShutdown' ./core/client ./core/server ./core/internal/integration_tests ./app/cmd
-go test -race -count=1 -timeout=2m -run 'TestQUICCancel|TestHandleTCPStreamSkipsStreamStatsWhenOptedOut|TestClientServerTCPClose|TestRealQUICCloseCancelsBothTrafficWaits|TestClientServerServerShutdown' ./core/server ./core/internal/integration_tests
-go test -race -count=1 -timeout=2m ./core/client ./core/server ./app/cmd
+bash -n scripts/install_server.sh && test "$(cat scripts/_redirects)" = "/ /install_server.sh 301"
+python3 hyperbole.py format-check
+go vet ./extras/... ./app/cmd
+golangci-lint run --new-from-rev=origin/master ./extras/... ./app/cmd
+git diff --check
 git diff --cached --check
 gitleaks git --staged --redact --no-banner
 ```
 
-Passed on macOS arm64 with Go 1.27.1. The supply-chain guard and all five guard tests passed. Formatting, vet, staged checks and the lint ratchet were clean. All listed race tests passed. A fresh gopls check resolved stale editor diagnostics and reported only a pre-existing benchmark modernization hint.
-
-## Linux suite
-
-Go 1.27.2 on Linux arm64, UTC. Vendored the workspace for the isolated container. The pinned QUIC module resolves to the CI revision `ca38fdbf531717f32b081ed040e436bef4538c3b`. The image uses the locked Python dependencies.
-
-```sh
-go mod download -json github.com/onesyue/quic-go@v0.65.1-yue.4
-mkdir -p .lane-w8
-uv export --frozen --no-dev --no-emit-project -o .lane-w8/requirements.txt
-uv pip install --target .lane-w8/python --python-platform aarch64-unknown-linux-gnu --python-version 3.11 -r .lane-w8/requirements.txt
-go work vendor -o .lane-w8/vendor
-docker run --rm -e TZ=UTC -e GOFLAGS=-mod=vendor -e PYTHONPATH=/work/python -v "$PWD:/src:ro" golang:1.27.2-bookworm bash -c 'set -eu
-mkdir /work
-cp -R /src/app /src/core /src/extras /src/go.work /src/go.work.sum /work/
-cp -R /src/.lane-w8/vendor /work/vendor
-cp -R /src/.lane-w8/python /work/python
-ln -s /usr/bin/python3 /usr/local/bin/python
-cd /work
-python -m compileall -q python
-python -c "import socks, flask, requests, cryptography.x509"
-go version
-result=0
-(cd core && go test -v -count=1 -timeout=5m ./...) || result=1
-(cd extras && go test -v -count=1 ./...) || result=1
-(cd app && go test -v -count=1 ./...) || result=1
-exit "$result"'
-```
-
-All three module commands exited 0. 599 top-level tests passed across 42 packages (11 core, 15 extras, 16 app). Four packages had no tests. The sole skip was `TestUDPPortRedirectIntegration`, which requires an opt-in privileged firewall namespace outside this lane.
+LANE-DONE 11d32d70fde13b830cf47669fd54a38eff16be79

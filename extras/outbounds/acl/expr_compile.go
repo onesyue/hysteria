@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -23,7 +24,8 @@ type Rule struct {
 
 type CompiledRuleSet[O Outbound] interface {
 	// Match returns the outbound of the first matching rule and its hijack
-	// address (nil if none). A nil request or no match returns the zero value
+	// address (nil if none). The address belongs to the caller.
+	// A nil request or no match returns the zero value
 	// of O and no hijack address.
 	Match(req *Request) (O, net.IP)
 }
@@ -109,13 +111,14 @@ func ipToAddr(ip net.IP) netip.Addr {
 }
 
 func (s *compiledRuleSetImpl[O]) Match(req *Request) (O, net.IP) {
-	return s.lookup(req, nil)
+	ob, hijack := s.lookup(req, nil)
+	return ob, slices.Clone(hijack)
 }
 
 func (s *compiledRuleSetImpl[O]) MatchWithTrace(req *Request) (O, net.IP, Trace) {
 	var trace Trace
 	ob, hijack := s.lookup(req, &trace)
-	return ob, append(net.IP(nil), hijack...), trace
+	return ob, slices.Clone(hijack), trace
 }
 
 func (s *compiledRuleSetImpl[O]) lookup(req *Request, trace *Trace) (O, net.IP) {
@@ -126,6 +129,15 @@ func (s *compiledRuleSetImpl[O]) lookup(req *Request, trace *Trace) (O, net.IP) 
 	}
 	r := *req
 	r.Host = normalizeHost(r.Host)
+	// Invalid IP slices share the cache key for an absent address. Give
+	// expressions and literal-host matchers the same view on every path.
+	ip4, ip6 := ipToAddr(r.IPv4), ipToAddr(r.IPv6)
+	if !ip4.IsValid() {
+		r.IPv4 = nil
+	}
+	if !ip6.IsValid() {
+		r.IPv6 = nil
+	}
 	clientIP, clientPort := clientAddrPort(r.ClientAddr)
 	if trace != nil {
 		result := s.match(&r, clientIP, clientPort, trace)
@@ -136,8 +148,8 @@ func (s *compiledRuleSetImpl[O]) lookup(req *Request, trace *Trace) (O, net.IP) 
 		Proto: r.Proto,
 		Host:  r.Host,
 		Port:  r.Port,
-		IPv4:  ipToAddr(r.IPv4),
-		IPv6:  ipToAddr(r.IPv6),
+		IPv4:  ip4,
+		IPv6:  ip6,
 	}
 	if s.Fields&keyAuthID != 0 {
 		key.AuthID = r.AuthID
@@ -228,6 +240,9 @@ func compile[O Outbound](rules []Rule, outbounds map[string]O,
 	var fields keyFields
 	compiledRules := make([]compiledRule[O], len(rules))
 	for i, rule := range rules {
+		if rule.Source == "" {
+			rule.Source = fmt.Sprintf("rules[%d]", i)
+		}
 		outbound, ok := outbounds[strings.ToLower(rule.Outbound)]
 		if !ok {
 			trace.add(i, TraceInvalidOutbound)
@@ -235,6 +250,10 @@ func compile[O Outbound](rules []Rule, outbounds map[string]O,
 		}
 		var program *vm.Program
 		match := strings.TrimSpace(rule.Match)
+		if match == "" && rule.Match != "" {
+			trace.add(i, TraceInvalidExpression)
+			return nil, &CompilationError{rule.Source, "blank match expression"}
+		}
 		if match != "" && match != "true" {
 			mv := &matcherVisitor{Table: table}
 			uv := &usageVisitor{}

@@ -475,3 +475,80 @@ func Test_parseGeoSiteName(t *testing.T) {
 		})
 	}
 }
+
+func TestCompiledRuleBoundaries(t *testing.T) {
+	rules, err := TranslateText(`
+v4(192.0.2.129/25, TCP/65534-65535)
+v6(2001:db8::1/127, udp/0-1)
+exact(xn--bcher-kva.test, */443-443)
+wild(**.xn--bcher-kva.test, tcp/443)
+root(suffix:xn--bcher-kva.test)
+`, "acl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, _, err := CompileWithTrace(rules, map[string]int{
+		"v4": 1, "v6": 2, "exact": 3, "wild": 4, "root": 5,
+	}, 16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		req  Request
+		want int
+	}{
+		{"first v4", Request{Host: "192.0.2.128", Proto: ProtocolTCP, Port: 65534}, 1},
+		{"last v4 mapped", Request{Host: "::ffff:192.0.2.255", Proto: ProtocolTCP, Port: 65535}, 1},
+		{"before v4", Request{Host: "192.0.2.127", Proto: ProtocolTCP, Port: 65535}, 0},
+		{"below port", Request{IPv4: net.ParseIP("192.0.2.255"), Proto: ProtocolTCP, Port: 65533}, 0},
+		{"wrong protocol", Request{IPv4: net.ParseIP("192.0.2.255"), Proto: ProtocolUDP, Port: 65535}, 0},
+		{"first v6", Request{Host: "2001:db8::", Proto: ProtocolUDP, Port: 0}, 2},
+		{"last v6 resolved", Request{Host: "a.test", IPv6: net.ParseIP("2001:db8::1"), Proto: ProtocolUDP, Port: 1}, 2},
+		{"after v6", Request{Host: "2001:db8::2", Proto: ProtocolUDP, Port: 1}, 0},
+		{"above port", Request{IPv6: net.ParseIP("2001:db8::1"), Proto: ProtocolUDP, Port: 2}, 0},
+		{"exact ACE", Request{Host: "XN--BCHER-KVA.TEST.", Proto: ProtocolUDP, Port: 443}, 3},
+		{"exact Unicode", Request{Host: "BÜCHER.test", Proto: ProtocolTCP, Port: 443}, 3},
+		{"wildcard", Request{Host: "a.b.bücher.test", Proto: ProtocolTCP, Port: 443}, 4},
+		{"suffix apex", Request{Host: "bücher.test", Proto: ProtocolTCP, Port: 444}, 5},
+		{"suffix child", Request{Host: "a.xn--bcher-kva.test", Proto: ProtocolUDP, Port: 443}, 5},
+		{"suffix boundary", Request{Host: "abücher.test", Proto: ProtocolUDP, Port: 443}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for range 2 {
+				got, _ := rs.Match(&tt.req)
+				assert.Equal(t, tt.want, got)
+			}
+			got, _, _ := rs.MatchWithTrace(&tt.req)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestInvalidRuleLocation(t *testing.T) {
+	for _, tt := range []struct {
+		name, match, source, want string
+		outcome                   TraceOutcome
+	}{
+		{"blank expression", " \t ", "", "blank", TraceInvalidExpression},
+		{"empty label", `domain("x..test")`, "", "empty label", TraceInvalidMatcher},
+		{"leading dot", `suffix(".example.test")`, "acl line 7", "empty label", TraceInvalidMatcher},
+		{"bad CIDR", `cidr("192.0.2.1/33")`, "", "invalid CIDR", TraceInvalidMatcher},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rules := []Rule{{Outbound: "ob"}, {Outbound: "ob", Match: tt.match, Source: tt.source}}
+			rs, trace, err := CompileWithTrace(rules, map[string]int{"ob": 1}, 1, nil)
+			var ce *CompilationError
+			if rs != nil || !assert.ErrorAs(t, err, &ce) {
+				t.Fatalf("expected a compilation error, got %v, %v", rs, err)
+			}
+			source := tt.source
+			if source == "" {
+				source = "rules[1]"
+			}
+			assert.Equal(t, source, ce.Source)
+			assert.Contains(t, ce.Message, tt.want)
+			assert.Equal(t, Trace{{0, TraceUnconditional}, {1, tt.outcome}}, trace)
+		})
+	}
+}
