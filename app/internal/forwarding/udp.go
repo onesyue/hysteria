@@ -13,6 +13,7 @@ import (
 
 const (
 	udpBufferSize = 4096
+	udpQueueSize  = 16
 
 	defaultTimeout      = 60 * time.Second
 	idleCleanupInterval = 1 * time.Second
@@ -27,12 +28,19 @@ type atomicTime struct {
 
 func newAtomicTime(t time.Time) *atomicTime {
 	a := &atomicTime{}
-	a.Set(t)
+	a.v.Store(int64(t.Sub(atomicTimeBase)))
 	return a
 }
 
+// Send and Receive can refresh the same session concurrently. A delayed
+// update must never move the last activity time backwards.
 func (t *atomicTime) Set(new time.Time) {
-	t.v.Store(int64(new.Sub(atomicTimeBase)))
+	next := int64(new.Sub(atomicTimeBase))
+	for old := t.v.Load(); next > old; old = t.v.Load() {
+		if t.v.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 func (t *atomicTime) Get() time.Time {
@@ -65,6 +73,7 @@ type sessionEntry struct {
 	HyConn client.HyUDPConn
 	Last   *atomicTime
 	addr   net.Addr
+	stats  *sessionCounters
 }
 
 func (t *udpSessions) receiveLoop(pc net.PacketConn, key sessionKey, e *sessionEntry) error {
@@ -100,6 +109,7 @@ type UDPTunnel struct {
 	Remote      string
 	Timeout     time.Duration
 	EventLogger UDPEventLogger
+	sessionDiagnostics
 }
 
 // Each Serve call owns its sessions, including all cleanup and receive workers.
@@ -109,6 +119,7 @@ type udpSessions struct {
 	writing atomic.Int64
 	m       map[sessionKey]*sessionEntry // addr -> HyConn
 	mutex   sync.RWMutex
+	stop    chan struct{}
 }
 
 type UDPEventLogger interface {
@@ -127,13 +138,25 @@ func (tunnel *UDPTunnel) Serve(pc net.PacketConn) error {
 	if rule.RemotePort == 0 {
 		return errInvalidRemote
 	}
-	t := udpSessions{UDPTunnel: tunnel, m: make(map[sessionKey]*sessionEntry)}
+	t := udpSessions{UDPTunnel: tunnel, m: make(map[sessionKey]*sessionEntry), stop: make(chan struct{})}
 
-	stopCh := make(chan struct{})
-	t.workers.Go(func() { t.idleCleanupLoop(stopCh, rule.IdleTimeout) })
+	// Keep ReadFrom available to observe socket closure during a dial or
+	// Send. The ring holds the queue plus one buffer each for the sender
+	// and reader. Only a successful handoff advances the ring.
+	type packet struct {
+		addr net.Addr
+		data []byte
+	}
+	packets := make(chan packet, udpQueueSize)
+	t.workers.Go(func() {
+		for p := range packets {
+			t.feed(pc, p.addr, p.data)
+		}
+	})
+	t.workers.Go(func() { t.idleCleanupLoop(rule.IdleTimeout) })
 	defer func() {
-		close(stopCh)
 		t.cleanup(time.Time{})
+		close(packets)
 		// A read failure (e.g. deadline) need not release a blocked WriteTo.
 		if t.writing.Load() > 0 {
 			if err := pc.SetWriteDeadline(time.Now()); err == nil {
@@ -143,8 +166,16 @@ func (tunnel *UDPTunnel) Serve(pc net.PacketConn) error {
 		t.workers.Wait()
 	}()
 
-	buf := make([]byte, udpBufferSize)
+	var buffers [udpQueueSize + 2][udpBufferSize]byte
+	var stalled *time.Timer
+	defer func() {
+		if stalled != nil {
+			stalled.Stop()
+		}
+	}()
+	i := 0
 	for {
+		buf := buffers[i][:]
 		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
 			return err
@@ -152,18 +183,45 @@ func (tunnel *UDPTunnel) Serve(pc net.PacketConn) error {
 		if n < 0 || n > len(buf) {
 			continue
 		}
-		t.feed(pc, addr, buf[:n])
+		p := packet{addr, buf[:n]}
+		select {
+		case packets <- p:
+		default:
+			// Preserve backpressure for bursts, but a stuck client must
+			// not prevent the next ReadFrom from observing shutdown.
+			if stalled == nil {
+				stalled = time.NewTimer(idleCleanupInterval)
+			} else {
+				stalled.Reset(idleCleanupInterval)
+			}
+			select {
+			case packets <- p:
+				stalled.Stop()
+			case <-stalled.C:
+				if stats := t.counters.Load(); stats != nil {
+					stats.mu.Lock()
+					stats.s.DroppedPackets++
+					stats.mu.Unlock()
+				}
+				continue
+			}
+		}
+		i = (i + 1) % len(buffers)
 	}
 }
 
-func (t *udpSessions) idleCleanupLoop(stopCh <-chan struct{}, timeout time.Duration) {
-	ticker := time.NewTicker(idleCleanupInterval)
+func (t *udpSessions) idleCleanupLoop(timeout time.Duration) {
+	interval := idleCleanupInterval
+	if timeout > 0 && timeout < interval {
+		interval = max(timeout, 10*time.Millisecond)
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case now := <-ticker.C:
 			t.cleanup(now.Add(-timeout))
-		case <-stopCh:
+		case <-t.stop:
 			return
 		}
 	}
@@ -175,14 +233,22 @@ func (t *udpSessions) cleanup(cutoff time.Time) {
 	var expired []*sessionEntry
 	t.mutex.Lock()
 	for key, entry := range t.m {
-		if cutoff.IsZero() || entry.Last.Get().Before(cutoff) {
+		if cutoff.IsZero() || !entry.Last.Get().After(cutoff) {
 			delete(t.m, key)
 			expired = append(expired, entry)
 		}
 	}
+	end := idleTimeout
+	if cutoff.IsZero() && t.m != nil {
+		// Retire the map before waking the dialer. Neither a late result nor
+		// a packet already queued behind it may start another session.
+		t.m = nil
+		close(t.stop)
+		end = shutdown
+	}
 	t.mutex.Unlock()
 	for _, entry := range expired {
-		t.finish(entry, nil)
+		t.finish(entry, nil, end)
 	}
 }
 
@@ -195,17 +261,18 @@ func (t *udpSessions) fail(key sessionKey, entry *sessionEntry, err error) {
 	}
 	delete(t.m, key)
 	t.mutex.Unlock()
-	t.finish(entry, err)
+	t.finish(entry, err, relayError)
 }
 
-func (t *udpSessions) finish(entry *sessionEntry, err error) {
+func (t *udpSessions) finish(entry *sessionEntry, err error, end sessionEnd) {
 	_ = entry.HyConn.Close()
+	entry.stats.finish(end)
 	if !isNil(t.EventLogger) {
 		t.EventLogger.Error(entry.addr, err)
 	}
 }
 
-// Serve is the sole producer of new sessions.
+// A single sender owns all dials and calls to Send.
 func (t *udpSessions) feed(pc net.PacketConn, addr net.Addr, data []byte) {
 	key := newSessionKey(addr)
 	if !key.AddrPort.IsValid() {
@@ -214,6 +281,10 @@ func (t *udpSessions) feed(pc net.PacketConn, addr net.Addr, data []byte) {
 		}
 	}
 	t.mutex.RLock()
+	if t.m == nil {
+		t.mutex.RUnlock()
+		return
+	}
 	entry := t.m[key]
 	if entry != nil {
 		entry.Last.Set(time.Now())
@@ -221,14 +292,17 @@ func (t *udpSessions) feed(pc net.PacketConn, addr net.Addr, data []byte) {
 	t.mutex.RUnlock()
 
 	if entry == nil {
+		stats := t.start()
 		if !isNil(t.EventLogger) {
 			t.EventLogger.Connect(addr)
 		}
-		hyConn, err := t.HyClient.UDP()
-		if err == nil && isNil(hyConn) {
-			err = errNilConn
-		}
-		if err != nil {
+		hyConn, err, stopped := dial(t.stop, t.HyClient.UDP)
+		if err != nil || stopped {
+			if stopped {
+				stats.finish(shutdown)
+			} else {
+				stats.finish(dialError)
+			}
 			if !isNil(t.EventLogger) {
 				t.EventLogger.Error(addr, err)
 			}
@@ -238,9 +312,15 @@ func (t *udpSessions) feed(pc net.PacketConn, addr net.Addr, data []byte) {
 			HyConn: hyConn,
 			Last:   newAtomicTime(time.Now()),
 			addr:   addr,
+			stats:  stats,
 		}
 		// Publish before Receive can fail, even on the first packet.
 		t.mutex.Lock()
+		if t.m == nil {
+			t.mutex.Unlock()
+			t.finish(entry, nil, shutdown)
+			return
+		}
 		t.m[key] = entry
 		t.mutex.Unlock()
 		t.workers.Go(func() {
