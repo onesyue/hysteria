@@ -957,7 +957,9 @@ func parseQuery(m Values, query string) (err error) {
 		var key string
 		key, query, _ = strings.Cut(query, "&")
 		if strings.Contains(key, ";") {
-			err = fmt.Errorf("invalid semicolon separator in query")
+			if err == nil {
+				err = errors.New("invalid semicolon separator in query")
+			}
 			continue
 		}
 		if key == "" {
