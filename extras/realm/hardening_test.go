@@ -47,6 +47,7 @@ func (c *packetScript) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.packets = c.packets[1:]
 	return copy(p, packet), udpAddrFromAddrPort(fixturePeer), nil
 }
+
 func (c *packetScript) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if len(c.writes) > 0 {
 		err := c.writes[0]
@@ -203,7 +204,9 @@ func (g *testGateway) AddPortMapping(context.Context, string, int, string, time.
 	}
 	return g.port, nil
 }
+
 func (*testGateway) GetExternalAddress() (net.IP, error) { return fixturePeer.Addr().AsSlice(), nil }
+
 func (g *testGateway) DeletePortMapping(context.Context, string, int) error {
 	g.deletes.Add(1)
 	return io.ErrClosedPipe
