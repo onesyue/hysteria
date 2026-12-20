@@ -4,9 +4,8 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"go.uber.org/goleak"
 
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
 )
@@ -129,74 +128,80 @@ func TestUDPIdleScanReusesSlotAndPreservesRefresh(t *testing.T) {
 }
 
 func TestUDPIdleCleanupRunsOnlyWhileSessionsExist(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	synctest.Test(t, func(t *testing.T) {
+		io := &idleTestIO{msgs: make(chan *protocol.UDPMessage)}
+		events := &idleTestEvents{}
+		sm := newUDPSessionManager(io, events, 2*idleCleanupInterval, 1)
+		done := make(chan error, 1)
+		go func() { done <- sm.Run() }()
+		defer func() {
+			close(io.msgs)
+			<-done
+			if sm.idleCleanupActive() || sm.Count() != 0 || events.closedCount() != 3 {
+				t.Error("shutdown did not close the last session and stop cleanup")
+			}
+		}()
 
-	io := &idleTestIO{msgs: make(chan *protocol.UDPMessage, 4)}
-	events := &idleTestEvents{}
-	sm := newUDPSessionManager(io, events, 300*time.Millisecond, defaultMaxUDPSessions)
-	done := make(chan error, 1)
-	go func() { done <- sm.Run() }()
-
-	// A connection that never carries UDP never starts the loop.
-	time.Sleep(3 * idleCleanupInterval / 2)
-	if sm.idleCleanupActive() {
-		t.Fatal("idle cleanup loop running with zero sessions")
-	}
-
-	io.msgs <- udpMsg(1)
-	waitFor(t, "first session to start the loop", 2*time.Second, sm.idleCleanupActive)
-
-	// The session idles out, and with it the loop.
-	waitFor(t, "session expiry", 5*time.Second, func() bool { return events.closedCount() == 1 })
-	waitFor(t, "loop exit after last session", 5*time.Second, func() bool { return !sm.idleCleanupActive() })
-	if n := sm.Count(); n != 0 {
-		t.Fatalf("sessions left = %d", n)
-	}
-
-	// A later session restarts the loop and is still expired by it.
-	io.msgs <- udpMsg(2)
-	waitFor(t, "second session to restart the loop", 2*time.Second, sm.idleCleanupActive)
-	waitFor(t, "second session expiry", 5*time.Second, func() bool { return events.closedCount() == 2 })
-	waitFor(t, "loop exit again", 5*time.Second, func() bool { return !sm.idleCleanupActive() })
-
-	// Run returning closes remaining sessions and stops the loop (goleak).
-	io.msgs <- udpMsg(3)
-	waitFor(t, "third session", 2*time.Second, sm.idleCleanupActive)
-	close(io.msgs)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return")
-	}
-	waitFor(t, "loop exit on Run return", 2*time.Second, func() bool { return !sm.idleCleanupActive() })
-	if got := events.closedCount(); got != 3 {
-		t.Fatalf("closed sessions = %d, want 3", got)
-	}
+		synctest.Wait()
+		if sm.idleCleanupActive() {
+			t.Fatal("idle cleanup loop running with zero sessions")
+		}
+		for _, id := range []uint32{1, 2} {
+			io.msgs <- udpMsg(id)
+			synctest.Wait()
+			if !sm.idleCleanupActive() || sm.Count() != 1 || sm.canAdmit(id+1) {
+				t.Fatal("session did not reserve the only slot and start cleanup")
+			}
+			time.Sleep(sm.idleTimeout - time.Nanosecond)
+			synctest.Wait()
+			if sm.Count() != 1 {
+				t.Fatal("session expired before its deadline")
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if sm.idleCleanupActive() || sm.Count() != 0 || !sm.canAdmit(id+1) {
+				t.Fatal("deadline tick did not release the slot and stop cleanup")
+			}
+		}
+		io.msgs <- udpMsg(3)
+		synctest.Wait()
+	})
 }
 
-// An active session keeps the loop alive: expiry must not be skipped just
-// because the loop is now conditional.
 func TestUDPIdleCleanupKeepsRunningForActiveSessions(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	synctest.Test(t, func(t *testing.T) {
+		io := &idleTestIO{msgs: make(chan *protocol.UDPMessage)}
+		events := &idleTestEvents{}
+		sm := newUDPSessionManager(io, events, 2*idleCleanupInterval, 2)
+		done := make(chan error, 1)
+		go func() { done <- sm.Run() }()
+		defer func() {
+			close(io.msgs)
+			<-done
+		}()
 
-	io := &idleTestIO{msgs: make(chan *protocol.UDPMessage, 4)}
-	events := &idleTestEvents{}
-	sm := newUDPSessionManager(io, events, 800*time.Millisecond, defaultMaxUDPSessions)
-	done := make(chan error, 1)
-	go func() { done <- sm.Run() }()
-
-	io.msgs <- udpMsg(7)
-	waitFor(t, "loop start", 2*time.Second, sm.idleCleanupActive)
-	for range 6 {
-		time.Sleep(400 * time.Millisecond)
-		io.msgs <- udpMsg(7) // refresh Last
-		if !sm.idleCleanupActive() {
-			t.Fatal("loop exited while a session was active")
+		io.msgs <- udpMsg(1)
+		partial := udpMsg(2)
+		partial.FragCount = 2
+		io.msgs <- partial
+		synctest.Wait()
+		time.Sleep(idleCleanupInterval)
+		synctest.Wait()
+		io.msgs <- udpMsg(1)
+		io.msgs <- partial // A duplicate fragment must not extend the deadline.
+		synctest.Wait()
+		time.Sleep(idleCleanupInterval)
+		synctest.Wait()
+		sm.mutex.RLock()
+		active := sm.m[1] != nil
+		sm.mutex.RUnlock()
+		if !sm.idleCleanupActive() || sm.Count() != 1 || !active || events.closedCount() != 1 {
+			t.Fatal("cleanup must expire only the incomplete session")
 		}
-	}
-	if events.closedCount() != 0 {
-		t.Fatal("an active session was expired")
-	}
-	close(io.msgs)
-	<-done
+		time.Sleep(idleCleanupInterval)
+		synctest.Wait()
+		if sm.idleCleanupActive() || sm.Count() != 0 || events.closedCount() != 2 {
+			t.Fatal("refreshed session did not expire at its new deadline")
+		}
+	})
 }
