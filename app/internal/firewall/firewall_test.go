@@ -1,8 +1,11 @@
 package firewall
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"slices"
+	"sync"
 	"testing"
 
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
@@ -136,4 +139,77 @@ func TestRedirectPortUnionDoesNotAliasInput(t *testing.T) {
 	require.Equal(t, eUtils.PortUnion{{Start: 65534, End: 65535}}, redirects)
 	redirects[0].Start++
 	require.Equal(t, "443,65534-65535", formatPortUnion(ports))
+}
+
+func TestRedirectRuleBoundaries(t *testing.T) {
+	addr := &net.UDPAddr{Port: 1}
+	for _, tc := range []struct {
+		name  string
+		ports eUtils.PortUnion
+		noOp  bool
+	}{
+		{"nil", nil, true},
+		{"empty", eUtils.PortUnion{}, true},
+		{"target only", eUtils.PortUnion{{Start: 1, End: 1}}, true},
+		{"duplicate target", eUtils.PortUnion{{Start: 1, End: 1}, {Start: 1, End: 1}}, false},
+		{"duplicate range", eUtils.PortUnion{{Start: 1, End: 4}, {Start: 1, End: 4}}, false},
+		{"overlap", eUtils.PortUnion{{Start: 1, End: 4}, {Start: 4, End: 5}}, false},
+		{"reversed", eUtils.PortUnion{{Start: 1, End: 0}}, false},
+		{"zero start", eUtils.PortUnion{{End: 1}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := slices.Clone(tc.ports)
+			var d RedirectDiagnostics
+			// No invalid or empty input may reach the backend.
+			cleanup, err := setupWithDiagnostics(&d, addr, tc.ports,
+				func(*net.UDPAddr, eUtils.PortUnion) (*net.UDPConn, error) {
+					t.Fatal("unexpected backend call")
+					return nil, nil
+				})
+			require.Nil(t, cleanup)
+			if tc.noOp {
+				require.NoError(t, err)
+				require.Equal(t, RedirectSnapshot{NoOp: 1}, d.Snapshot())
+			} else {
+				require.ErrorIs(t, err, errInvalidRedirect)
+				require.Equal(t, RedirectSnapshot{Rejected: 1}, d.Snapshot())
+			}
+			require.Empty(t, redirectPortUnion(tc.ports))
+			require.Equal(t, before, tc.ports)
+		})
+	}
+}
+
+func TestRedirectDiagnostics(t *testing.T) {
+	addr := &net.UDPAddr{Port: 65534}
+	ports := eUtils.PortUnion{{Start: 65534, End: 65535}}
+	cleanup := new(net.UDPConn)
+	backendErr := errors.New("apply failed")
+	success := func(*net.UDPAddr, eUtils.PortUnion) (*net.UDPConn, error) { return cleanup, nil }
+	fail := func(*net.UDPAddr, eUtils.PortUnion) (*net.UDPConn, error) { return nil, backendErr }
+	var disabled *RedirectDiagnostics
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_, _ = setupWithDiagnostics(disabled, addr, ports, success)
+		_, _ = disabled.SetupUDPPortRedirect(addr, nil)
+		_ = disabled.Snapshot()
+	}))
+	require.Zero(t, disabled.Snapshot())
+
+	var d RedirectDiagnostics
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			got, err := setupWithDiagnostics(&d, addr, ports, success)
+			if err != nil || got != cleanup {
+				t.Error("setup lost its cleanup handle")
+			}
+			got, err = setupWithDiagnostics(&d, addr, ports, fail)
+			if got != nil || !errors.Is(err, backendErr) {
+				t.Error("setup lost its error or returned a typed nil")
+			}
+			_ = d.Snapshot()
+		})
+	}
+	wg.Wait()
+	require.Equal(t, RedirectSnapshot{Validated: 64, Applied: 32, Failed: 32}, d.Snapshot())
 }
