@@ -3,16 +3,22 @@ package trafficlogger
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/apernet/hysteria/core/v2/server"
 )
@@ -28,11 +34,73 @@ type TrafficStatsServer interface {
 	http.Handler
 }
 
+// HTTPResult is the terminal outcome of a request. The categories are fixed
+// so no credentials, IDs, URLs, request bodies or error text enter the stats.
+type HTTPResult string
+
+const (
+	HTTPSuccess        HTTPResult = "success"
+	HTTPUnauthorized   HTTPResult = "unauthorized"
+	HTTPNotFound       HTTPResult = "not_found"
+	HTTPInvalidRequest HTTPResult = "invalid_request"
+	HTTPInvalidBody    HTTPResult = "invalid_body"
+	HTTPOversized      HTTPResult = "oversized"
+	HTTPCanceled       HTTPResult = "canceled"
+	HTTPTimeout        HTTPResult = "timeout"
+	HTTPReadFailed     HTTPResult = "read_failed"
+	HTTPWriteFailed    HTTPResult = "write_failed"
+	HTTPInternalError  HTTPResult = "internal_error"
+)
+
+// HTTPStats counts one outcome per request. Its zero value is ready to use.
+type HTTPStats struct {
+	mu     sync.Mutex
+	totals map[HTTPResult]uint64
+}
+
+// Snapshot returns an independent copy, or nil before the first request.
+func (stats *HTTPStats) Snapshot() map[HTTPResult]uint64 {
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	return maps.Clone(stats.totals)
+}
+
+func (stats *HTTPStats) record(result HTTPResult) {
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	if stats.totals == nil {
+		stats.totals = make(map[HTTPResult]uint64)
+	}
+	stats.totals[result]++
+}
+
+func httpFailure(err error, fallback HTTPResult) HTTPResult {
+	var timeout net.Error
+	var oversized *http.MaxBytesError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return HTTPCanceled
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return HTTPTimeout
+	case errors.As(err, &oversized):
+		return HTTPOversized
+	default:
+		return fallback
+	}
+}
+
 // NewTrafficStatsServer returns a traffic logger and HTTP handler. Callers can
 // wrap the handler with http.MaxBytesHandler to limit the entire /kick body.
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
+	return NewTrafficStatsServerWithDiagnostics(secret, nil)
+}
+
+// NewTrafficStatsServerWithDiagnostics additionally records HTTP outcomes in
+// stats when non-nil. The existing process-wide Snapshot is unaffected.
+func NewTrafficStatsServerWithDiagnostics(secret string, stats *HTTPStats) TrafficStatsServer {
 	return &trafficStatsServerImpl{
-		StatsMap:  make(map[string]*trafficStatsEntry),
+		stats:     stats,
+		StatsMap:  make(map[string]trafficStatsEntry),
 		KickMap:   make(map[string]struct{}),
 		OnlineMap: make(map[string]int),
 		StreamMap: make(map[server.HyStream]*server.StreamStats),
@@ -41,8 +109,9 @@ func NewTrafficStatsServer(secret string) TrafficStatsServer {
 }
 
 type trafficStatsServerImpl struct {
+	stats     *HTTPStats
 	Mutex     sync.RWMutex
-	StatsMap  map[string]*trafficStatsEntry
+	StatsMap  map[string]trafficStatsEntry
 	OnlineMap map[string]int
 	StreamMap map[server.HyStream]*server.StreamStats
 	KickMap   map[string]struct{}
@@ -64,13 +133,10 @@ func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) 
 		return false
 	}
 
-	entry, ok := s.StatsMap[id]
-	if !ok {
-		entry = &trafficStatsEntry{}
-		s.StatsMap[id] = entry
-	}
+	entry := s.StatsMap[id]
 	entry.Tx += tx
 	entry.Rx += rx
+	s.StatsMap[id] = entry
 
 	return true
 }
@@ -104,76 +170,111 @@ func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
 	delete(s.StreamMap, stream)
 }
 
+// Observe write failures on every route, including error responses. A write
+// failure takes precedence over the handler's result.
+type observedResponse struct {
+	http.ResponseWriter
+	failure HTTPResult
+}
+
+func (w *observedResponse) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		w.failure = httpFailure(err, HTTPWriteFailed)
+	}
+	return n, err
+}
+
 func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.Secret != "" && r.Header.Get("Authorization") != s.Secret {
+	if s.stats == nil {
+		s.serveHTTP(w, r)
+		return
+	}
+	response := &observedResponse{ResponseWriter: w}
+	result := s.serveHTTP(response, r)
+	if response.failure != "" {
+		result = response.failure
+	}
+	s.stats.record(result)
+}
+
+func (s *trafficStatsServerImpl) serveHTTP(w http.ResponseWriter, r *http.Request) HTTPResult {
+	if r == nil || r.URL == nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return HTTPInvalidRequest
+	}
+	if auth := r.Header.Values("Authorization"); s.Secret != "" && (len(auth) != 1 || auth[0] != s.Secret) {
 		counts.unauthorized.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
+		return HTTPUnauthorized
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/" {
 		writeResponse(w, []byte(indexHTML))
-		return
+		return HTTPSuccess
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/traffic" {
-		s.getTraffic(w, r)
-		return
+		return s.getTraffic(w, r)
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/kick" {
-		s.kick(w, r)
-		return
+		return s.kick(w, r)
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/online" {
-		s.getOnline(w, r)
-		return
+		return s.getOnline(w)
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/dump/streams" {
 		s.getDumpStreams(w, r)
-		return
+		return HTTPSuccess
 	}
 	counts.notFound.Add(1)
 	http.NotFound(w, r)
+	return HTTPNotFound
 }
 
-func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
-	bClear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
-	var jb []byte
-	var err error
+func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) HTTPResult {
+	// Never act on a partial query or an ambiguous clear instruction.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(query["clear"]) > 1 {
+		http.Error(w, "invalid query", http.StatusBadRequest)
+		return HTTPInvalidRequest
+	}
+	bClear, _ := strconv.ParseBool(query.Get("clear"))
+	var stats map[string]trafficStatsEntry
 	if bClear {
 		s.Mutex.Lock()
 		if err := r.Context().Err(); err != nil {
 			s.Mutex.Unlock()
 			recordError(err, &counts.canceled)
 			w.WriteHeader(http.StatusRequestTimeout)
-			return
+			return httpFailure(err, HTTPCanceled)
 		}
-		stats := s.StatsMap
-		s.StatsMap = make(map[string]*trafficStatsEntry)
+		stats = s.StatsMap
+		s.StatsMap = make(map[string]trafficStatsEntry)
 		s.Mutex.Unlock()
-		// Writers now use the new map. The detached entries are immutable.
-		jb, err = json.Marshal(stats)
 	} else {
 		s.Mutex.RLock()
-		jb, err = json.Marshal(s.StatsMap)
+		// Entries are values, so the snapshot shares no counters with writers.
+		stats = maps.Clone(s.StatsMap)
 		s.Mutex.RUnlock()
 	}
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	writeResponse(w, jb)
+	return writeStats(w, stats)
 }
 
-func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
+func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter) HTTPResult {
 	s.Mutex.RLock()
-	jb, err := json.Marshal(s.OnlineMap)
+	online := maps.Clone(s.OnlineMap)
 	s.Mutex.RUnlock()
+	return writeStats(w, online)
+}
+
+func writeStats(w http.ResponseWriter, stats any) HTTPResult {
+	jb, err := json.Marshal(stats)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return HTTPInternalError
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writeResponse(w, jb)
+	return HTTPSuccess
 }
 
 type dumpStreamEntry struct {
@@ -317,10 +418,54 @@ func (b *kickReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func decodeKick(body io.Reader) ([]string, error) {
-	b := &kickReader{Reader: body}
+var errInvalidKick = errors.New("expected a JSON array of strings")
+
+// Pointers distinguish null from the valid empty string.
+type kickIDs []*string
+
+// The decoder has checked JSON syntax, but would silently replace malformed
+// Unicode with U+FFFD. That could disconnect a different user.
+func (ids *kickIDs) UnmarshalJSON(data []byte) error {
+	if !utf8.Valid(data) {
+		return errInvalidKick
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		r := unicodeEscape(data[i:])
+		if !utf16.IsSurrogate(r) {
+			i++ // Skip the escaped character, including a literal backslash.
+			continue
+		}
+		if utf16.DecodeRune(r, unicodeEscape(data[i+6:])) == utf8.RuneError {
+			return errInvalidKick
+		}
+		i += 11 // Two six-byte escapes.
+	}
+	if err := json.Unmarshal(data, (*[]*string)(ids)); err != nil {
+		return err
+	}
+	if *ids == nil || slices.Contains(*ids, nil) {
+		return errInvalidKick
+	}
+	return nil
+}
+
+func unicodeEscape(data []byte) rune {
+	if len(data) < 6 || data[0] != '\\' || data[1] != 'u' {
+		return 0
+	}
+	code, _ := strconv.ParseUint(string(data[2:6]), 16, 16)
+	return rune(code)
+}
+
+func decodeKick(b *kickReader) (kickIDs, error) {
+	if b.Reader == nil {
+		return nil, errInvalidKick
+	}
 	dec := json.NewDecoder(b)
-	var ids []string
+	var ids kickIDs
 	if err := dec.Decode(&ids); err != nil {
 		return nil, err
 	}
@@ -337,34 +482,41 @@ func decodeKick(body io.Reader) ([]string, error) {
 		switch c {
 		case ' ', '\t', '\r', '\n':
 		default:
-			return nil, errors.New("请求体只能包含一个 JSON 数组")
+			return nil, errInvalidKick
 		}
 	}
 }
 
-func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
+func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) HTTPResult {
 	if err := r.Context().Err(); err != nil {
 		recordError(err, &counts.canceled)
 		w.WriteHeader(http.StatusRequestTimeout)
-		return
+		return httpFailure(err, HTTPCanceled)
 	}
-	ids, err := decodeKick(r.Body)
+	body := &kickReader{Reader: r.Body}
+	ids, err := decodeKick(body)
 	if err != nil {
+		result := HTTPInvalidBody
+		if body.err != nil && body.err != io.EOF {
+			err = body.err
+			result = httpFailure(err, HTTPReadFailed)
+		}
 		recordError(err, &counts.invalidBodies)
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		http.Error(w, errInvalidKick.Error(), http.StatusBadRequest)
+		return result
 	}
 	s.Mutex.Lock()
 	if err := r.Context().Err(); err != nil {
 		s.Mutex.Unlock()
 		recordError(err, &counts.canceled)
 		w.WriteHeader(http.StatusRequestTimeout)
-		return
+		return httpFailure(err, HTTPCanceled)
 	}
 	for _, id := range ids {
-		s.KickMap[id] = struct{}{}
+		s.KickMap[*id] = struct{}{}
 	}
 	s.Mutex.Unlock()
 	counts.kicks.Add(1)
 	w.WriteHeader(http.StatusOK)
+	return HTTPSuccess
 }
