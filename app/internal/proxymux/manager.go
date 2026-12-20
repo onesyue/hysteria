@@ -55,18 +55,29 @@ func (m *muxManager) canonicalizeAddrPort(address string) (string, error) {
 	return taddr.String(), nil
 }
 
-func ListenHTTP(address string) (net.Listener, error) {
-	ml, err := globalMuxManager.GetOrCreate(address)
-	if err != nil {
-		return nil, err
+func (m *muxManager) listen(address string, bind func(*muxListener) (net.Listener, error)) (net.Listener, error) {
+	for {
+		ml, err := m.GetOrCreate(address)
+		if err != nil {
+			return nil, err
+		}
+		listener, err := bind(ml)
+		if err != net.ErrClosed {
+			return listener, err
+		}
+		// The last protocol closed between lookup and registration. Wait
+		// outside both locks until its socket and manager key are released.
+		<-ml.released
+		if ml.failed {
+			return nil, err
+		}
 	}
-	return ml.ListenHTTP()
+}
+
+func ListenHTTP(address string) (net.Listener, error) {
+	return globalMuxManager.listen(address, (*muxListener).ListenHTTP)
 }
 
 func ListenSOCKS(address string) (net.Listener, error) {
-	ml, err := globalMuxManager.GetOrCreate(address)
-	if err != nil {
-		return nil, err
-	}
-	return ml.ListenSOCKS()
+	return globalMuxManager.listen(address, (*muxListener).ListenSOCKS)
 }

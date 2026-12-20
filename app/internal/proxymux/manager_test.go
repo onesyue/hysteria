@@ -104,3 +104,27 @@ func (m *muxManager) testAddressExists(address string) bool {
 	_, ok := m.listeners[address]
 	return ok
 }
+
+func TestManagerRebindDuringLastClose(t *testing.T) {
+	m := &muxManager{listeners: make(map[string]*muxListener)}
+	first, err := m.listen(testLocalAddress, (*muxListener).ListenHTTP)
+	require.NoError(t, err)
+	closeListenerOnCleanup(t, first)
+
+	// Force the last Close precisely between lookup and registration.
+	var stale *muxListener
+	second, err := m.listen(testLocalAddress, func(ml *muxListener) (net.Listener, error) {
+		if stale == nil {
+			stale = ml
+			require.NoError(t, first.Close())
+		} else {
+			require.NotSame(t, stale, ml)
+		}
+		return ml.ListenSOCKS()
+	})
+	require.NoError(t, err)
+	closeListenerOnCleanup(t, second)
+	require.True(t, m.testAddressExists(testLocalAddress))
+	require.NoError(t, second.Close())
+	require.False(t, m.testAddressExists(testLocalAddress))
+}
