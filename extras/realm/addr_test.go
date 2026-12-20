@@ -2,6 +2,8 @@ package realm
 
 import (
 	"errors"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -119,6 +121,31 @@ func TestParseAddrInvalid(t *testing.T) {
 			_, err := ParseAddr(tc.raw)
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, tc.err), "expected %v, got %v", tc.err, err)
+		})
+	}
+}
+
+func TestParseAddrRejectsMalformedFields(t *testing.T) {
+	base := url.URL{Scheme: SchemeHTTPS, Host: "example.test", User: url.User("fixture"), Path: "/room"}
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{"invalid path escape", "%xx"},
+		{"empty query marker", "?"},
+		{"invalid local port escape", "?lport=%zz"},
+		{"invalid duplicate", "?lport=1234&lport=%"},
+		{"invalid key", "?st%un=example.test"},
+		{"invalid separator", "?stun=example.test;lport=1234"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, err := ParseAddr(base.String() + tc.suffix)
+			if addr != nil || !errors.Is(err, ErrInvalidAddr) {
+				t.Fatal("未拒绝无效的地址")
+			}
+			if strings.Contains(err.Error(), base.User.String()) {
+				t.Fatal("解析错误包含用户信息")
+			}
 		})
 	}
 }

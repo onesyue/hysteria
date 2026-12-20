@@ -43,7 +43,8 @@ type Addr struct {
 func ParseAddr(s string) (*Addr, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidAddr, err)
+		// url.Parse errors can contain the entire URL, including userinfo.
+		return nil, ErrInvalidAddr
 	}
 
 	rendezvousScheme, defaultPort, err := schemeInfo(u.Scheme)
@@ -60,7 +61,7 @@ func ParseAddr(s string) (*Addr, error) {
 	if err != nil || token == "" {
 		return nil, fmt.Errorf("%w: realm token is required", ErrInvalidAddr)
 	}
-	if u.RawQuery != "" && u.ForceQuery {
+	if u.ForceQuery {
 		return nil, fmt.Errorf("%w: empty query marker is not supported", ErrInvalidAddr)
 	}
 	if u.Fragment != "" || u.RawFragment != "" {
@@ -88,7 +89,11 @@ func ParseAddr(s string) (*Addr, error) {
 		return nil, fmt.Errorf("%w: invalid rendezvous host or port", ErrInvalidAddr)
 	}
 
-	params := cloneValues(u.Query())
+	// URL.Query silently drops malformed pairs, including lport and stun.
+	params, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 查询参数格式无效", ErrInvalidAddr)
+	}
 	localPort, err := parseLocalPort(params["lport"])
 	if err != nil {
 		return nil, err
@@ -164,12 +169,4 @@ func parseRealmID(u *url.URL) (string, error) {
 		return "", fmt.Errorf("%w: realm id must be a single path segment", ErrInvalidAddr)
 	}
 	return realmID, nil
-}
-
-func cloneValues(v url.Values) url.Values {
-	out := make(url.Values, len(v))
-	for k, values := range v {
-		out[k] = append([]string(nil), values...)
-	}
-	return out
 }

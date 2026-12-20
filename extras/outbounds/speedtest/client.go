@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -34,42 +35,39 @@ func (c *Client) Download(dataSize uint32, duration time.Duration, cb func(time.
 		return fmt.Errorf("server rejected download request: %s", msg)
 	}
 
+	buf := make([]byte, chunkSize)
+	startTime := time.Now()
+	if duration > 0 {
+		if err := c.Conn.SetReadDeadline(startTime.Add(duration)); err != nil {
+			return err
+		}
+		defer c.Conn.SetReadDeadline(time.Time{})
+	}
 	addBytes, stop := startProgressReporter(cb)
 	defer stop()
 
-	if duration > 0 {
-		c.Conn.SetReadDeadline(time.Now().Add(duration))
-	}
-
-	buf := make([]byte, chunkSize)
-	startTime := time.Now()
-	var totalBytes uint64
-	remaining := dataSize
-
-	for duration > 0 || remaining > 0 {
-		readSize := uint32(chunkSize)
-		if duration == 0 && remaining < readSize {
-			readSize = remaining
-		}
-		n, err := c.Conn.Read(buf[:readSize])
-		totalBytes += uint64(n)
+	// Timed requests also have a finite length on the wire.
+	remaining := reqSize
+	for remaining > 0 {
+		n, err := c.Conn.Read(buf[:min(remaining, chunkSize)])
+		remaining -= uint32(n)
 		addBytes(uint64(n))
-		if duration == 0 {
-			remaining -= uint32(n)
-		}
 		if err != nil {
 			if duration > 0 {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
 					break
 				}
-			} else if remaining == 0 && err == io.EOF {
+			}
+			if remaining == 0 && err == io.EOF {
 				break
 			}
 			return err
 		}
 	}
 
-	cb(time.Since(startTime), totalBytes, true)
+	elapsed := time.Since(startTime)
+	stop()
+	cb(elapsed, uint64(reqSize-remaining), true)
 	return nil
 }
 
@@ -95,29 +93,23 @@ func (c *Client) Upload(dataSize uint32, duration time.Duration, cb func(time.Du
 		return fmt.Errorf("server rejected upload request: %s", msg)
 	}
 
+	buf := make([]byte, chunkSize)
+	startTime := time.Now()
+	if duration > 0 {
+		if err := c.Conn.SetWriteDeadline(startTime.Add(duration)); err != nil {
+			return err
+		}
+		defer c.Conn.SetWriteDeadline(time.Time{})
+	}
 	addBytes, stop := startProgressReporter(cb)
 	defer stop()
 
-	if duration > 0 {
-		c.Conn.SetWriteDeadline(time.Now().Add(duration))
-	}
-
-	buf := make([]byte, chunkSize)
-	startTime := time.Now()
-	var totalBytes uint64
-	remaining := dataSize
-
-	for duration > 0 || remaining > 0 {
-		writeSize := uint32(chunkSize)
-		if duration == 0 && remaining < writeSize {
-			writeSize = remaining
-		}
-		n, err := c.Conn.Write(buf[:writeSize])
-		totalBytes += uint64(n)
+	// Timed requests also have a finite length on the wire.
+	remaining := reqSize
+	for remaining > 0 {
+		n, err := c.Conn.Write(buf[:min(remaining, chunkSize)])
+		remaining -= uint32(n)
 		addBytes(uint64(n))
-		if duration == 0 {
-			remaining -= uint32(n)
-		}
 		if err != nil {
 			if duration > 0 {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -126,36 +118,55 @@ func (c *Client) Upload(dataSize uint32, duration time.Duration, cb func(time.Du
 			}
 			return err
 		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
 	}
 
-	if duration == 0 {
-		elapsed, received, err := readUploadSummary(c.Conn)
+	elapsed := time.Since(startTime)
+	stop()
+	if duration <= 0 {
+		reported, received, err := readUploadSummary(c.Conn)
 		if err != nil {
 			return err
 		}
+		// The wire duration truncates sub-millisecond uploads to zero.
+		// Use the local measurement when the summary lacks precision.
+		if reported > 0 || received == 0 {
+			elapsed = reported
+		}
 		cb(elapsed, uint64(received), true)
-	} else {
-		cb(time.Since(startTime), totalBytes, true)
+		return nil
 	}
+	cb(elapsed, uint64(reqSize-remaining), true)
 	return nil
 }
 
 func startProgressReporter(cb func(time.Duration, uint64, bool)) (addBytes func(uint64), stop func()) {
 	var counter uint64
 	stopChan := make(chan struct{})
+	done := make(chan struct{})
+	last := time.Now()
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		t := time.Now()
 		for {
 			select {
 			case <-stopChan:
 				return
 			case <-ticker.C:
-				cb(time.Since(t), atomic.SwapUint64(&counter, 0), false)
-				t = time.Now()
+				now := time.Now()
+				elapsed := now.Sub(last)
+				last = now
+				cb(elapsed, atomic.SwapUint64(&counter, 0), false)
 			}
 		}
 	}()
-	return func(n uint64) { atomic.AddUint64(&counter, n) }, func() { close(stopChan) }
+	// Join any in-flight callback before publishing totals or returning.
+	stop = sync.OnceFunc(func() {
+		close(stopChan)
+		<-done
+	})
+	return func(n uint64) { atomic.AddUint64(&counter, n) }, stop
 }
