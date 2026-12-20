@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
@@ -87,6 +89,7 @@ func TestUDPSessionLimitReturnsCapacityAfterIdleAndDialFailure(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	io := &sessionLimitIO{}
 	sm := newUDPSessionManager(io, &idleTestEvents{}, time.Minute, 2)
+	sm.diagnostics = &Diagnostics{}
 	defer sm.cleanup(false)
 	fragment := func(id uint32) *protocol.UDPMessage {
 		return &protocol.UDPMessage{SessionID: id, PacketID: 1, FragCount: 2, Addr: "127.0.0.1:9", Data: []byte("x")}
@@ -111,6 +114,12 @@ func TestUDPSessionLimitReturnsCapacityAfterIdleAndDialFailure(t *testing.T) {
 	if sm.Count() != 2 || sm.m[2] == nil || sm.m[3] == nil {
 		t.Fatal("released capacity not reusable, or old session evicted")
 	}
+	require.Equal(t, DiagnosticsSnapshotWithReasons{
+		DiagnosticsSnapshot: DiagnosticsSnapshot{
+			UDPSessionsOpened: 4, UDPSessionsClosed: 2, UDPIdleCloses: 1, UDPSessionLimitDrops: 1,
+		},
+		UDPErrorCloses: 1,
+	}, sm.diagnostics.SnapshotWithReasons())
 }
 
 func TestUDPSessionLimitRejectsBeforeAnyTrafficAccounting(t *testing.T) {
@@ -145,6 +154,102 @@ func TestUDPSessionLimitRejectsBeforeAnyTrafficAccounting(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blockingCloseIO struct {
+	idleTestIO
+	conn *blockingCloseConn
+}
+
+func (io *blockingCloseIO) UDP(string) (UDPConn, error) { return io.conn, nil }
+
+func TestUDPInvalidDialResultReleasesSlot(t *testing.T) {
+	events := &idleTestEvents{}
+	sm := newUDPSessionManager(&blockingCloseIO{}, events, time.Minute, 1)
+	sm.diagnostics = &Diagnostics{}
+	sm.feed(udpMsg(1))
+	require.Zero(t, sm.Count())
+	require.Equal(t, 1, events.closedCount())
+	require.Equal(t, uint64(1), sm.diagnostics.SnapshotWithReasons().UDPErrorCloses)
+}
+
+func TestUDPDisconnectDiscardsQueuedDatagram(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	msg := udpMsg(1)
+	buf := make([]byte, protocol.MaxUDPSize)
+	logger := &countingTrafficLogger{allow: true}
+	io := &udpIOImpl{
+		Context: ctx, TrafficLogger: logger,
+		Conn: &receiveOnceUDPConn{datagram: buf[:msg.Serialize(buf)]},
+	}
+	got, err := io.ReceiveMessage()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+	require.Zero(t, logger.calls)
+}
+
+type blockingCloseConn struct {
+	*idleTestConn
+	entered, resume chan struct{}
+}
+
+func (c *blockingCloseConn) Close() error {
+	close(c.entered)
+	<-c.resume
+	return c.idleTestConn.Close()
+}
+
+func TestUDPSessionLimitDuringClose(t *testing.T) {
+	conn := &blockingCloseConn{newIdleTestConn(), make(chan struct{}), make(chan struct{})}
+	events := &idleTestEvents{}
+	sm := newUDPSessionManager(&blockingCloseIO{conn: conn}, events, time.Minute, 1)
+	sm.diagnostics = &Diagnostics{}
+	var wg sync.WaitGroup
+	resume := sync.OnceFunc(func() { close(conn.resume) })
+	t.Cleanup(func() {
+		resume()
+		wg.Wait()
+		sm.cleanup(false)
+		sm.workers.Wait()
+	})
+	sm.feed(udpMsg(1))
+	entry := sm.m[1]
+	entry.Last.Set(time.Now().Add(-2 * time.Minute))
+	wg.Go(func() { sm.cleanup(true) })
+	expectTrafficSignal(t, conn.entered, "idle socket close")
+	for range 8 {
+		wg.Go(func() { entry.CloseWithErr(net.ErrClosed) })
+		wg.Go(func() { sm.cleanup(true) })
+	}
+
+	// The closing socket still occupies its slot, but can't forward traffic.
+	msg := udpMsg(1)
+	buf := make([]byte, protocol.MaxUDPSize)
+	logger := &countingTrafficLogger{allow: true}
+	io := &udpIOImpl{
+		Conn:          &receiveOnceUDPConn{datagram: buf[:msg.Serialize(buf)]},
+		TrafficLogger: logger, CanAdmitSession: sm.canAdmit,
+	}
+	got, err := io.ReceiveMessage()
+	require.Error(t, err)
+	require.Nil(t, got)
+	require.Zero(t, logger.calls)
+	require.False(t, sm.canAdmit(2))
+	require.Equal(t, 1, sm.Count())
+	resume()
+	wg.Wait()
+	sm.workers.Wait()
+	require.Equal(t, 1, events.closedCount())
+	require.Zero(t, sm.Count())
+	require.Equal(t, DiagnosticsSnapshotWithReasons{
+		DiagnosticsSnapshot: DiagnosticsSnapshot{
+			UDPSessionsOpened: 1, UDPSessionsClosed: 1, UDPIdleCloses: 1, UDPSessionLimitDrops: 1,
+		},
+		UDPClosingDrops: 1,
+	}, sm.diagnostics.SnapshotWithReasons())
+	require.True(t, sm.canAdmit(1))
+	require.True(t, sm.canAdmit(2))
 }
 
 func TestUDPSessionLimitConcurrentExpiryAndSocketClose(t *testing.T) {

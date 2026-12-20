@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/apernet/hysteria/core/v2/internal/pmtud"
 	"github.com/apernet/hysteria/core/v2/internal/utils"
 	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/quicvarint"
 )
 
 const (
@@ -53,22 +56,31 @@ type Config struct {
 	// unauthenticated connection lives until the QUIC idle timeout, however
 	// many HTTP/3 requests it keeps sending to the masquerade handler.
 	AuthTimeout time.Duration
-	// Diagnostics optionally collects aggregate pre-auth and UDP session
-	// counters. Leave nil to disable collection.
+	// Diagnostics optionally collects aggregate pre-auth, UDP session and
+	// stream copy counters. Leave nil to disable collection.
 	Diagnostics *Diagnostics
 }
 
 // Diagnostics collects counters across the servers configured to use it.
 // Its zero value is ready for use. Do not copy it after first use.
 type Diagnostics struct {
-	preAuthReceiveRefusals atomic.Uint64
-	authTimeouts           atomic.Uint64
-	authSuccesses          atomic.Uint64
-	authRejections         atomic.Uint64
-	udpSessionsOpened      atomic.Uint64
-	udpSessionsClosed      atomic.Uint64
-	udpIdleCloses          atomic.Uint64
-	udpSessionLimitDrops   atomic.Uint64
+	preAuthReceiveRefusals      atomic.Uint64
+	malformedAuthRequests       atomic.Uint64
+	authTimeouts                atomic.Uint64
+	authSuccesses               atomic.Uint64
+	authenticatorRejections     atomic.Uint64
+	connectionTrackerRejections atomic.Uint64
+	udpSessionsOpened           atomic.Uint64
+	udpSessionsClosed           atomic.Uint64
+	udpIdleCloses               atomic.Uint64
+	udpSessionLimitDrops        atomic.Uint64
+	udpClosingDrops             atomic.Uint64
+	udpErrorCloses              atomic.Uint64
+	streamCopyEOFs              atomic.Uint64
+	streamCopyErrors            atomic.Uint64
+	streamCopyRejections        atomic.Uint64
+	streamCopyDisconnects       atomic.Uint64
+	streamCopyCancellations     atomic.Uint64
 }
 
 // DiagnosticsSnapshot holds cumulative counts without client or session identifiers.
@@ -86,47 +98,127 @@ type DiagnosticsSnapshot struct {
 // Snapshot returns a detached copy. Each counter is sampled independently
 // and may advance during the read. A nil receiver returns zero counts.
 func (d *Diagnostics) Snapshot() DiagnosticsSnapshot {
+	return d.SnapshotWithReasons().DiagnosticsSnapshot
+}
+
+// DiagnosticsSnapshotWithReasons keeps the original snapshot layout intact
+// for callers that construct or compare DiagnosticsSnapshot values.
+type DiagnosticsSnapshotWithReasons struct {
+	DiagnosticsSnapshot
+	MalformedAuthRequests       uint64 // Invalid headers never reach the authenticator.
+	AuthenticatorRejections     uint64 // Authenticator denied the request.
+	ConnectionTrackerRejections uint64 // Authentication succeeded but registration was refused.
+	UDPClosingDrops             uint64 // Packets for closing sockets, separate from session-limit drops.
+	UDPErrorCloses              uint64 // Sessions terminated by hook, dial or forwarding errors.
+
+	// One terminal outcome per bidirectional copy, after both workers exit.
+	StreamCopyEOFs          uint64
+	StreamCopyErrors        uint64
+	StreamCopyRejections    uint64 // Logger rejected just this stream.
+	StreamCopyDisconnects   uint64 // Logger requested a connection close.
+	StreamCopyCancellations uint64 // Transport canceled during copy.
+}
+
+// SnapshotWithReasons includes malformed requests, the breakdown of
+// AuthRejections, UDP teardown and stream copy outcomes.
+func (d *Diagnostics) SnapshotWithReasons() DiagnosticsSnapshotWithReasons {
 	if d == nil {
-		return DiagnosticsSnapshot{}
+		return DiagnosticsSnapshotWithReasons{}
 	}
-	return DiagnosticsSnapshot{
-		PreAuthReceiveRefusals: d.preAuthReceiveRefusals.Load(),
-		AuthTimeouts:           d.authTimeouts.Load(),
-		AuthSuccesses:          d.authSuccesses.Load(),
-		AuthRejections:         d.authRejections.Load(),
-		// Read subsets first to preserve idle <= closed <= opened during churn.
-		UDPIdleCloses:        d.udpIdleCloses.Load(),
-		UDPSessionsClosed:    d.udpSessionsClosed.Load(),
-		UDPSessionsOpened:    d.udpSessionsOpened.Load(),
-		UDPSessionLimitDrops: d.udpSessionLimitDrops.Load(),
+	authenticator := d.authenticatorRejections.Load()
+	tracker := d.connectionTrackerRejections.Load()
+	return DiagnosticsSnapshotWithReasons{
+		UDPErrorCloses: d.udpErrorCloses.Load(),
+		DiagnosticsSnapshot: DiagnosticsSnapshot{
+			PreAuthReceiveRefusals: d.preAuthReceiveRefusals.Load(),
+			AuthTimeouts:           d.authTimeouts.Load(),
+			AuthSuccesses:          d.authSuccesses.Load(),
+			AuthRejections:         authenticator + tracker,
+			// Read subsets first to preserve idle <= closed <= opened during churn.
+			UDPIdleCloses:        d.udpIdleCloses.Load(),
+			UDPSessionsClosed:    d.udpSessionsClosed.Load(),
+			UDPSessionsOpened:    d.udpSessionsOpened.Load(),
+			UDPSessionLimitDrops: d.udpSessionLimitDrops.Load(),
+		},
+		AuthenticatorRejections:     authenticator,
+		ConnectionTrackerRejections: tracker,
+		MalformedAuthRequests:       d.malformedAuthRequests.Load(),
+		UDPClosingDrops:             d.udpClosingDrops.Load(),
+		StreamCopyEOFs:              d.streamCopyEOFs.Load(),
+		StreamCopyErrors:            d.streamCopyErrors.Load(),
+		StreamCopyRejections:        d.streamCopyRejections.Load(),
+		StreamCopyDisconnects:       d.streamCopyDisconnects.Load(),
+		StreamCopyCancellations:     d.streamCopyCancellations.Load(),
 	}
+}
+
+// A typed nil inside a network interface is not equal to nil.
+func isNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func fillReceiveWindow(initial, limit *uint64, defaultSize uint64, kind string) error {
+	// Initial flow control credits are encoded as QUIC variable-length integers.
+	const bounds = "must be at least 16384 and fit a QUIC variable-length integer"
+	if *initial != 0 && (*initial < 16384 || *initial > quicvarint.Max) {
+		return errors.ConfigError{Field: "QUICConfig.Initial" + kind + "ReceiveWindow", Reason: bounds}
+	}
+	if *limit != 0 && (*limit < 16384 || *limit > quicvarint.Max) {
+		return errors.ConfigError{Field: "QUICConfig.Max" + kind + "ReceiveWindow", Reason: bounds}
+	}
+	// Honor a single explicit bound when filling the other from defaults.
+	if *limit == 0 {
+		*limit = max(defaultSize, *initial)
+	}
+	if *initial == 0 {
+		*initial = min(defaultSize, *limit)
+	}
+	if *initial > *limit {
+		return errors.ConfigError{Field: "QUICConfig.Max" + kind + "ReceiveWindow", Reason: "must not be smaller than the initial receive window"}
+	}
+	return nil
 }
 
 // fill fills the fields that are not set by the user with default values when possible,
 // and returns an error if the user has not set a required field, or if a field is invalid.
 func (c *Config) fill() error {
+	if c == nil {
+		return errors.ConfigError{Field: "Config", Reason: "must be set"}
+	}
 	if len(c.TLSConfig.Certificates) == 0 && c.TLSConfig.GetCertificate == nil {
 		return errors.ConfigError{Field: "TLSConfig", Reason: "must set at least one of Certificates or GetCertificate"}
 	}
-	if c.QUICConfig.InitialStreamReceiveWindow == 0 {
-		c.QUICConfig.InitialStreamReceiveWindow = defaultStreamReceiveWindow
-	} else if c.QUICConfig.InitialStreamReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.InitialStreamReceiveWindow", Reason: "must be at least 16384"}
+	// Detect typed nils once at setup, before invoking any callbacks or
+	// taking ownership of the socket. Plain nil keeps the optional defaults.
+	for _, option := range []struct {
+		field string
+		value any
+	}{
+		{"Cleanup", c.Cleanup},
+		{"RequestHook", c.RequestHook},
+		{"Outbound", c.Outbound},
+		{"EventLogger", c.EventLogger},
+		{"TrafficLogger", c.TrafficLogger},
+		{"MasqHandler", c.MasqHandler},
+	} {
+		if option.value != nil && isNil(option.value) {
+			return errors.ConfigError{Field: option.field, Reason: "must not contain a typed nil"}
+		}
 	}
-	if c.QUICConfig.MaxStreamReceiveWindow == 0 {
-		c.QUICConfig.MaxStreamReceiveWindow = defaultStreamReceiveWindow
-	} else if c.QUICConfig.MaxStreamReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.MaxStreamReceiveWindow", Reason: "must be at least 16384"}
+	q := &c.QUICConfig
+	if err := fillReceiveWindow(&q.InitialStreamReceiveWindow, &q.MaxStreamReceiveWindow, defaultStreamReceiveWindow, "Stream"); err != nil {
+		return err
 	}
-	if c.QUICConfig.InitialConnectionReceiveWindow == 0 {
-		c.QUICConfig.InitialConnectionReceiveWindow = defaultConnReceiveWindow
-	} else if c.QUICConfig.InitialConnectionReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.InitialConnectionReceiveWindow", Reason: "must be at least 16384"}
-	}
-	if c.QUICConfig.MaxConnectionReceiveWindow == 0 {
-		c.QUICConfig.MaxConnectionReceiveWindow = defaultConnReceiveWindow
-	} else if c.QUICConfig.MaxConnectionReceiveWindow < 16384 {
-		return errors.ConfigError{Field: "QUICConfig.MaxConnectionReceiveWindow", Reason: "must be at least 16384"}
+	if err := fillReceiveWindow(&q.InitialConnectionReceiveWindow, &q.MaxConnectionReceiveWindow, defaultConnReceiveWindow, "Connection"); err != nil {
+		return err
 	}
 	if c.QUICConfig.MaxIdleTimeout == 0 {
 		c.QUICConfig.MaxIdleTimeout = defaultMaxIdleTimeout
@@ -156,17 +248,17 @@ func (c *Config) fill() error {
 			return errors.ConfigError{Field: "CongestionConfig.BBRProfile", Reason: err.Error()}
 		}
 	}
-	if c.Conn == nil {
+	if isNil(c.Conn) {
 		return errors.ConfigError{Field: "Conn", Reason: "must be set"}
 	}
 	if c.Outbound == nil {
 		c.Outbound = &defaultOutbound{}
 	}
-	if c.BandwidthConfig.MaxTx != 0 && c.BandwidthConfig.MaxTx < 65536 {
-		return errors.ConfigError{Field: "BandwidthConfig.MaxTx", Reason: "must be at least 65536"}
+	if rate := c.BandwidthConfig.MaxTx; rate != 0 && (rate < 65536 || rate > math.MaxInt64) {
+		return errors.ConfigError{Field: "BandwidthConfig.MaxTx", Reason: "must be zero or between 65536 and MaxInt64"}
 	}
-	if c.BandwidthConfig.MaxRx != 0 && c.BandwidthConfig.MaxRx < 65536 {
-		return errors.ConfigError{Field: "BandwidthConfig.MaxRx", Reason: "must be at least 65536"}
+	if rate := c.BandwidthConfig.MaxRx; rate != 0 && (rate < 65536 || rate > math.MaxInt64) {
+		return errors.ConfigError{Field: "BandwidthConfig.MaxRx", Reason: "must be zero or between 65536 and MaxInt64"}
 	}
 	if c.UDPIdleTimeout == 0 {
 		c.UDPIdleTimeout = defaultUDPIdleTimeout
@@ -178,7 +270,7 @@ func (c *Config) fill() error {
 	} else if c.MaxUDPSessions < 0 {
 		return errors.ConfigError{Field: "MaxUDPSessions", Reason: "must be positive or zero for the default"}
 	}
-	if c.Authenticator == nil {
+	if isNil(c.Authenticator) {
 		return errors.ConfigError{Field: "Authenticator", Reason: "must be set"}
 	}
 	if c.AuthTimeout < 0 || (c.AuthTimeout > 0 && c.AuthTimeout < time.Second) {

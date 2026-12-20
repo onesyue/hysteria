@@ -5,10 +5,12 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -85,6 +87,26 @@ func NewServer(config *Config) (Server, error) {
 		preAuth.diagnostics = config.Diagnostics
 	}
 	preAuth.wrapQUICConfig(quicConfig)
+	s := &serverImpl{
+		config:    config,
+		conns:     make(map[*quic.Conn]*h3sHandler),
+		closeDone: make(chan struct{}),
+		preAuth:   preAuth,
+	}
+	// QUIC cancels the connection context only after the close callback.
+	// Invalidate pending auth first, even if the embedder delays that callback.
+	// Never wait for authMutex here: registration may itself close the connection.
+	nextClosed := quicConfig.NotifyConnectionClosed
+	quicConfig.NotifyConnectionClosed = func(conn *quic.Conn) {
+		s.mutex.Lock()
+		if h := s.conns[conn]; h != nil {
+			h.authState.CompareAndSwap(authPending, authClosed)
+		}
+		s.mutex.Unlock()
+		if nextClosed != nil {
+			nextClosed(conn)
+		}
+	}
 	tr := &quic.Transport{
 		Conn:       config.Conn,
 		DisableGSO: config.QUICConfig.DisableGSO,
@@ -111,14 +133,9 @@ func NewServer(config *Config) (Server, error) {
 		}
 		return nil, err
 	}
-	return &serverImpl{
-		config:    config,
-		tr:        tr,
-		listener:  listener,
-		conns:     make(map[*quic.Conn]struct{}),
-		closeDone: make(chan struct{}),
-		preAuth:   preAuth,
-	}, nil
+	s.tr = tr
+	s.listener = listener
+	return s, nil
 }
 
 type serverImpl struct {
@@ -128,7 +145,7 @@ type serverImpl struct {
 
 	mutex     sync.Mutex
 	closing   bool
-	conns     map[*quic.Conn]struct{}
+	conns     map[*quic.Conn]*h3sHandler
 	serveWG   sync.WaitGroup
 	handlerWG sync.WaitGroup
 
@@ -164,10 +181,11 @@ func (s *serverImpl) Serve() error {
 			_ = conn.CloseWithError(closeErrCodeOK, "")
 			continue
 		}
-		s.conns[conn] = struct{}{}
+		handler := newH3sHandler(s.config, conn)
+		s.conns[conn] = handler
 		s.handlerWG.Add(1)
 		s.mutex.Unlock()
-		go s.serveClient(newH3sHandler(s.config, conn))
+		go s.serveClient(handler)
 	}
 }
 
@@ -187,7 +205,8 @@ func (s *serverImpl) Close() error {
 
 		s.mutex.Lock()
 		conns := make([]*quic.Conn, 0, len(s.conns))
-		for conn := range s.conns {
+		for conn, handler := range s.conns {
+			handler.authState.CompareAndSwap(authPending, authClosed)
 			conns = append(conns, conn)
 		}
 		s.mutex.Unlock()
@@ -263,18 +282,26 @@ func (s *serverImpl) handleClient(handler *h3sHandler) {
 	s.preAuth.forget(conn)
 }
 
+const (
+	authPending uint32 = iota
+	authAccepted
+	authClosed
+)
+
 type h3sHandler struct {
 	config *Config
 	conn   *quic.Conn
 
-	authenticated bool
-	authDeadline  time.Time
-	authTimer     *time.Timer
-	authMutex     sync.Mutex
-	authID        string
-	preAuth       *preAuthReceive
-	untrack       func()
-	connID        uint32 // a random id for dump streams
+	// Only pending auth can be invalidated. Accepted connections still need
+	// to publish their disconnect event when finish runs.
+	authState    atomic.Uint32
+	authDeadline time.Time
+	authTimer    *time.Timer
+	authMutex    sync.Mutex
+	authID       string
+	preAuth      *preAuthReceive
+	untrack      func()
+	connID       uint32 // a random id for dump streams
 
 	backgroundWG sync.WaitGroup
 }
@@ -284,7 +311,7 @@ func (h *h3sHandler) finish() (authenticated bool, authID string, untrack func()
 	defer h.authMutex.Unlock()
 	untrack = h.untrack
 	h.untrack = nil
-	return h.authenticated, h.authID, untrack
+	return h.authState.Load() == authAccepted, h.authID, untrack
 }
 
 // stopAuthTimer arbitrates publication against expiry. Only the winner of
@@ -303,9 +330,10 @@ func (h *h3sHandler) stopAuthTimer() bool {
 	return true
 }
 
-func (h *h3sHandler) authTimedOut() bool {
+func (h *h3sHandler) authAborted() bool {
 	// The deadline may have passed before the timer callback is scheduled.
-	return h.authTimer != nil && !time.Now().Before(h.authDeadline)
+	return h.authState.Load() == authClosed || h.conn.Context().Err() != nil ||
+		(h.authTimer != nil && !time.Now().Before(h.authDeadline))
 }
 
 func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
@@ -319,7 +347,7 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 		h.backgroundWG.Add(1)
 		h.authTimer = time.AfterFunc(time.Until(h.authDeadline), func() {
 			defer h.backgroundWG.Done()
-			if conn.Context().Err() == nil {
+			if conn.Context().Err() == nil && h.authState.CompareAndSwap(authPending, authClosed) {
 				if d := config.Diagnostics; d != nil {
 					d.authTimeouts.Add(1)
 				}
@@ -331,15 +359,22 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 }
 
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
-		h.authMutex.Lock()
-		defer h.authMutex.Unlock()
-		if h.authTimedOut() {
-			// AuthTimeout already closed this connection (yue fork).
+	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL != nil && r.URL.Path == protocol.URLPath {
+		authReq, valid := parseAuthRequest(r.Header)
+		if !valid {
+			if d := h.config.Diagnostics; d != nil {
+				d.malformedAuthRequests.Add(1)
+			}
 			h.masqHandler(w, r)
 			return
 		}
-		if h.authenticated {
+		h.authMutex.Lock()
+		defer h.authMutex.Unlock()
+		if h.authAborted() {
+			h.masqHandler(w, r)
+			return
+		}
+		if h.authState.Load() == authAccepted {
 			// Already authenticated
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 				UDPEnabled: !h.config.DisableUDP,
@@ -349,12 +384,12 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(protocol.StatusAuthOK)
 			return
 		}
-		authReq := protocol.AuthRequestFromHeader(r.Header)
 		actualTx := authReq.Rx
 		ok, id := h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
-		if h.authTimedOut() {
+		if h.authAborted() {
 			return
 		}
+		authOK := ok
 		var untrack func()
 		if tracker, tracking := h.config.TrafficLogger.(ConnectionTracker); ok && tracking {
 			// Authorization can change between Authenticate and registration.
@@ -362,7 +397,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 			})
 		}
-		if h.authTimedOut() || (ok && !h.stopAuthTimer()) {
+		if h.authAborted() || (ok && (!h.stopAuthTimer() || !h.authState.CompareAndSwap(authPending, authAccepted))) {
 			if untrack != nil {
 				untrack()
 			}
@@ -371,7 +406,6 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ok {
 			// Publish the authenticated state only after registration succeeds.
 			h.untrack = untrack
-			h.authenticated = true
 			h.authID = id
 			h.preAuth.markAuthenticated(h.conn)
 			if d := h.config.Diagnostics; d != nil {
@@ -442,7 +476,11 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				untrack()
 			}
 			if d := h.config.Diagnostics; d != nil {
-				d.authRejections.Add(1)
+				if authOK {
+					d.connectionTrackerRejections.Add(1)
+				} else {
+					d.authenticatorRejections.Add(1)
+				}
 			}
 			h.masqHandler(w, r)
 		}
@@ -454,7 +492,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
 	h.authMutex.Lock()
-	authenticated, authID := h.authenticated, h.authID
+	authenticated, authID := h.authState.Load() == authAccepted, h.authID
 	h.authMutex.Unlock()
 	if err != nil || !authenticated {
 		return false, nil
@@ -494,6 +532,20 @@ func (h *h3sHandler) clientAddr() net.Addr {
 
 func (h *h3sHandler) handleTCPRequest(stream *utils.QStream, authID string) {
 	h.handleTCPStream(stream, authID)
+}
+
+func acceptTCPStream(stream tcpRequestStream, message string) error {
+	err := protocol.WriteTCPResponse(stream, true, message)
+	if err == nil {
+		return nil
+	}
+	// A fast-open client can finish its upload and cancel the response
+	// before we acknowledge it. Its request body is still readable.
+	var streamErr *quic.StreamError
+	if errors.As(err, &streamErr) && streamErr.Remote && streamErr.ErrorCode == 0 {
+		return nil
+	}
+	return err
 }
 
 func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
@@ -540,7 +592,10 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 			if streamStats != nil {
 				streamStats.State.Store(StreamStateHooking)
 			}
-			_ = protocol.WriteTCPResponse(stream, true, "RequestHook enabled")
+			if err := acceptTCPStream(stream, "RequestHook enabled"); err != nil {
+				_ = stream.Close()
+				return
+			}
 			putback, err = h.config.RequestHook.TCP(stream, &reqAddr)
 			if err != nil {
 				_ = stream.Close()
@@ -550,6 +605,17 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 				streamStats.setHookedReqAddr(reqAddr)
 			}
 		}
+	}
+	// Stream.Context describes the send side only. STOP_SENDING can arrive
+	// before the final upload bytes, so only a disconnected client should
+	// abort target I/O in both directions.
+	ctx := stream.Context()
+	if h.conn != nil {
+		ctx = h.conn.Context()
+	}
+	if ctx.Err() != nil {
+		_ = stream.Close()
+		return
 	}
 	clientAddr := h.clientAddr()
 	// Log the event
@@ -564,6 +630,9 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 		AuthID:     authID,
 		ClientAddr: clientAddr,
 	}, reqAddr)
+	if err == nil && isNil(tConn) {
+		err = errors.New("TCP outbound returned a nil connection")
+	}
 	if err != nil {
 		if !hooked {
 			_ = protocol.WriteTCPResponse(stream, false, err.Error())
@@ -575,31 +644,51 @@ func (h *h3sHandler) handleTCPStream(stream tcpRequestStream, authID string) {
 		}
 		return
 	}
-	if !hooked {
-		_ = protocol.WriteTCPResponse(stream, true, "Connected")
+	err = ctx.Err()
+	if !hooked && err == nil {
+		err = acceptTCPStream(stream, "Connected")
 	}
-	if streamStats != nil {
+	if streamStats != nil && err == nil {
 		streamStats.State.Store(StreamStateEstablished)
 	}
-	// Put back the data if the hook requested
-	if len(putback) > 0 {
-		n, _ := tConn.Write(putback)
+	targetClosed := false
+	if len(putback) > 0 && err == nil {
+		// No copy worker is running yet to interrupt a blocked putback.
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = tConn.Close()
+			close(done)
+		})
+		var n int
+		n, err = tConn.Write(putback)
+		if !stop() {
+			<-done
+			targetClosed = true
+			err = ctx.Err()
+		} else if err == nil && n != len(putback) {
+			err = io.ErrShortWrite
+		}
 		if streamStats != nil {
 			streamStats.Tx.Add(uint64(n))
 		}
 	}
-	// Start proxying
-	if trafficLogger != nil {
-		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
+	// Both copy paths take ownership of the target and join both directions.
+	if err != nil {
+		if !targetClosed {
+			_ = tConn.Close()
+		}
 	} else {
-		// Use the fast path if no traffic logger is set
-		err = copyTwoWay(stream, tConn)
+		if trafficLogger != nil {
+			err = copyTwoWayEx(ctx, authID, stream, tConn, trafficLogger, streamStats)
+		} else {
+			err = copyTwoWay(ctx, stream, tConn)
+		}
+		h.config.Diagnostics.recordStreamCopy(ctx, err)
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)
 	}
 	// Cleanup
-	_ = tConn.Close()
 	_ = stream.Close()
 	// Disconnect the client if TrafficLogger requested
 	if err == errDisconnect && h.conn != nil {
@@ -648,10 +737,18 @@ type udpIOImpl struct {
 }
 
 func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
+	ctx := io.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
-		msg, err := io.Conn.ReceiveDatagram(context.Background())
+		msg, err := io.Conn.ReceiveDatagram(ctx)
 		if err != nil {
 			// Connection error, this will stop the session manager
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			// A queued datagram can win the race with disconnect.
 			return nil, err
 		}
 		udpMsg, err := protocol.ParseUDPMessageReuseAddr(msg, io.lastAddr)

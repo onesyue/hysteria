@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -47,7 +48,7 @@ type udpSessionEntry struct {
 	held     []*protocol.UDPMessage // Messages held back until the hook is done with them
 	conn     UDPConn
 	connLock sync.Mutex
-	closed   bool
+	closed   atomic.Bool // Also read by admission without taking connLock.
 
 	aclCache map[string]error
 }
@@ -83,13 +84,13 @@ func (e *udpSessionEntry) closeBefore(err error, cutoff time.Time) {
 	e.connLock.Lock()
 
 	idle := !cutoff.IsZero()
-	if e.closed || (idle && !e.Last.Get().Before(cutoff)) {
+	if e.closed.Load() || (idle && !e.Last.Get().Before(cutoff)) {
 		// Already closed, or active again since the idle scan.
 		e.connLock.Unlock()
 		return
 	}
 
-	e.closed = true
+	e.closed.Store(true)
 	conn := e.conn
 	e.connLock.Unlock()
 
@@ -102,7 +103,7 @@ func (e *udpSessionEntry) closeBefore(err error, cutoff time.Time) {
 func (e *udpSessionEntry) touch() bool {
 	e.connLock.Lock()
 	defer e.connLock.Unlock()
-	if e.closed {
+	if e.closed.Load() {
 		return false
 	}
 	e.Last.Set(time.Now())
@@ -200,12 +201,15 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 	// We need this lock to ensure not to create conn after session exit
 	e.connLock.Lock()
 
-	if e.closed {
+	if e.closed.Load() {
 		e.connLock.Unlock()
 		return errors.New("session is closed")
 	}
 
 	conn, err := e.DialFunc(addr)
+	if err == nil && isNil(conn) {
+		err = errors.New("UDP outbound returned a nil connection")
+	}
 	if err != nil {
 		// Fail fast if DialFunc failed
 		// (usually indicates the connection has been rejected by the ACL)
@@ -435,7 +439,18 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 func (m *udpSessionManager) canAdmit(id uint32) bool {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
-	if m.m[id] != nil || len(m.m) < m.maxSessions {
+	if entry := m.m[id]; entry != nil {
+		// Close can block. Keep its slot reserved until the socket is gone,
+		// but don't bill packets that Feed would discard in the meantime.
+		if entry.closed.Load() {
+			if d := m.diagnostics; d != nil {
+				d.udpClosingDrops.Add(1)
+			}
+			return false
+		}
+		return true
+	}
+	if len(m.m) < m.maxSessions {
 		return true
 	}
 	m.recordLimitDrop()
@@ -478,6 +493,8 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 					d.udpSessionsClosed.Add(1)
 					if idle {
 						d.udpIdleCloses.Add(1)
+					} else if err != nil {
+						d.udpErrorCloses.Add(1)
 					}
 				}
 			}

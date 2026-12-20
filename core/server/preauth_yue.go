@@ -1,11 +1,44 @@
 package server
 
 import (
+	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
 	"github.com/apernet/quic-go"
+
+	"github.com/apernet/hysteria/core/v2/internal/protocol"
 )
+
+// An omitted rate still means automatic bandwidth detection. The
+// authenticator owns the policy for empty credentials. Never silently use
+// the first of two competing values or a saturated rate after overflow.
+func parseAuthRequest(header http.Header) (protocol.AuthRequest, bool) {
+	var req protocol.AuthRequest
+	auth := header.Values(protocol.RequestHeaderAuth)
+	rx := header.Values(protocol.CommonHeaderCCRX)
+	if len(auth) > 1 || len(rx) > 1 {
+		return req, false
+	}
+	if len(auth) == 1 {
+		for i := range len(auth[0]) {
+			if b := auth[0][i]; (b < ' ' && b != '\t') || b == 0x7f {
+				return req, false
+			}
+		}
+		req.Auth = auth[0]
+	}
+	if len(rx) == 1 {
+		// The congestion controller stores bytes per second in a signed ByteCount.
+		rate, err := strconv.ParseUint(rx[0], 10, 63)
+		if err != nil {
+			return protocol.AuthRequest{}, false
+		}
+		req.Rx = rate
+	}
+	return req, true
+}
 
 // preAuthReceive enforces QUICConfig.PreAuthReceiveLimit (yue fork): the
 // received-but-unread bytes one connection may hold before it authenticates.
@@ -115,7 +148,7 @@ func (p *preAuthReceive) tracked(conn *quic.Conn) bool {
 // wrapQUICConfig installs the pre-auth cap in front of the embedder's
 // receive-memory callbacks. With a nil receiver nothing changes.
 func (p *preAuthReceive) wrapQUICConfig(qc *quic.Config) {
-	if p == nil {
+	if p == nil || qc == nil {
 		return
 	}
 	nextAllow := qc.AllowConnectionReceive
