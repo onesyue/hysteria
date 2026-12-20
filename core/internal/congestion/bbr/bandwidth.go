@@ -36,6 +36,9 @@ func BandwidthFromDelta(bytes congestion.ByteCount, delta time.Duration) Bandwid
 }
 
 func (b Bandwidth) withGain(gain float64) Bandwidth {
+	if b == 0 || gain <= 0 || math.IsNaN(gain) {
+		return 0
+	}
 	scaled := float64(b) * gain
 	if scaled >= math.MaxUint64 {
 		return infBandwidth

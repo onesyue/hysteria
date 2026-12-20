@@ -34,6 +34,7 @@ func TestBandwidthArithmetic(t *testing.T) {
 	if bdpFromRttAndBandwidth(time.Second, rate) != 1_250_000_000 ||
 		bytesFromBandwidthAndTimeDelta(rate, -1) != 0 ||
 		bytesFromBandwidthAndTimeDelta(infBandwidth, math.MaxInt64) != math.MaxInt64 ||
+		Bandwidth(rate).withGain(-1) != 0 || Bandwidth(rate).withGain(math.NaN()) != 0 ||
 		infBandwidth.withGain(2) != infBandwidth {
 		t.Fatal("invalid bandwidth product")
 	}

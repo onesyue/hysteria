@@ -21,10 +21,9 @@ import (
 // inserted in order, though removing all elements of the queue will return it
 // to its initial state.
 //
-// Note that this data structure is inherently hazardous, since an addition of
-// just two entries will cause it to consume all of the memory available.
-// Because of that, it is not a general-purpose container and should not be used
-// as one.
+// Bound the span, including gaps for untracked packets. Leave room beyond
+// quic-go's sent packet history without allocating for arbitrary jumps.
+const maxPacketQueueSlots = 4 * congestion.MaxCongestionWindowPackets
 
 type entryWrapper[T any] struct {
 	present bool
@@ -50,33 +49,25 @@ func newPacketNumberIndexedQueue[T any](size int) *packetNumberIndexedQueue[T] {
 // Emplace inserts data associated |packet_number| into (or past) the end of the
 // queue, filling up the missing intermediate entries as necessary.  Returns
 // true if the element has been inserted successfully, false if it was already
-// in the queue or inserted out of order.
+// in the queue, out of order, invalid, or beyond the bounded span.
 func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumber, entry *T) bool {
-	if packetNumber == invalidPacketNumber || entry == nil {
+	if packetNumber < 0 || entry == nil {
 		return false
 	}
 
 	if p.IsEmpty() {
-		p.entries.PushBack(entryWrapper[T]{
-			present: true,
-			entry:   *entry,
-		})
-		p.numberOfPresentEntries = 1
 		p.firstPacket = packetNumber
-		return true
-	}
-
-	// Do not allow insertion out-of-order.
-	if packetNumber <= p.LastPacket() {
+	} else if packetNumber <= p.LastPacket() {
 		return false
 	}
 
-	// Handle potentially missing elements.
-	offset := int(packetNumber - p.FirstPacket())
-	if gap := offset - p.entries.Len(); gap > 0 {
-		for i := 0; i < gap; i++ {
-			p.entries.PushBack(entryWrapper[T]{})
-		}
+	// Check in packet-number width before narrowing to int on 32-bit hosts.
+	offset := packetNumber - p.firstPacket
+	if offset >= maxPacketQueueSlots {
+		return false
+	}
+	for gap := int(offset) - p.entries.Len(); gap > 0; gap-- {
+		p.entries.PushBack(entryWrapper[T]{})
 	}
 
 	p.entries.PushBack(entryWrapper[T]{
@@ -108,10 +99,10 @@ func (p *packetNumberIndexedQueue[T]) Remove(packetNumber congestion.PacketNumbe
 	if f != nil {
 		f(ew.entry)
 	}
-	ew.present = false
+	*ew = entryWrapper[T]{}
 	p.numberOfPresentEntries--
 
-	if packetNumber == p.FirstPacket() {
+	if packetNumber == p.firstPacket {
 		p.clearup()
 	}
 
@@ -122,18 +113,10 @@ func (p *packetNumberIndexedQueue[T]) Remove(packetNumber congestion.PacketNumbe
 // Unused slots in the front are also removed, which means when the function
 // returns, |first_packet()| can be larger than |packet_number|.
 func (p *packetNumberIndexedQueue[T]) RemoveUpTo(packetNumber congestion.PacketNumber) {
-	for !p.entries.Empty() &&
-		p.firstPacket != invalidPacketNumber &&
-		p.firstPacket < packetNumber {
-		if p.entries.Front().present {
-			p.numberOfPresentEntries--
-		}
-		p.entries.PopFront()
-		p.firstPacket++
+	for !p.entries.Empty() && p.firstPacket < packetNumber {
+		p.popFront()
 	}
 	p.clearup()
-
-	return
 }
 
 // IsEmpty return if queue is empty.
@@ -154,12 +137,15 @@ func (p *packetNumberIndexedQueue[T]) EntrySlotsUsed() int {
 
 // FirstPacket returns packet number of the first entry in the queue.
 func (p *packetNumberIndexedQueue[T]) FirstPacket() (packetNumber congestion.PacketNumber) {
+	if p.IsEmpty() {
+		return invalidPacketNumber
+	}
 	return p.firstPacket
 }
 
 // LastPacket returns packet number of the last entry ever inserted in the queue.  Note that the
-// entry in question may have already been removed.  Zero if the queue is
-// empty.
+// entry in question may have already been removed. Returns invalidPacketNumber
+// if the queue is empty.
 func (p *packetNumberIndexedQueue[T]) LastPacket() (packetNumber congestion.PacketNumber) {
 	if p.IsEmpty() {
 		return invalidPacketNumber
@@ -170,28 +156,33 @@ func (p *packetNumberIndexedQueue[T]) LastPacket() (packetNumber congestion.Pack
 
 func (p *packetNumberIndexedQueue[T]) clearup() {
 	for !p.entries.Empty() && !p.entries.Front().present {
-		p.entries.PopFront()
-		p.firstPacket++
+		p.popFront()
+	}
+}
+
+func (p *packetNumberIndexedQueue[T]) popFront() {
+	if p.entries.PopFront().present {
+		p.numberOfPresentEntries--
 	}
 	if p.entries.Empty() {
 		p.firstPacket = invalidPacketNumber
+	} else {
+		p.firstPacket++
 	}
 }
 
 func (p *packetNumberIndexedQueue[T]) getEntryWraper(packetNumber congestion.PacketNumber) *entryWrapper[T] {
-	if packetNumber == invalidPacketNumber ||
-		p.IsEmpty() ||
-		packetNumber < p.firstPacket {
+	if p.IsEmpty() || packetNumber < p.firstPacket {
 		return nil
 	}
 
-	offset := int(packetNumber - p.firstPacket)
-	if offset >= p.entries.Len() {
+	offset := packetNumber - p.firstPacket
+	if offset >= congestion.PacketNumber(p.entries.Len()) {
 		return nil
 	}
 
-	ew := p.entries.Offset(offset)
-	if ew == nil || !ew.present {
+	ew := p.entries.Offset(int(offset))
+	if !ew.present {
 		return nil
 	}
 
