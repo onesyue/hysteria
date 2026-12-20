@@ -1,12 +1,15 @@
 package tproxy
 
 import (
+	"errors"
 	"io"
 	"net"
 
 	"github.com/apernet/go-tproxy"
 	"github.com/apernet/hysteria/core/v2/client"
 )
+
+var errMissingClient = errors.New("透明代理缺少客户端")
 
 type TCPTProxy struct {
 	HyClient    client.Client
@@ -19,6 +22,9 @@ type TCPEventLogger interface {
 }
 
 func (r *TCPTProxy) ListenAndServe(laddr *net.TCPAddr) error {
+	if r == nil || r.HyClient == nil {
+		return errMissingClient
+	}
 	listener, err := tproxy.ListenTCP("tcp", laddr)
 	if err != nil {
 		return err
