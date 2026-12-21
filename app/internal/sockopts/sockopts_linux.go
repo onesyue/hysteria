@@ -68,8 +68,12 @@ func fdControlUnixSocketImpl(c *net.UDPConn, path string) error {
 		// Specifying the type explicitly is not necessary here, but it makes GoLand happy.
 		castAssignInteger[int64](timeUsec%1e6, &timeout.Usec)
 
-		_ = unix.SetsockoptTimeval(socketFd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &timeout)
-		_ = unix.SetsockoptTimeval(socketFd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &timeout)
+		if err := unix.SetsockoptTimeval(socketFd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &timeout); err != nil {
+			return fmt.Errorf("设置控制套接字接收超时失败: %w", err)
+		}
+		if err := unix.SetsockoptTimeval(socketFd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &timeout); err != nil {
+			return fmt.Errorf("设置控制套接字发送超时失败: %w", err)
+		}
 
 		err = unix.Connect(socketFd, &unix.SockaddrUnix{Name: path})
 		if err != nil {

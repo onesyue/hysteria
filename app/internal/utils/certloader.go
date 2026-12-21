@@ -253,6 +253,9 @@ func (l *LocalCertificateLoader) getCertificateWithCache() (*tls.Certificate, er
 //
 // ref: https://github.com/caddyserver/certmagic/blob/3bad5b6bb595b09c14bd86ff0b365d302faaf5e2/handshake.go#L838
 func getNameFromClientHello(hello *tls.ClientHelloInfo) string {
+	if hello == nil {
+		return ""
+	}
 	normalizedName := func(serverName string) string {
 		return strings.ToLower(strings.TrimSpace(serverName))
 	}
@@ -260,7 +263,11 @@ func getNameFromClientHello(hello *tls.ClientHelloInfo) string {
 		if c == nil {
 			return ""
 		}
-		localAddr := c.LocalAddr().String()
+		addr := c.LocalAddr()
+		if addr == nil {
+			return ""
+		}
+		localAddr := addr.String()
 		ip, _, err := net.SplitHostPort(localAddr)
 		if err != nil {
 			ip = localAddr
@@ -278,14 +285,20 @@ func getNameFromClientHello(hello *tls.ClientHelloInfo) string {
 }
 
 func SNIGuardDNSSAN(info *tls.ClientHelloInfo, cert *tls.Certificate) error {
-	if len(cert.Leaf.DNSNames) == 0 {
+	if cert != nil && cert.Leaf != nil && len(cert.Leaf.DNSNames) == 0 {
 		return nil
 	}
 	return SNIGuardStrict(info, cert)
 }
 
 func SNIGuardStrict(info *tls.ClientHelloInfo, cert *tls.Certificate) error {
+	if cert == nil || cert.Leaf == nil {
+		return errors.New("sni guard: 缺少叶证书")
+	}
 	hostname := getNameFromClientHello(info)
+	if hostname == "" {
+		return errors.New("sni guard: 缺少服务器名称和本地地址")
+	}
 	err := cert.Leaf.VerifyHostname(hostname)
 	if err != nil {
 		return fmt.Errorf("sni guard: %w", err)

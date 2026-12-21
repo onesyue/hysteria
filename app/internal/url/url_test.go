@@ -139,3 +139,35 @@ func TestOptionalPortCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestScopedIPv6HopRoundTrip(t *testing.T) {
+	const raw = "hy2://[fe80::1%25en0]:1,443-445,65535/?key=a%3Bb&key=%2B+%26#tag"
+	u, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Hostname() != "fe80::1%en0" || u.Port() != "1,443-445,65535" || u.String() != raw {
+		t.Fatalf("unexpected authority or encoding: %q", u)
+	}
+	if got := u.Query()["key"]; !reflect.DeepEqual(got, []string{"a;b", "+ &"}) {
+		t.Fatalf("unexpected query values: %q", got)
+	}
+}
+
+func TestParseQueryPreservesFirstError(t *testing.T) {
+	for _, tc := range []struct{ name, bad string }{
+		{"key", "%zz=x"},
+		{"value", "bad=%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseQuery("a=1&" + tc.bad + "&b=2;3&&%61=4&flag")
+			if err != EscapeError("%zz") {
+				t.Errorf("first error = %v, want invalid escape %%zz", err)
+			}
+			want := Values{"a": {"1", "4"}, "flag": {""}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("values = %v, want %v", got, want)
+			}
+		})
+	}
+}

@@ -73,19 +73,22 @@ func (o *SocketOptions) applyToUDPConn(c *net.UDPConn) error {
 	if o == nil {
 		return nil
 	}
-	if o.BindInterface != nil && bindInterfaceFunc != nil {
+	if err := o.CheckSupported(); err != nil {
+		return err
+	}
+	if o.BindInterface != nil {
 		err := bindInterfaceFunc(c, *o.BindInterface)
 		if err != nil {
 			return fmt.Errorf("failed to bind to interface: %w", err)
 		}
 	}
-	if o.FirewallMark != nil && firewallMarkFunc != nil {
+	if o.FirewallMark != nil {
 		err := firewallMarkFunc(c, *o.FirewallMark)
 		if err != nil {
 			return fmt.Errorf("failed to set fwmark: %w", err)
 		}
 	}
-	if o.FdControlUnixSocket != nil && fdControlUnixSocketFunc != nil {
+	if o.FdControlUnixSocket != nil {
 		err := fdControlUnixSocketFunc(c, *o.FdControlUnixSocket)
 		if err != nil {
 			return fmt.Errorf("failed to send fd to control unix socket: %w", err)
