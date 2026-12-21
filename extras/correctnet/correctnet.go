@@ -82,13 +82,13 @@ func Listen(network, address string) (net.Listener, error) {
 }
 
 func ListenTCP(network string, laddr *net.TCPAddr) (*net.TCPListener, error) {
-	if network == "tcp" {
-		if laddr != nil {
-			if err := validateListenAddr(network, laddr, laddr.IP, laddr.Port); err != nil {
-				return nil, err
-			}
+	if laddr != nil && (network == "tcp" || network == "tcp4" || network == "tcp6") {
+		if err := validateListenAddr(network, laddr, laddr.IP, laddr.Port); err != nil {
+			return nil, err
 		}
-		return net.ListenTCP(tcpAddrNetwork(laddr), laddr)
+	}
+	if network == "tcp" {
+		network = tcpAddrNetwork(laddr)
 	}
 	return net.ListenTCP(network, laddr)
 }
@@ -121,13 +121,13 @@ func ListenPacket(network, address string) (listener net.PacketConn, err error) 
 }
 
 func ListenUDP(network string, laddr *net.UDPAddr) (*net.UDPConn, error) {
-	if network == "udp" {
-		if laddr != nil {
-			if err := validateListenAddr(network, laddr, laddr.IP, laddr.Port); err != nil {
-				return nil, err
-			}
+	if laddr != nil && (network == "udp" || network == "udp4" || network == "udp6") {
+		if err := validateListenAddr(network, laddr, laddr.IP, laddr.Port); err != nil {
+			return nil, err
 		}
-		return net.ListenUDP(udpAddrNetwork(laddr), laddr)
+	}
+	if network == "udp" {
+		network = udpAddrNetwork(laddr)
 	}
 	return net.ListenUDP(network, laddr)
 }
