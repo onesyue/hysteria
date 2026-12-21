@@ -66,8 +66,8 @@ func runPingCmd(cmd *cobra.Command, args []string) {
 		if !start.IsZero() {
 			stats = summarizePing(time.Since(start))
 		}
-		if err != nil {
-			return errors.New("failed to connect")
+		if err != nil || conn == nil {
+			return diagnosticFailure(ctx, err, "failed to connect")
 		}
 		if ctx.Err() == nil {
 			log.Info("connected", zap.String("time", stats.Average.String()))
@@ -97,9 +97,9 @@ func runNetworkDiagnostic(cmd *cobra.Command, log *zap.Logger, connected func(),
 	if err != nil {
 		return err
 	}
-	hyConfig, err := config.Config()
+	hyConfig, err := diagnosticClientConfig(&config)
 	if err != nil {
-		return diagnosticConfigError(err)
+		return err
 	}
 	// Realm setup opens its packet socket eagerly. If the lazy client
 	// never claims it (early cancellation or validation failure), release
@@ -132,10 +132,34 @@ func runNetworkDiagnostic(cmd *cobra.Command, log *zap.Logger, connected func(),
 		return errors.New("failed to initialize client")
 	}
 	err = withDiagnosticClient(ctx, c, run)
-	if err != nil && !ready && ctx.Err() == nil {
-		return errors.New("failed to initialize client")
+	if err != nil && !ready {
+		return diagnosticFailure(ctx, err, "failed to initialize client")
 	}
 	return err
+}
+
+func diagnosticClientConfig(config *clientConfig) (*client.Config, error) {
+	// Fast Open defers the server's response until the first read. Ping
+	// never reads, and speedtest needs to distinguish a rejected dial.
+	config.FastOpen = false
+	hyConfig, err := config.Config()
+	if err != nil {
+		return nil, diagnosticConfigError(err)
+	}
+	return hyConfig, nil
+}
+
+// Keep cancellation and transport timeouts recognizable without forwarding
+// error strings that may include the target or the server's response.
+func diagnosticFailure(ctx context.Context, err error, message string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return context.DeadlineExceeded
+	}
+	return errors.New(message)
 }
 
 func releaseUnusedRealmConn(config *client.Config) {

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,12 +151,26 @@ func buildShareURI(config clientConfig) (string, error) {
 	if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
 		_, _, config.Server = parseServerAddrString(host)
 	}
-	if _, err := config.Config(); err != nil {
+	hyConfig, err := config.Config()
+	if err != nil {
 		return "", diagnosticConfigError(err)
 	}
+	// Reuse the validated bytes. URI otherwise reads an ECH file a second
+	// time and silently drops the option if the file has disappeared.
+	if config.TLS.ECH != "" {
+		config.TLS.ECH = base64.StdEncoding.EncodeToString(hyConfig.TLSConfig.ECHConfigList)
+	}
 	uri := config.URI()
-	if _, err := summarizeShareURI(uri); err != nil {
+	summary, err := summarizeShareURI(uri)
+	if err != nil {
 		return "", err
+	}
+	// URI omits unknown obfuscators and normalizes certificate pins.
+	if !summary.HasObfs && config.Obfs.Type != "" && !strings.EqualFold(config.Obfs.Type, "plain") {
+		return "", errors.New("分享链接中的混淆类型无效")
+	}
+	if !summary.HasPin && config.TLS.PinSHA256 != "" {
+		return "", errors.New("分享链接中的证书指纹无效")
 	}
 	return uri, nil
 }
@@ -190,10 +205,14 @@ func summarizeShareURI(raw string) (shareURISummary, error) {
 		}
 	}
 	host, port := u.Hostname(), u.Port()
-	if !utf8.ValidString(host) || strings.IndexFunc(host, unicode.IsSpace) >= 0 || strings.IndexFunc(host, unicode.IsControl) >= 0 {
+	ipv6 := strings.HasPrefix(u.Host, "[")
+	// Windows interface names can contain spaces. ParseAddr below still
+	// rejects spaces outside the zone of an IPv6 literal.
+	if !utf8.ValidString(host) || strings.IndexFunc(host, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r) && !(ipv6 && r == ' ')
+	}) >= 0 {
 		return shareURISummary{}, errors.New("分享链接中的服务器地址无效")
 	}
-	ipv6 := strings.HasPrefix(u.Host, "[")
 	if ipv6 {
 		addr, err := netip.ParseAddr(host)
 		if err != nil || !addr.Is6() {
@@ -218,6 +237,23 @@ func summarizeShareURI(raw string) (shareURISummary, error) {
 		if len(q[key]) > 1 {
 			return shareURISummary{}, errors.New("分享链接中的查询参数重复")
 		}
+	}
+	password := q.Get("obfs-password")
+	switch strings.ToLower(q.Get("obfs")) {
+	case "", "plain":
+		if password != "" {
+			return shareURISummary{}, errors.New("分享链接中的混淆密码缺少对应的混淆类型")
+		}
+	case "gecko", "salamander":
+		// Both use Salamander's minimum key length in bytes.
+		if len(password) < 4 {
+			return shareURISummary{}, errors.New("分享链接中的混淆密码至少需要 4 个字节")
+		}
+	default:
+		return shareURISummary{}, errors.New("分享链接中的混淆类型无效")
+	}
+	if pin := q.Get("pinSHA256"); pin != "" && normalizeCertHash(pin) == "" {
+		return shareURISummary{}, errors.New("分享链接中的证书指纹无效")
 	}
 	var insecure bool
 	if q.Has("insecure") {

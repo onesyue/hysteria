@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -133,18 +134,25 @@ func (opts speedtestOptions) runSingleTest(ctx context.Context, c client.Client,
 		name = "download"
 	}
 	conn, err := c.TCP(speedtestAddr)
-	if err != nil {
-		if errors.As(err, &hyErrors.DialError{}) {
-			return nil, errors.New("failed to connect (server may not support speed test)")
-		}
-		return nil, errors.New("failed to connect")
+	if conn != nil {
+		defer conn.Close()
 	}
-	defer conn.Close()
+	if err != nil || conn == nil {
+		message := "failed to connect"
+		if hyErrors.Classify(err).Kind == hyErrors.KindDial {
+			message = "failed to connect (server may not support speed test)"
+		}
+		return nil, diagnosticFailure(ctx, err, message)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	sc := &speedtest.Client{Conn: conn}
+	// Interrupt blocked requests and responses too, including the final
+	// upload summary. Closing the QUIC stream must not race a Write.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	sc := &speedtest.Client{Conn: speedtestConn{Conn: conn, ctx: ctx}}
 	// Progress runs on the reporter goroutine. Only the synchronous final
 	// callback has authoritative totals, including the server's upload count.
 	var progress, result speedtestStats
@@ -176,10 +184,32 @@ func (opts speedtestOptions) runSingleTest(ctx context.Context, c client.Client,
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, errors.New(name + " test failed")
+		return nil, diagnosticFailure(ctx, err, name+" test failed")
 	}
 	log.Info(name + " test complete")
 	return &result, nil
+}
+
+// The library sets its own timer after negotiation. If cancellation raced
+// that change, restore the expired deadline before the next read or write.
+type speedtestConn struct {
+	net.Conn
+	ctx context.Context
+}
+
+func (c speedtestConn) SetReadDeadline(t time.Time) error {
+	return c.afterDeadline(c.Conn.SetReadDeadline(t))
+}
+
+func (c speedtestConn) SetWriteDeadline(t time.Time) error {
+	return c.afterDeadline(c.Conn.SetWriteDeadline(t))
+}
+
+func (c speedtestConn) afterDeadline(err error) error {
+	if c.ctx.Err() != nil {
+		return c.Conn.SetDeadline(time.Now())
+	}
+	return err
 }
 
 type speedtestStats struct {
