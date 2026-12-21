@@ -85,6 +85,12 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	}
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
+		// Socket setup is part of connecting. Preserve any more specific
+		// classification supplied by a custom factory.
+		switch coreErrs.Classify(err).Kind {
+		case coreErrs.KindNone, coreErrs.KindUnknown:
+			err = coreErrs.ConnectError{Err: err}
+		}
 		return nil, err
 	}
 	if isNil(pktConn) {
@@ -277,7 +283,7 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	return conn, nil
 }
 
-// stopSessions publishes the shutdown before Close starts transport I/O.
+// Detach publishes a close reason before transport teardown cancels the context.
 func (c *clientImpl) closedError() error {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
