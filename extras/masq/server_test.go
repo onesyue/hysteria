@@ -33,14 +33,18 @@ func TestRedirectPreservesRequestTarget(t *testing.T) {
 	}
 }
 
-func TestRedirectRejectsMalformedTargets(t *testing.T) {
+func TestMasqRejectsMalformedTargets(t *testing.T) {
 	before := Snapshot()
 	check := func(t *testing.T, r *http.Request) {
 		t.Helper()
-		w := httptest.NewRecorder()
-		(&MasqTCPServer{}).handler(true)(w, r)
-		require.Equal(t, http.StatusBadRequest, w.Code)
-		require.Empty(t, w.Header().Values("Location"))
+		s := MasqTCPServer{Handler: http.NotFoundHandler()}
+		for _, redirect := range []bool{true, false} {
+			w := httptest.NewRecorder()
+			s.handler(redirect)(w, r)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Empty(t, w.Header().Values("Location"))
+			require.Empty(t, w.Body.String())
+		}
 	}
 	for _, host := range []string{
 		"", ":80", "user@other.test", "example.test/extra", "example.test?query",
@@ -61,6 +65,8 @@ func TestRedirectRejectsMalformedTargets(t *testing.T) {
 		{"relative", &url.URL{Path: "suffix"}},
 		{"asterisk", &url.URL{Path: "*"}},
 		{"opaque", &url.URL{Opaque: "//other.test"}},
+		{"userinfo", &url.URL{Path: "/", User: url.User("other")}},
+		{"conflicting host", &url.URL{Path: "/", Host: "other.test"}},
 		{"query control", &url.URL{Path: "/", RawQuery: "a=1\r\nX-Test: x"}},
 		{"query fragment", &url.URL{Path: "/", RawQuery: "a=#other"}},
 		{"missing URL", nil},

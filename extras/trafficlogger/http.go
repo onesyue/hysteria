@@ -38,7 +38,7 @@ func NewTrafficStatsServer(secret string) TrafficStatsServer {
 		StatsMap:  make(map[string]trafficStatsEntry),
 		KickMap:   make(map[string]struct{}),
 		OnlineMap: make(map[string]int),
-		StreamMap: make(map[server.HyStream]tracedStream),
+		StreamMap: make(map[server.HyStream]*tracedStream),
 		Secret:    secret,
 	}
 }
@@ -47,7 +47,7 @@ type trafficStatsServerImpl struct {
 	Mutex     sync.RWMutex
 	StatsMap  map[string]trafficStatsEntry
 	OnlineMap map[string]int
-	StreamMap map[server.HyStream]tracedStream
+	StreamMap map[server.HyStream]*tracedStream
 	KickMap   map[string]struct{}
 	Secret    string
 }
@@ -109,12 +109,17 @@ func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *serv
 	if stats == nil || !validStreamKey(stream) {
 		return
 	}
-	// The ID is fixed for the stream's lifetime. Never call a stream under Mutex.
+	// Reserve this registration before calling the stream outside the lock.
+	// UntraceStream or a later TraceStream can detach it during StreamID.
+	entry := &tracedStream{}
+	s.Mutex.Lock()
+	s.StreamMap[stream] = entry
+	s.Mutex.Unlock()
+
 	id := uint64(stream.StreamID())
 	s.Mutex.Lock()
-	defer s.Mutex.Unlock()
-
-	s.StreamMap[stream] = tracedStream{id: id, stats: stats}
+	entry.id, entry.stats = id, stats
+	s.Mutex.Unlock()
 }
 
 func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
@@ -271,11 +276,14 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 	var entries []dumpStreamEntry
 
 	s.Mutex.RLock()
-	entries = make([]dumpStreamEntry, len(s.StreamMap))
-	index := 0
+	entries = make([]dumpStreamEntry, 0, len(s.StreamMap))
 	for _, stream := range s.StreamMap {
-		entries[index].fromStreamStats(stream.id, stream.stats)
-		index++
+		if stream.stats == nil {
+			continue // StreamID is still pending.
+		}
+		var entry dumpStreamEntry
+		entry.fromStreamStats(stream.id, stream.stats)
+		entries = append(entries, entry)
 	}
 	s.Mutex.RUnlock()
 

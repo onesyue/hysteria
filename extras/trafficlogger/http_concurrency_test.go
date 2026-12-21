@@ -3,6 +3,7 @@ package trafficlogger
 import (
 	"encoding/json"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -94,6 +95,20 @@ func TestTrafficCountersSaturateIndependently(t *testing.T) {
 	require.Equal(t, trafficStatsEntry{Tx: 1, Rx: 2}, stats["sample"])
 }
 
+func TestTrafficClearWhileClientCloses(t *testing.T) {
+	s := NewTrafficStatsServer("")
+	s.LogTraffic("sample", 3, 5)
+	w := probeWriter{httptest.NewRecorder(), func() error {
+		// A new interval has started by the time the old response is written.
+		s.LogTraffic("sample", 7, 11)
+		return net.ErrClosed
+	}}
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/traffic?clear=true", nil))
+	var stats map[string]trafficStatsEntry
+	getStats(t, s, "/traffic?clear=true", &stats)
+	require.Equal(t, trafficStatsEntry{Tx: 7, Rx: 11}, stats["sample"])
+}
+
 type checkingStream struct {
 	server.HyStream
 	check func()
@@ -118,6 +133,51 @@ func TestStreamIDOutsideStatsLock(t *testing.T) {
 	getStats(t, s, "/dump/streams", &dump)
 	require.Len(t, dump.Streams, 1)
 	require.Equal(t, uint64(7), dump.Streams[0].Stream)
+}
+
+func TestUntraceDuringStreamID(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{"removed", false},
+		{"replaced", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewTrafficStatsServer("")
+			entered, resume := make(chan struct{}), make(chan struct{})
+			stream := &checkingStream{check: func() {
+				select {
+				case <-entered:
+					return // A replacement can finish before the first registration.
+				default:
+					close(entered)
+					<-resume
+				}
+			}}
+			var wg sync.WaitGroup
+			wg.Go(func() { s.TraceStream(stream, &server.StreamStats{AuthID: "old"}) })
+			<-entered
+			var pending struct{ Streams []dumpStreamEntry }
+			getStats(t, s, "/dump/streams", &pending)
+			s.UntraceStream(stream)
+			if tc.replace {
+				s.TraceStream(stream, &server.StreamStats{AuthID: "new"})
+			}
+			close(resume)
+			wg.Wait()
+
+			require.Equal(t, []dumpStreamEntry{}, pending.Streams)
+			var dump struct{ Streams []dumpStreamEntry }
+			getStats(t, s, "/dump/streams", &dump)
+			if tc.replace {
+				require.Len(t, dump.Streams, 1)
+				require.Equal(t, "new", dump.Streams[0].Auth)
+			} else {
+				require.Equal(t, []dumpStreamEntry{}, dump.Streams)
+			}
+		})
+	}
 }
 
 func TestInvalidStreams(t *testing.T) {
