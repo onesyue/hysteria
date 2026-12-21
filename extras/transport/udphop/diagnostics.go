@@ -1,6 +1,38 @@
 package udphop
 
-import "sync/atomic"
+import (
+	"net"
+	"sync/atomic"
+)
+
+// ConnectionSnapshot 描述单个连接。关闭后端口和可用端口数均为零。
+type ConnectionSnapshot struct {
+	HopInterval HopIntervalConfig
+	PortCount   int
+	CurrentPort int
+	Queued      int
+	Closed      bool
+}
+
+// Snapshot 只读采样当前连接，无需启用进程计数。非跳端口连接返回 false。
+func Snapshot(conn net.PacketConn) (ConnectionSnapshot, bool) {
+	u, ok := conn.(*udpHopPacketConn)
+	if !ok || u == nil {
+		return ConnectionSnapshot{}, false
+	}
+	u.connMutex.RLock()
+	defer u.connMutex.RUnlock()
+	s := ConnectionSnapshot{
+		HopInterval: u.HopInterval,
+		PortCount:   len(u.Addrs),
+		Queued:      len(u.recvQueue),
+		Closed:      u.closed,
+	}
+	if s.PortCount > 0 {
+		s.CurrentPort = u.Addrs[u.addrIndex].(*net.UDPAddr).Port
+	}
+	return s, true
+}
 
 // DiagnosticSnapshot 仅包含跳端口接收队列、底层读取、写入和切换结果。各计数独立采样。
 type DiagnosticSnapshot struct {
