@@ -42,43 +42,26 @@ func parsePortUnion(s string) PortUnion {
 		return PortUnion{PortRange{0, 65535}}
 	}
 	var result PortUnion
-	portStrs := strings.Split(s, ",")
-	for _, portStr := range portStrs {
-		if strings.Contains(portStr, "-") {
-			// Port range
-			portRange := strings.Split(portStr, "-")
-			if len(portRange) != 2 {
-				return nil
-			}
-			start, err := strconv.ParseUint(portRange[0], 10, 16)
-			if err != nil {
-				return nil
-			}
-			end, err := strconv.ParseUint(portRange[1], 10, 16)
-			if err != nil {
-				return nil
-			}
-			if start > end {
-				start, end = end, start
-			}
-			result = append(result, PortRange{uint16(start), uint16(end)})
-		} else {
-			// Single port
-			port, err := strconv.ParseUint(portStr, 10, 16)
-			if err != nil {
-				return nil
-			}
-			result = append(result, PortRange{uint16(port), uint16(port)})
+	for token := range strings.SplitSeq(s, ",") {
+		first, last, isRange := strings.Cut(token, "-")
+		start, err := strconv.ParseUint(first, 10, 16)
+		if err != nil {
+			return nil
 		}
-	}
-	if result == nil {
-		return nil
+		end := start
+		if isRange {
+			end, err = strconv.ParseUint(last, 10, 16)
+			if err != nil {
+				return nil
+			}
+		}
+		result = append(result, PortRange{uint16(start), uint16(end)})
 	}
 	return result.normalizeInPlace()
 }
 
-// Normalize normalizes a PortUnion.
-// No overlapping ranges, ranges are sorted from low to high.
+// Normalize returns a sorted copy with reversed endpoints corrected and
+// overlapping or adjacent ranges merged.
 func (u PortUnion) Normalize() PortUnion {
 	return slices.Clone(u).normalizeInPlace()
 }
@@ -86,6 +69,11 @@ func (u PortUnion) Normalize() PortUnion {
 func (u PortUnion) normalizeInPlace() PortUnion {
 	if len(u) == 0 {
 		return u
+	}
+	for i, r := range u {
+		if r.Start > r.End {
+			u[i] = PortRange{r.End, r.Start}
+		}
 	}
 	sort.Slice(u, func(i, j int) bool {
 		if u[i].Start == u[j].Start {
