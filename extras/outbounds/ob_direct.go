@@ -1,6 +1,7 @@
 package outbounds
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -37,8 +38,10 @@ type directOutbound struct {
 	Mode DirectOutboundMode
 
 	// Dialer4 and Dialer6 are used for IPv4 and IPv6 TCP connections respectively.
-	DialFunc4 func(network, address string) (net.Conn, error)
-	DialFunc6 func(network, address string) (net.Conn, error)
+	DialFunc4        func(network, address string) (net.Conn, error)
+	DialFunc6        func(network, address string) (net.Conn, error)
+	DialContextFunc4 func(ctx context.Context, network, address string) (net.Conn, error)
+	DialContextFunc6 func(ctx context.Context, network, address string) (net.Conn, error)
 
 	// DeviceName & BindIPs are for UDP connections. They don't use dialers, so we
 	// need to bind them when creating the connection.
@@ -132,18 +135,24 @@ func NewDirectOutboundWithOptions(opts DirectOutboundOptions) (PluggableOutbound
 
 	dialFunc4 := dialer4.Dial
 	dialFunc6 := dialer6.Dial
+	dialCtx4 := dialer4.DialContext
+	dialCtx6 := dialer6.DialContext
 	if opts.FastOpen {
 		dialFunc4 = newFastOpenDialer(dialer4).Dial
 		dialFunc6 = newFastOpenDialer(dialer6).Dial
+		dialCtx4 = nil
+		dialCtx6 = nil
 	}
 
 	return &directOutbound{
-		Mode:       opts.Mode,
-		DialFunc4:  dialFunc4,
-		DialFunc6:  dialFunc6,
-		DeviceName: opts.DeviceName,
-		BindIP4:    opts.BindIP4,
-		BindIP6:    opts.BindIP6,
+		Mode:             opts.Mode,
+		DialFunc4:        dialFunc4,
+		DialFunc6:        dialFunc6,
+		DialContextFunc4: dialCtx4,
+		DialContextFunc6: dialCtx6,
+		DeviceName:       opts.DeviceName,
+		BindIP4:          opts.BindIP4,
+		BindIP6:          opts.BindIP6,
 	}, nil
 }
 
@@ -154,9 +163,11 @@ func NewDirectOutboundSimple(mode DirectOutboundMode) PluggableOutbound {
 		Timeout: defaultDialerTimeout,
 	}
 	return &directOutbound{
-		Mode:      mode,
-		DialFunc4: d.Dial,
-		DialFunc6: d.Dial,
+		Mode:             mode,
+		DialFunc4:        d.Dial,
+		DialFunc6:        d.Dial,
+		DialContextFunc4: d.DialContext,
+		DialContextFunc6: d.DialContext,
 	}
 }
 
@@ -181,16 +192,43 @@ func NewDirectOutboundBindToDevice(mode DirectOutboundMode, deviceName string) (
 	})
 }
 
+func splitIPAddrs(addrs []net.IPAddr) (ipv4, ipv6 net.IP) {
+	for _, a := range addrs {
+		if a.IP.To4() != nil {
+			if ipv4 == nil {
+				ipv4 = a.IP
+			}
+		} else {
+			if ipv6 == nil {
+				ipv6 = a.IP
+			}
+		}
+		if ipv4 != nil && ipv6 != nil {
+			break
+		}
+	}
+	return
+}
+
 // resolve is our built-in DNS resolver for handling the case when
 // AddrEx.ResolveInfo is nil.
 func (d *directOutbound) resolve(reqAddr *AddrEx) {
-	ips, err := net.LookupIP(reqAddr.Host)
-	if err != nil {
-		reqAddr.ResolveInfo = &ResolveInfo{Err: err}
-		return
-	}
 	r := &ResolveInfo{}
-	r.IPv4, r.IPv6 = splitIPv4IPv6(ips)
+	if reqAddr.Context != nil {
+		addrs, err := net.DefaultResolver.LookupIPAddr(reqAddr.Context, reqAddr.Host)
+		if err != nil {
+			reqAddr.ResolveInfo = &ResolveInfo{Err: err}
+			return
+		}
+		r.IPv4, r.IPv6 = splitIPAddrs(addrs)
+	} else {
+		ips, err := net.LookupIP(reqAddr.Host)
+		if err != nil {
+			reqAddr.ResolveInfo = &ResolveInfo{Err: err}
+			return
+		}
+		r.IPv4, r.IPv6 = splitIPv4IPv6(ips)
+	}
 	if r.IPv4 == nil && r.IPv6 == nil {
 		r.Err = noAddressError{IPv4: true, IPv6: true}
 	}
@@ -203,6 +241,12 @@ func (d *directOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 	}
 	if reqAddr == nil {
 		return nil, errMissingAddress
+	}
+	ctx := reqAddr.Context
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if reqAddr.ResolveInfo == nil {
 		// AddrEx.ResolveInfo is nil (no resolver in the pipeline),
@@ -219,33 +263,33 @@ func (d *directOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 	switch d.Mode {
 	case DirectOutboundModeAuto:
 		if r.IPv4 != nil && r.IPv6 != nil {
-			return d.dualStackDialTCP(r.IPv4, r.IPv6, reqAddr.Port)
+			return d.dualStackDialTCP(ctx, r.IPv4, r.IPv6, reqAddr.Port)
 		} else if r.IPv4 != nil {
-			return d.dialTCP(r.IPv4, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv4, reqAddr.Port)
 		} else {
-			return d.dialTCP(r.IPv6, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv6, reqAddr.Port)
 		}
 	case DirectOutboundMode64:
 		if r.IPv6 != nil {
-			return d.dialTCP(r.IPv6, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv6, reqAddr.Port)
 		} else {
-			return d.dialTCP(r.IPv4, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv4, reqAddr.Port)
 		}
 	case DirectOutboundMode46:
 		if r.IPv4 != nil {
-			return d.dialTCP(r.IPv4, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv4, reqAddr.Port)
 		} else {
-			return d.dialTCP(r.IPv6, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv6, reqAddr.Port)
 		}
 	case DirectOutboundMode6:
 		if r.IPv6 != nil {
-			return d.dialTCP(r.IPv6, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv6, reqAddr.Port)
 		} else {
 			return nil, noAddressError{IPv6: true}
 		}
 	case DirectOutboundMode4:
 		if r.IPv4 != nil {
-			return d.dialTCP(r.IPv4, reqAddr.Port)
+			return d.dialTCP(ctx, r.IPv4, reqAddr.Port)
 		} else {
 			return nil, noAddressError{IPv4: true}
 		}
@@ -254,13 +298,21 @@ func (d *directOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 	}
 }
 
-func (d *directOutbound) dialTCP(ip net.IP, port uint16) (net.Conn, error) {
-	network, dial := "tcp6", d.DialFunc6
+func (d *directOutbound) dialTCP(ctx context.Context, ip net.IP, port uint16) (net.Conn, error) {
+	network, dial, dialCtx := "tcp6", d.DialFunc6, d.DialContextFunc6
 	if ip.To4() != nil {
-		network, dial = "tcp4", d.DialFunc4
+		network, dial, dialCtx = "tcp4", d.DialFunc4, d.DialContextFunc4
+	}
+	if ctx != nil && dialCtx != nil {
+		return dialCtx(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
 	}
 	if dial == nil {
 		return nil, errMissingDialer
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return dial(network, net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
 }
@@ -273,18 +325,25 @@ type dialResult struct {
 // dualStackDialTCP dials the target using both IPv4 and IPv6 addresses simultaneously.
 // It returns the first successful connection and drops the other one.
 // If both connections fail, it returns the last error.
-func (d *directOutbound) dualStackDialTCP(ipv4, ipv6 net.IP, port uint16) (net.Conn, error) {
+func (d *directOutbound) dualStackDialTCP(ctx context.Context, ipv4, ipv6 net.IP, port uint16) (net.Conn, error) {
+	var cancel context.CancelFunc
+	if ctx != nil {
+		ctx, cancel = context.WithCancel(ctx)
+	}
 	ch := make(chan dialResult, 2)
 	go func() {
-		conn, err := d.dialTCP(ipv4, port)
+		conn, err := d.dialTCP(ctx, ipv4, port)
 		ch <- dialResult{Conn: conn, Err: err}
 	}()
 	go func() {
-		conn, err := d.dialTCP(ipv6, port)
+		conn, err := d.dialTCP(ctx, ipv6, port)
 		ch <- dialResult{Conn: conn, Err: err}
 	}()
 	// Get the first result, check if it's successful
 	if r := <-ch; r.Err == nil {
+		if cancel != nil {
+			cancel()
+		}
 		// Yes. Return this and close the other connection when it's done
 		go func() {
 			r2 := <-ch
@@ -296,6 +355,9 @@ func (d *directOutbound) dualStackDialTCP(ipv4, ipv6 net.IP, port uint16) (net.C
 	} else {
 		// No. Return the other result, which may or may not be successful
 		r2 := <-ch
+		if cancel != nil {
+			cancel()
+		}
 		return r2.Conn, r2.Err
 	}
 }

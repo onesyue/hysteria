@@ -338,11 +338,40 @@ type AuthenticatedOutbound interface {
 	TCPAuthenticated(authID, reqAddr string) (net.Conn, error)
 }
 
+// ContextOutbound is an optional extension of Outbound (yue fork).
+// When the configured Outbound implements it, TCP requests pass the stream's
+// cancellation context to TCPContext instead of TCP so pending DNS lookups and
+// socket dials abort immediately when the stream or connection closes.
+type ContextOutbound interface {
+	Outbound
+	TCPContext(ctx context.Context, info *RequestInfo, reqAddr string) (net.Conn, error)
+}
+
+// ContextAuthenticatedOutbound is an optional extension of AuthenticatedOutbound (yue fork).
+// When the configured Outbound implements it, authenticated TCP requests pass
+// the stream's cancellation context to TCPAuthenticatedContext instead of
+// TCPAuthenticated.
+type ContextAuthenticatedOutbound interface {
+	AuthenticatedOutbound
+	TCPAuthenticatedContext(ctx context.Context, authID, reqAddr string) (net.Conn, error)
+}
+
 // dialOutboundTCP dials reqAddr for the authenticated client authID through
-// the AuthenticatedOutbound extension when ob has it, else through ob.TCP.
-func dialOutboundTCP(ob Outbound, info *RequestInfo, reqAddr string) (net.Conn, error) {
+// the context-aware and/or AuthenticatedOutbound extensions when ob has them,
+// else through ob.TCP.
+func dialOutboundTCP(ob Outbound, info *RequestInfo, reqAddr string, ctx context.Context) (net.Conn, error) {
+	if ctx != nil {
+		if cao, ok := ob.(ContextAuthenticatedOutbound); ok {
+			return cao.TCPAuthenticatedContext(ctx, info.AuthID, reqAddr)
+		}
+	}
 	if ao, ok := ob.(AuthenticatedOutbound); ok {
 		return ao.TCPAuthenticated(info.AuthID, reqAddr)
+	}
+	if ctx != nil {
+		if co, ok := ob.(ContextOutbound); ok {
+			return co.TCPContext(ctx, info, reqAddr)
+		}
 	}
 	return ob.TCP(info, reqAddr)
 }
@@ -385,6 +414,13 @@ var defaultOutboundDialer = net.Dialer{
 
 func (o *defaultOutbound) TCP(info *RequestInfo, reqAddr string) (net.Conn, error) {
 	return defaultOutboundDialer.Dial("tcp", reqAddr)
+}
+
+func (o *defaultOutbound) TCPContext(ctx context.Context, info *RequestInfo, reqAddr string) (net.Conn, error) {
+	if ctx == nil {
+		return defaultOutboundDialer.Dial("tcp", reqAddr)
+	}
+	return defaultOutboundDialer.DialContext(ctx, "tcp", reqAddr)
 }
 
 func (o *defaultOutbound) UDP(info *RequestInfo, reqAddr string) (UDPConn, error) {

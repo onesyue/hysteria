@@ -47,6 +47,85 @@ var (
 	}
 )
 
+// readVarintFromFirst decodes a QUIC varint whose leading byte has already been
+// read, reading any remaining bytes into scratch (which must have len >= 7 and
+// belong to a pooled buffer so io.ReadFull does not escape a stack slice).
+func readVarintFromFirst(r io.Reader, first byte, scratch []byte) (uint64, error) {
+	l := 1 << (first >> 6)
+	v := uint64(first & 0x3f)
+	if l == 1 {
+		return v, nil
+	}
+	if br, ok := r.(io.ByteReader); ok {
+		for range l - 1 {
+			b, err := br.ReadByte()
+			if err != nil {
+				return 0, err
+			}
+			v = (v << 8) | uint64(b)
+		}
+		return v, nil
+	}
+	if _, err := io.ReadFull(r, scratch[:l-1]); err != nil {
+		return 0, err
+	}
+	for _, b := range scratch[:l-1] {
+		v = (v << 8) | uint64(b)
+	}
+	return v, nil
+}
+
+// readVarint reads a QUIC varint without allocating a quicvarint.NewReader
+// wrapper or a 1-byte heap buffer when r does not implement io.ByteReader
+// (such as *utils.QStream / *quic.Stream). scratch must have len >= 8.
+func readVarint(r io.Reader, scratch []byte) (uint64, error) {
+	if br, ok := r.(io.ByteReader); ok {
+		return quicvarint.Read(br)
+	}
+	if _, err := io.ReadFull(r, scratch[:1]); err != nil {
+		return 0, err
+	}
+	return readVarintFromFirst(r, scratch[0], scratch[1:8])
+}
+
+func discardBytes(r io.Reader, n int, scratch []byte) error {
+	for n > 0 {
+		chunk := min(n, len(scratch))
+		if _, err := io.ReadFull(r, scratch[:chunk]); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
+func readPayloadAndPadding(r io.Reader, nPayload int, buf []byte) (string, error) {
+	if _, err := io.ReadFull(r, buf[:nPayload+1]); err != nil {
+		return "", err
+	}
+	paddingLen, err := readVarintFromFirst(r, buf[nPayload], buf[nPayload+1:nPayload+8])
+	if err != nil {
+		return "", err
+	}
+	if paddingLen > MaxPaddingLength {
+		return "", errors.ProtocolError{Message: "invalid padding length"}
+	}
+	nPad := int(paddingLen)
+	if nPayload+nPad <= len(buf) {
+		if nPad > 0 {
+			if _, err := io.ReadFull(r, buf[nPayload:nPayload+nPad]); err != nil {
+				return "", err
+			}
+		}
+		return string(buf[:nPayload]), nil
+	}
+	s := string(buf[:nPayload])
+	if err := discardBytes(r, nPad, buf); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
 // TCPRequest format:
 // 0x401 (QUIC varint)
 // Address length (QUIC varint)
@@ -55,33 +134,27 @@ var (
 // Padding (bytes)
 
 func ReadTCPRequest(r io.Reader) (string, error) {
-	bReader := quicvarint.NewReader(r)
-	addrLen, err := quicvarint.Read(bReader)
+	bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+	defer tcpFrameBufPool.Put(bufp)
+
+	addrLen, err := readVarint(r, bufp[:8])
 	if err != nil {
 		return "", err
 	}
 	if addrLen == 0 || addrLen > MaxAddressLength {
 		return "", errors.ProtocolError{Message: "invalid address length"}
 	}
-	addrBuf := make([]byte, addrLen)
-	_, err = io.ReadFull(r, addrBuf)
-	if err != nil {
-		return "", err
+	nAddr := int(addrLen)
+	if nAddr+8 <= tcpFrameBufSize {
+		return readPayloadAndPadding(r, nAddr, bufp[:])
 	}
-	paddingLen, err := quicvarint.Read(bReader)
-	if err != nil {
-		return "", err
+	if nAddr+8 <= coalescedReqBufSize {
+		largep := coalescedReqBufPool.Get().(*[coalescedReqBufSize]byte)
+		defer coalescedReqBufPool.Put(largep)
+		return readPayloadAndPadding(r, nAddr, largep[:])
 	}
-	if paddingLen > MaxPaddingLength {
-		return "", errors.ProtocolError{Message: "invalid padding length"}
-	}
-	if paddingLen > 0 {
-		_, err = io.CopyN(io.Discard, r, int64(paddingLen))
-		if err != nil {
-			return "", err
-		}
-	}
-	return string(addrBuf), nil
+	buf := make([]byte, nAddr+8)
+	return readPayloadAndPadding(r, nAddr, buf)
 }
 
 func tcpRequestSize(addrLen, paddingLen int) int {
@@ -161,41 +234,56 @@ func WriteTCPRequestCoalesced(w io.Writer, addr string, payload []byte) (payload
 // Padding (bytes)
 
 func ReadTCPResponse(r io.Reader) (bool, string, error) {
-	var status [1]byte
-	if _, err := io.ReadFull(r, status[:]); err != nil {
+	bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+	defer tcpFrameBufPool.Put(bufp)
+
+	if _, err := io.ReadFull(r, bufp[:2]); err != nil {
 		return false, "", err
 	}
-	bReader := quicvarint.NewReader(r)
-	msgLen, err := quicvarint.Read(bReader)
+	ok := bufp[0] == 0
+	msgLen, err := readVarintFromFirst(r, bufp[1], bufp[2:9])
 	if err != nil {
 		return false, "", err
 	}
 	if msgLen > MaxMessageLength {
 		return false, "", errors.ProtocolError{Message: "invalid message length"}
 	}
-	var msgBuf []byte
-	// No message is fine
-	if msgLen > 0 {
-		msgBuf = make([]byte, msgLen)
-		_, err = io.ReadFull(r, msgBuf)
+	nMsg := int(msgLen)
+	if nMsg == 0 {
+		paddingLen, err := readVarint(r, bufp[:8])
 		if err != nil {
 			return false, "", err
 		}
+		if paddingLen > MaxPaddingLength {
+			return false, "", errors.ProtocolError{Message: "invalid padding length"}
+		}
+		if err := discardBytes(r, int(paddingLen), bufp[:]); err != nil {
+			return false, "", err
+		}
+		return ok, "", nil
 	}
-	paddingLen, err := quicvarint.Read(bReader)
+	if nMsg+8 <= tcpFrameBufSize {
+		msg, err := readPayloadAndPadding(r, nMsg, bufp[:])
+		if err != nil {
+			return false, "", err
+		}
+		return ok, msg, nil
+	}
+	if nMsg+8 <= coalescedReqBufSize {
+		largep := coalescedReqBufPool.Get().(*[coalescedReqBufSize]byte)
+		defer coalescedReqBufPool.Put(largep)
+		msg, err := readPayloadAndPadding(r, nMsg, largep[:])
+		if err != nil {
+			return false, "", err
+		}
+		return ok, msg, nil
+	}
+	buf := make([]byte, nMsg+8)
+	msg, err := readPayloadAndPadding(r, nMsg, buf)
 	if err != nil {
 		return false, "", err
 	}
-	if paddingLen > MaxPaddingLength {
-		return false, "", errors.ProtocolError{Message: "invalid padding length"}
-	}
-	if paddingLen > 0 {
-		_, err = io.CopyN(io.Discard, r, int64(paddingLen))
-		if err != nil {
-			return false, "", err
-		}
-	}
-	return status[0] == 0, string(msgBuf), nil
+	return ok, msg, nil
 }
 
 func putTCPResponse(dst []byte, ok bool, msg string, paddingLen int) int {

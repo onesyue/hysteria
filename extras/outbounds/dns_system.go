@@ -26,13 +26,22 @@ func (r *systemResolver) resolve(reqAddr *AddrEx) error {
 	if reqAddr == nil {
 		return errMissingAddress
 	}
-	ips, err := net.LookupIP(reqAddr.Host)
-	if err != nil {
-		reqAddr.ResolveInfo = &ResolveInfo{Err: err}
-		return nil
-	}
 	info := &ResolveInfo{}
-	info.IPv4, info.IPv6 = splitIPv4IPv6(ips)
+	if reqAddr.Context != nil {
+		addrs, err := net.DefaultResolver.LookupIPAddr(reqAddr.Context, reqAddr.Host)
+		if err != nil {
+			reqAddr.ResolveInfo = &ResolveInfo{Err: err}
+			return nil
+		}
+		info.IPv4, info.IPv6 = splitIPAddrs(addrs)
+	} else {
+		ips, err := net.LookupIP(reqAddr.Host)
+		if err != nil {
+			reqAddr.ResolveInfo = &ResolveInfo{Err: err}
+			return nil
+		}
+		info.IPv4, info.IPv6 = splitIPv4IPv6(ips)
+	}
 	reqAddr.ResolveInfo = info
 	return nil
 }

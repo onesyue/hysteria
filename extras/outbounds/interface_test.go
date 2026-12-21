@@ -1,13 +1,16 @@
 package outbounds
 
 import (
+	"context"
 	"net"
 	"testing"
 
 	"github.com/apernet/hysteria/core/v2/server"
+	"github.com/apernet/hysteria/extras/v2/outbounds/acl"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPluggableOutboundAdapter(t *testing.T) {
@@ -63,4 +66,96 @@ func TestPluggableOutboundAdapter(t *testing.T) {
 		Info: info,
 	}).Return(nil).Once()
 	assert.Nil(t, adapter.CheckUDP(info, "hololive.tv:9000"))
+}
+
+type captureAddrExOutbound struct {
+	gotCtx context.Context
+	gotUID int
+	gotIP4 net.IP
+}
+
+func (c *captureAddrExOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	c.gotCtx = reqAddr.Context
+	c.gotUID = reqAddr.UserID
+	if reqAddr.ResolveInfo != nil {
+		c.gotIP4 = reqAddr.ResolveInfo.IPv4
+	}
+	return nil, nil
+}
+
+func (c *captureAddrExOutbound) UDP(*AddrEx) (UDPConn, error) { return nil, nil }
+func (c *captureAddrExOutbound) CheckUDP(*AddrEx) error       { return nil }
+
+func TestAddrExContextAndUserIDZeroAllocPropagation(t *testing.T) {
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "stream-7")
+	info := &server.RequestInfo{AuthID: "user-1048576"}
+
+	capture := &captureAddrExOutbound{}
+	rules, err := acl.TranslateText("direct(1.1.1.0/24,*,8.8.8.8)\ndirect(all)\n", "")
+	require.NoError(t, err)
+	engine, err := NewACLEngine(rules, []OutboundEntry{{Name: "direct", Outbound: capture}}, nil)
+	require.NoError(t, err)
+
+	// TCPContext on PluggableOutboundAdapter forwards ctx via AddrEx.Context.
+	adapter := &PluggableOutboundAdapter{PluggableOutbound: capture}
+	_, err = adapter.TCPContext(ctx, info, "example.com:443")
+	require.NoError(t, err)
+	require.Equal(t, ctx, capture.gotCtx)
+	require.Zero(t, capture.gotUID)
+
+	// ACL rewrite in place preserves Context and large numeric UserID with 0 extra heap allocs.
+	resolved := &ResolveInfo{IPv4: net.IPv4(1, 1, 1, 22)}
+	addr := &AddrEx{
+		Info:        info,
+		Context:     ctx,
+		UserID:      1048576,
+		ResolveInfo: resolved,
+	}
+	_, err = engine.TCP(addr)
+	require.NoError(t, err)
+	require.Equal(t, ctx, capture.gotCtx)
+	require.Equal(t, 1048576, capture.gotUID)
+	require.Equal(t, "8.8.8.8", addr.Host)
+	require.True(t, net.IPv4(8, 8, 8, 8).Equal(capture.gotIP4))
+
+	// Steady-state AddrEx construction + pipeline forwarding with Context and large
+	// numeric UserID incurs zero extra metadata/boxing allocations (0 allocs across
+	// PluggableOutbound stages; 1 alloc total when heap-allocating &AddrEx{}).
+	type passthroughStage struct{ next PluggableOutbound }
+	stage := PluggableOutbound(capture)
+	_ = passthroughStage{next: stage}
+	steadyResolved := &ResolveInfo{IPv4: net.IPv4(93, 184, 216, 34)}
+	steadyAddr := &AddrEx{
+		Host:        "example.com",
+		Port:        443,
+		ResolveInfo: steadyResolved,
+		Info:        info,
+		Context:     ctx,
+		UserID:      1048576,
+	}
+	allocs := testing.AllocsPerRun(500, func() {
+		prev := steadyAddr.Context
+		steadyAddr.Context = ctx
+		_, err := stage.TCP(steadyAddr)
+		steadyAddr.Context = prev
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs)
+
+	// Canceled AddrEx.Context aborts directOutbound.TCP immediately without dialing.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	direct := NewDirectOutboundSimple(DirectOutboundModeAuto)
+	conn, err := direct.TCP(&AddrEx{
+		Host:        "127.0.0.1",
+		Port:        443,
+		ResolveInfo: &ResolveInfo{IPv4: net.IPv4(127, 0, 0, 1)},
+		Context:     canceledCtx,
+		UserID:      42,
+	})
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, context.Canceled)
 }

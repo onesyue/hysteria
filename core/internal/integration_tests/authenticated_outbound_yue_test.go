@@ -1,14 +1,17 @@
 package integration_tests
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/apernet/hysteria/core/v2/client"
 	"github.com/apernet/hysteria/core/v2/internal/integration_tests/mocks"
@@ -103,4 +106,81 @@ func TestPlainOutboundUnchanged(t *testing.T) {
 	defer rec.mu.Unlock()
 	assert.Equal(t, []string{"example.test:443"}, rec.plain)
 	assert.Empty(t, rec.authed)
+}
+
+type blockingContextAuthedOutbound struct {
+	*recordingOutbound
+	dialEntered chan struct{}
+	ctxDone     chan error
+}
+
+func (o *blockingContextAuthedOutbound) TCPAuthenticated(string, string) (net.Conn, error) {
+	return nil, errors.New("unexpected non-context TCPAuthenticated call")
+}
+
+func (o *blockingContextAuthedOutbound) TCPAuthenticatedContext(ctx context.Context, authID, reqAddr string) (net.Conn, error) {
+	o.mu.Lock()
+	o.authed = append(o.authed, [2]string{authID, reqAddr})
+	o.mu.Unlock()
+	close(o.dialEntered)
+	<-ctx.Done()
+	o.ctxDone <- ctx.Err()
+	return nil, ctx.Err()
+}
+
+func TestContextAuthenticatedOutboundCancelsOnClientClose(t *testing.T) {
+	udpConn, udpAddr, err := serverConn()
+	require.NoError(t, err)
+	auth := mocks.NewMockAuthenticator(t)
+	auth.EXPECT().Authenticate(mock.Anything, mock.Anything, mock.Anything).Return(true, "user-ctx-77")
+
+	ob := &blockingContextAuthedOutbound{
+		recordingOutbound: &recordingOutbound{},
+		dialEntered:       make(chan struct{}),
+		ctxDone:           make(chan error, 1),
+	}
+	s, err := server.NewServer(&server.Config{
+		TLSConfig:     serverTLSConfig(),
+		Conn:          udpConn,
+		Outbound:      ob,
+		Authenticator: auth,
+	})
+	require.NoError(t, err)
+	defer s.Close()
+	go s.Serve()
+
+	c, _, err := client.NewClient(&client.Config{
+		ServerAddr: udpAddr,
+		TLSConfig:  client.TLSConfig{InsecureSkipVerify: true},
+	})
+	require.NoError(t, err)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		conn, dialErr := c.TCP("stuck.example.test:443")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialDone <- dialErr
+	}()
+
+	select {
+	case <-ob.dialEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for TCPAuthenticatedContext")
+	}
+
+	require.NoError(t, c.Close())
+
+	select {
+	case ctxErr := <-ob.ctxDone:
+		require.Error(t, ctxErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("outbound dial context was not canceled when client closed")
+	}
+	<-dialDone
+
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	require.Equal(t, [][2]string{{"user-ctx-77", "stuck.example.test:443"}}, ob.authed)
 }

@@ -595,10 +595,14 @@ func (h *h3sHandler) handleTCPStream(connCtx context.Context, stream tcpRequestS
 	if streamStats != nil {
 		streamStats.State.Store(StreamStateConnecting)
 	}
+	dialCtx := stream.Context()
+	if dialCtx == nil || (dialCtx == context.Background() && connCtx != nil) {
+		dialCtx = connCtx
+	}
 	tConn, err := dialOutboundTCP(h.config.Outbound, &RequestInfo{
 		AuthID:     authID,
 		ClientAddr: clientAddr,
-	}, reqAddr)
+	}, reqAddr, dialCtx)
 	if err == nil && (tConn == nil || typedNil(tConn)) {
 		err = errors.New("outbound returned no TCP connection")
 	}

@@ -1,6 +1,7 @@
 package outbounds
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -47,6 +48,12 @@ type AddrEx struct {
 	Port        uint16
 	ResolveInfo *ResolveInfo // Only set if there's a resolver in the pipeline
 	Info        *server.RequestInfo
+	// Context carries an optional request/stream cancellation context across
+	// PluggableOutbound pipeline stages without side-table synchronization.
+	Context context.Context
+	// UserID carries an optional numeric authenticated user identifier across
+	// PluggableOutbound pipeline stages without interface boxing or sync.Map locks.
+	UserID int
 }
 
 func (a *AddrEx) String() string {
@@ -65,7 +72,10 @@ type ResolveInfo struct {
 	Err  error
 }
 
-var _ server.Outbound = (*PluggableOutboundAdapter)(nil)
+var (
+	_ server.Outbound        = (*PluggableOutboundAdapter)(nil)
+	_ server.ContextOutbound = (*PluggableOutboundAdapter)(nil)
+)
 
 type PluggableOutboundAdapter struct {
 	PluggableOutbound
@@ -85,7 +95,7 @@ func parsePortUint16(port string) (uint16, error) {
 	return uint16(portUint), nil
 }
 
-func (a *PluggableOutboundAdapter) requestAddr(info *server.RequestInfo, reqAddr string) (*AddrEx, error) {
+func (a *PluggableOutboundAdapter) requestAddr(ctx context.Context, info *server.RequestInfo, reqAddr string) (*AddrEx, error) {
 	if a == nil || a.PluggableOutbound == nil {
 		return nil, errMissingOutbound
 	}
@@ -97,11 +107,15 @@ func (a *PluggableOutboundAdapter) requestAddr(info *server.RequestInfo, reqAddr
 	if err != nil {
 		return nil, err
 	}
-	return &AddrEx{Host: host, Port: portUint, Info: info}, nil
+	return &AddrEx{Host: host, Port: portUint, Info: info, Context: ctx}, nil
 }
 
 func (a *PluggableOutboundAdapter) TCP(info *server.RequestInfo, reqAddr string) (net.Conn, error) {
-	addr, err := a.requestAddr(info, reqAddr)
+	return a.TCPContext(nil, info, reqAddr)
+}
+
+func (a *PluggableOutboundAdapter) TCPContext(ctx context.Context, info *server.RequestInfo, reqAddr string) (net.Conn, error) {
+	addr, err := a.requestAddr(ctx, info, reqAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +123,7 @@ func (a *PluggableOutboundAdapter) TCP(info *server.RequestInfo, reqAddr string)
 }
 
 func (a *PluggableOutboundAdapter) UDP(info *server.RequestInfo, reqAddr string) (server.UDPConn, error) {
-	addr, err := a.requestAddr(info, reqAddr)
+	addr, err := a.requestAddr(nil, info, reqAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +138,7 @@ func (a *PluggableOutboundAdapter) UDP(info *server.RequestInfo, reqAddr string)
 }
 
 func (a *PluggableOutboundAdapter) CheckUDP(info *server.RequestInfo, reqAddr string) error {
-	addr, err := a.requestAddr(info, reqAddr)
+	addr, err := a.requestAddr(nil, info, reqAddr)
 	if err != nil {
 		return err
 	}
