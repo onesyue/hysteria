@@ -140,6 +140,26 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 	rc.attempts++
 	rc.m.Unlock()
 
+	// A caller may recover a panic from the config or connected callback.
+	// Release waiters and any published connection even on panic or Goexit,
+	// without intercepting the panic or holding m during Close.
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		rc.m.Lock()
+		var abandoned Client
+		if a.client != nil && rc.client == a.client {
+			abandoned = rc.detachLocked(CloseClient)
+		}
+		rc.finishAttemptLocked(a, coreErrs.ClosedError{})
+		rc.m.Unlock()
+		if abandoned != nil {
+			_ = abandoned.Close()
+		}
+	}()
+
 	c, info, err := rc.dial(rc.ctx)
 	rc.m.Lock()
 	if rc.ctx.Err() != nil {
@@ -174,9 +194,8 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 			rc.lastErr = err
 		}
 	}
-	rc.pending = nil
-	a.err = err
-	close(a.done)
+	rc.finishAttemptLocked(a, err)
+	finished = true
 	rc.m.Unlock()
 
 	if err != nil {
@@ -186,6 +205,12 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+func (rc *reconnectableClientImpl) finishAttemptLocked(a *connectAttempt, err error) {
+	rc.pending = nil
+	a.err = err
+	close(a.done)
 }
 
 func (rc *reconnectableClientImpl) resetBackoff() {
@@ -210,24 +235,22 @@ func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error))
 		return nil, err
 	}
 	ret, err := f(client)
-	if err != nil && coreErrs.Classify(err).Kind != coreErrs.KindClosed {
-		return ret, err
-	}
+	closed := err != nil && coreErrs.Classify(err).Kind == coreErrs.KindClosed
 	rc.m.Lock()
 	// A delayed failure from an old connection must not evict its successor.
 	current := rc.client == client
-	if current && err != nil {
+	if current && closed {
 		rc.detachLocked(CloseTransport)
 	}
 	rc.m.Unlock()
-	if current && err != nil {
+	if current && closed {
 		_ = client.Close()
-	} else if !current && err == nil {
+	} else if !current && !closed {
 		// An open that finished after detachment belongs to the old connection.
-		if late, ok := ret.(io.Closer); ok {
+		if late, ok := ret.(io.Closer); ok && err == nil {
 			_ = late.Close()
 		}
-		return nil, coreErrs.ClosedError{}
+		return nil, coreErrs.ClosedError{Err: err}
 	}
 	return ret, err
 }

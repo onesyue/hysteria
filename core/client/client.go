@@ -1,12 +1,15 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -163,6 +166,9 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 		_ = pktConn.Close()
 		return nil, coreErrs.ConnectError{Err: err}
 	}
+	// Only the headers carry auth results. Close the body even on rejection
+	// so HTTP/3 can release its request cancellation goroutine.
+	_ = resp.Body.Close()
 	if resp.StatusCode != protocol.StatusAuthOK {
 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		_ = tr.Close()
@@ -190,8 +196,6 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 			congestion.UseConfigured(conn, c.config.CongestionConfig.Type, c.config.CongestionConfig.BBRProfile)
 		}
 	}
-	_ = resp.Body.Close()
-
 	c.pktConn = pktConn
 	c.tr = tr
 	c.conn = conn
@@ -219,6 +223,9 @@ func (c *clientImpl) openStream() (*utils.QStream, error) {
 }
 
 func (c *clientImpl) TCP(addr string) (net.Conn, error) {
+	if err := c.closedError(); err != nil {
+		return nil, err
+	}
 	stream, err := c.openStream()
 	if err != nil {
 		return nil, wrapIfConnectionClosed(err)
@@ -229,47 +236,55 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 		_ = stream.Close()
 		return nil, c.streamError(err)
 	}
-	if c.config.FastOpen {
-		// Don't wait for the response when fast open is enabled.
-		// Return the connection immediately, defer the response handling
-		// to the first Read() call.
-		return &tcpConn{
-			Orig:             stream,
-			PseudoLocalAddr:  c.conn.LocalAddr(),
-			PseudoRemoteAddr: c.conn.RemoteAddr(),
-			Established:      false,
-		}, nil
-	}
-	// Read response
-	ok, msg, err := protocol.ReadTCPResponse(stream)
-	if err != nil {
-		_ = stream.Close()
-		return nil, c.streamError(err)
-	}
-	if !ok {
-		_ = stream.Close()
-		return nil, coreErrs.DialError{Message: msg}
-	}
-	return &tcpConn{
+	conn := &tcpConn{
 		Orig:             stream,
 		PseudoLocalAddr:  c.conn.LocalAddr(),
 		PseudoRemoteAddr: c.conn.RemoteAddr(),
-		Established:      true,
-	}, nil
+	}
+	if c.config.FastOpen {
+		conn.response = &fastOpenResponse{}
+	} else {
+		ok, msg, err := protocol.ReadTCPResponse(stream)
+		if err != nil {
+			_ = stream.Close()
+			return nil, c.streamError(err)
+		}
+		if !ok {
+			_ = stream.Close()
+			return nil, c.streamError(coreErrs.DialError{Message: msg})
+		}
+	}
+	// Detach can win while the request or response is in flight.
+	if err := c.closedError(); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// stopSessions publishes the shutdown before Close starts transport I/O.
+func (c *clientImpl) closedError() error {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if cause := context.Cause(c.conn.Context()); cause != nil || c.reason != "" {
+		return coreErrs.ClosedError{Err: cause}
+	}
+	return nil
 }
 
 // A peer can reject or reset just this stream. Keep other streams and UDP
 // sessions alive unless the underlying connection has also shut down.
 func (c *clientImpl) streamError(err error) error {
-	if c.conn.Context().Err() == nil {
+	// QUIC may wake stream readers before canceling its connection context.
+	if !errors.Is(err, net.ErrClosed) && c.closedError() == nil {
 		return err
 	}
 	return wrapIfConnectionClosed(err)
 }
 
 func (c *clientImpl) UDP() (HyUDPConn, error) {
-	if c.conn.Context().Err() != nil {
-		return nil, coreErrs.ClosedError{}
+	if err := c.closedError(); err != nil {
+		return nil, err
 	}
 	if c.udpSM == nil {
 		return nil, coreErrs.DialError{Message: "UDP not enabled"}
@@ -328,30 +343,71 @@ type tcpConn struct {
 	Orig             *utils.QStream
 	PseudoLocalAddr  net.Addr
 	PseudoRemoteAddr net.Addr
-	Established      bool
+
+	response  *fastOpenResponse
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+}
+
+// Only the first reader consumes the response. A deadline may interrupt
+// any field, so retain the bounded header prefix for a later retry.
+type fastOpenResponse struct {
+	mu      sync.Mutex
+	partial bytes.Buffer
+	done    bool
+	err     error
+}
+
+func (r *fastOpenResponse) read(stream io.Reader) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.done {
+		return r.err
+	}
+	src := io.TeeReader(stream, &r.partial)
+	if r.partial.Len() > 0 {
+		src = io.MultiReader(bytes.NewReader(r.partial.Bytes()), src)
+	}
+	ok, msg, err := protocol.ReadTCPResponse(src)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	if err == nil && !ok {
+		err = coreErrs.DialError{Message: msg}
+	}
+	r.partial = bytes.Buffer{}
+	r.done, r.err = true, err
+	return err
 }
 
 func (c *tcpConn) Read(b []byte) (n int, err error) {
-	if !c.Established {
-		// Read response
-		ok, msg, err := protocol.ReadTCPResponse(c.Orig)
-		if err != nil {
+	if c.response != nil {
+		if err := c.response.read(c.Orig); err != nil {
 			return 0, err
 		}
-		if !ok {
-			return 0, coreErrs.DialError{Message: msg}
-		}
-		c.Established = true
 	}
 	return c.Orig.Read(b)
 }
 
 func (c *tcpConn) Write(b []byte) (n int, err error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	return c.Orig.Write(b)
 }
 
-func (c *tcpConn) Close() error {
-	return c.Orig.Close()
+func (c *tcpConn) Close() (err error) {
+	c.closeOnce.Do(func() {
+		// QUIC Close sends a FIN but cannot interrupt a flow-controlled Write.
+		// Only reset the send side when a writer is active.
+		if c.writeMu.TryLock() {
+			defer c.writeMu.Unlock()
+			err = c.Orig.Close()
+			return
+		}
+		c.Orig.CancelRead(0)
+		c.Orig.CancelWrite(0)
+	})
+	return err
 }
 
 func (c *tcpConn) LocalAddr() net.Addr {
