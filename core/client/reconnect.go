@@ -123,12 +123,12 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		rc.m.Unlock()
 		select {
 		case <-rc.ctx.Done():
-			return nil, coreErrs.ClosedError{}
+			return nil, coreErrs.ClosedError{Err: rc.ctx.Err()}
 		case <-a.done:
 			rc.m.Lock()
 			defer rc.m.Unlock()
-			if rc.ctx.Err() != nil {
-				return nil, coreErrs.ClosedError{}
+			if err := rc.ctx.Err(); err != nil {
+				return nil, coreErrs.ClosedError{Err: err}
 			}
 			if a.err != nil {
 				return nil, a.err
@@ -172,8 +172,13 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 
 	c, info, err := rc.dial(rc.ctx)
 	rc.m.Lock()
-	if rc.ctx.Err() != nil {
-		err = coreErrs.ClosedError{}
+	if canceled := rc.ctx.Err(); canceled != nil {
+		// Close wins publication, but keep the dial cause available to
+		// errors.Is/As even if a synchronous callback returned late.
+		if err == nil {
+			err = canceled
+		}
+		err = coreErrs.ClosedError{Err: err}
 	} else if err == nil {
 		rc.client = c
 		a.client = c
@@ -188,7 +193,7 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 			rc.connectedFunc(rc, info, count)
 			rc.m.Lock()
 			if rc.client == nil {
-				err = coreErrs.ClosedError{}
+				err = coreErrs.ClosedError{Err: rc.ctx.Err()}
 			}
 		}
 	} else {

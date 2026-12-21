@@ -82,6 +82,17 @@ type DiagnosticsProvider interface {
 	Diagnostics() ClientDiagnostics
 }
 
+// Snapshot reads client diagnostics without starting a connection. It returns
+// false for nil clients and clients without diagnostics. A lazy client that has
+// never dialed returns a zero snapshot and true.
+func Snapshot(c Client) (ClientDiagnostics, bool) {
+	p, ok := c.(DiagnosticsProvider)
+	if !ok || isNil(p) {
+		return ClientDiagnostics{}, false
+	}
+	return p.Diagnostics(), true
+}
+
 // CloseReason identifies what initiated a close. The zero value means none.
 type CloseReason string
 

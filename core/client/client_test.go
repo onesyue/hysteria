@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -40,6 +41,29 @@ func (p *latePacketConn) Close() error {
 	return nil
 }
 
+type failingFactory struct{ err error }
+
+func (f failingFactory) New(net.Addr) (net.PacketConn, error) { return nil, f.err }
+
+func TestPacketFactoryErrorClassification(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		kind coreErrs.Kind
+	}{
+		{"socket", net.ErrClosed, coreErrs.KindConnect},
+		{"classified", fmt.Errorf("factory: %w", &coreErrs.ConfigError{Field: "socket"}), coreErrs.KindConfig},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, info, err := NewClient(&Config{ServerAddr: &net.UDPAddr{Port: 443}, ConnFactory: failingFactory{tt.err}})
+			require.Nil(t, c)
+			require.Nil(t, info)
+			require.ErrorIs(t, err, tt.err)
+			require.Equal(t, tt.kind, coreErrs.Classify(err).Kind)
+		})
+	}
+}
+
 func TestCanceledBeforePacketFactory(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -64,7 +88,9 @@ func TestCloseDuringPacketFactory(t *testing.T) {
 	<-f.entered
 	require.NoError(t, c.Close())
 	close(f.release)
-	require.ErrorAs(t, <-done, &coreErrs.ClosedError{})
+	err = <-done
+	require.ErrorAs(t, err, &coreErrs.ClosedError{})
+	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, p.closes)
 }
 
@@ -168,10 +194,15 @@ func TestClientStatsAndClose(t *testing.T) {
 	for range 8 {
 		wg.Go(func() { _ = raw.Close() })
 		wg.Go(func() { _ = c.Close() })
-		wg.Go(func() { _ = stats.Stats() })
 		wg.Go(func() {
-			d := raw.(DiagnosticsProvider).Diagnostics()
-			if d.LastCloseReason == CloseTransport || (d.UDPClosed.Client > 0 && !d.Closed) {
+			d, ok := Snapshot(c)
+			if !ok || d.Closed && (d.Connected || d.UDPEnabled || d.UDPSessions != 0) {
+				t.Errorf("inconsistent snapshot during reconnectable client close: %+v", d)
+			}
+		})
+		wg.Go(func() {
+			d, ok := Snapshot(raw)
+			if !ok || d.LastCloseReason == CloseTransport || (d.UDPClosed.Client > 0 && !d.Closed) {
 				t.Errorf("inconsistent snapshot during client close: %+v", d)
 			}
 		})

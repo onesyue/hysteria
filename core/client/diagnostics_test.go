@@ -85,6 +85,27 @@ func TestSnapshotDuringSharedConfigUse(t *testing.T) {
 	require.Equal(t, before, *cfg)
 }
 
+func TestClientSnapshot(t *testing.T) {
+	for _, c := range []Client{nil, (*clientImpl)(nil), (*reconnectableClientImpl)(nil), &countedClient{}} {
+		s, ok := Snapshot(c)
+		require.False(t, ok)
+		require.Zero(t, s)
+	}
+
+	c, err := NewReconnectableClient(unusedConfig, nil, true)
+	require.NoError(t, err)
+	before, ok := Snapshot(c)
+	require.True(t, ok)
+	require.Zero(t, before)
+	require.NoError(t, c.Close())
+	after, ok := Snapshot(c)
+	require.True(t, ok)
+	require.True(t, after.Closed)
+	require.Equal(t, CloseClient, after.LastCloseReason)
+	require.Zero(t, after.Attempts)
+	require.Zero(t, before)
+}
+
 func TestDiagnosticsBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failure := errors.New("private-error-text")

@@ -80,7 +80,9 @@ func TestCloseDuringReconnect(t *testing.T) {
 		require.Len(t, results, callers-1)
 		close(release)
 		for range callers {
-			require.ErrorAs(t, <-results, &coreErrs.ClosedError{})
+			err := <-results
+			require.ErrorAs(t, err, &coreErrs.ClosedError{})
+			require.ErrorIs(t, err, context.Canceled)
 		}
 		require.Equal(t, 1, late.closes)
 		require.Equal(t, ClientStats{Closed: true}, rc.Stats())
@@ -90,6 +92,28 @@ func TestCloseDuringReconnect(t *testing.T) {
 		_, err = c.TCP("example:80")
 		require.ErrorAs(t, err, &coreErrs.ClosedError{})
 	})
+}
+
+func TestCloseDuringConfigFailure(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	cause := errors.New("configuration lookup failed")
+	c, err := NewReconnectableClient(func() (*Config, error) {
+		close(entered)
+		<-release
+		return nil, cause
+	}, nil, true)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.UDP()
+		done <- err
+	}()
+	<-entered
+	require.NoError(t, c.Close())
+	close(release)
+	err = <-done
+	require.Equal(t, coreErrs.KindClosed, coreErrs.Classify(err).Kind)
+	require.ErrorIs(t, err, cause)
 }
 
 func TestLateOpenAfterClose(t *testing.T) {
