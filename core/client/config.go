@@ -73,8 +73,20 @@ func (c *Config) verifyAndFill() error {
 	if isNil(c.ServerAddr) {
 		return errors.ConfigError{Field: "ServerAddr", Reason: "must be set"}
 	}
-	if addr, ok := c.ServerAddr.(*net.UDPAddr); ok && (addr.Port < 0 || addr.Port > math.MaxUint16) {
-		return errors.ConfigError{Field: "ServerAddr", Reason: "UDP port out of range"}
+	if addr, ok := c.ServerAddr.(*net.UDPAddr); ok {
+		if addr.Port < 0 || addr.Port > math.MaxUint16 {
+			return errors.ConfigError{Field: "ServerAddr", Reason: "UDP port out of range"}
+		}
+		if len(addr.IP) != 0 && addr.IP.To16() == nil {
+			return errors.ConfigError{Field: "ServerAddr", Reason: "UDP 地址中的 IP 无效"}
+		}
+	}
+	// HTTP/3 rejects control bytes other than horizontal tab in header values.
+	// Validate before opening a socket and never echo the credential.
+	for _, ch := range c.Auth {
+		if (ch < ' ' && ch != '\t') || ch == 0x7f {
+			return errors.ConfigError{Field: "Auth", Reason: "认证信息包含无效的 HTTP 请求头字符"}
+		}
 	}
 	// Brutal stores bytes per second in a signed ByteCount. A zero rate
 	// selects automatic congestion control and must remain valid.

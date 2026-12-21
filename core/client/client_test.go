@@ -1,10 +1,13 @@
 package client
 
 import (
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +38,15 @@ type latePacketConn struct {
 func (p *latePacketConn) Close() error {
 	p.closes++
 	return nil
+}
+
+func TestCanceledBeforePacketFactory(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c, info, err := newClient(ctx, &Config{ServerAddr: &net.UDPAddr{Port: 443}, ConnFactory: unusedFactory{}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, c)
+	require.Nil(t, info)
 }
 
 func TestCloseDuringPacketFactory(t *testing.T) {
@@ -76,7 +88,7 @@ func loopbackServer(t *testing.T, cfg *server.Config) func() (*Config, error) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = socket.Close() })
 	cfg.Conn = socket
-	cfg.TLSConfig = server.TLSConfig{Certificates: []tls.Certificate{cert}}
+	cfg.TLSConfig.Certificates = []tls.Certificate{cert}
 	s, err := server.NewServer(cfg)
 	require.NoError(t, err)
 	stopped := make(chan struct{})
@@ -92,6 +104,25 @@ func loopbackServer(t *testing.T, cfg *server.Config) func() (*Config, error) {
 	return func() (*Config, error) {
 		return &Config{ServerAddr: socket.LocalAddr(), TLSConfig: TLSConfig{InsecureSkipVerify: true}}, nil
 	}
+}
+
+func TestNilClientCertificate(t *testing.T) {
+	cfg, err := loopbackServer(t, &server.Config{
+		Authenticator: testAuthenticator{},
+		TLSConfig:     server.TLSConfig{ClientCAs: x509.NewCertPool()},
+	})()
+	require.NoError(t, err)
+	cfg.QUICConfig.DisableChromeParrot = true
+	var called atomic.Bool
+	cfg.TLSConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		called.Store(true)
+		return nil, nil
+	}
+	c, info, err := NewClient(cfg)
+	require.ErrorAs(t, err, &coreErrs.ConnectError{})
+	require.Nil(t, c)
+	require.Nil(t, info)
+	require.True(t, called.Load(), "server did not request a client certificate")
 }
 
 func TestAuthRejectionReleasesRequest(t *testing.T) {
@@ -191,4 +222,62 @@ func TestCloseCancelsHandshake(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("handshake did not exit after Close")
 	}
+}
+
+type blockingAuthenticator struct {
+	entered, release chan struct{}
+}
+
+func (a blockingAuthenticator) Authenticate(net.Addr, string, uint64) (bool, string) {
+	close(a.entered)
+	<-a.release
+	return true, "test"
+}
+
+func TestCloseDuringAuthentication(t *testing.T) {
+	auth := blockingAuthenticator{make(chan struct{}), make(chan struct{})}
+	cfg, err := loopbackServer(t, &server.Config{Authenticator: auth})()
+	require.NoError(t, err)
+	defer close(auth.release)
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer socket.Close()
+	p := &silentPacketConn{PacketConn: socket, closed: make(chan struct{})}
+	cfg.ConnFactory = &nilPacketFactory{packet: p}
+	c, err := NewReconnectableClient(func() (*Config, error) { return cfg, nil }, nil, true)
+	require.NoError(t, err)
+	defer c.Close()
+
+	done := make(chan error, 3)
+	dial := func() {
+		_, err := c.TCP("test:80")
+		done <- err
+	}
+	go dial()
+	select {
+	case <-auth.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("authentication did not start")
+	}
+	go dial()
+	go func() {
+		_, err := c.UDP()
+		done <- err
+	}()
+	require.NoError(t, c.Close())
+	// Keep the server blocked until all three calls and the socket have exited.
+	timeout := time.After(2 * time.Second)
+	for range 3 {
+		select {
+		case err := <-done:
+			require.ErrorAs(t, err, &coreErrs.ClosedError{})
+		case <-timeout:
+			t.Fatal("Close did not cancel authentication")
+		}
+	}
+	require.Equal(t, int32(1), p.closes.Load())
+	d := c.(DiagnosticsProvider).Diagnostics()
+	require.True(t, d.Closed)
+	require.Zero(t, d.Connections)
+	require.Equal(t, uint64(1), d.Attempts)
 }

@@ -79,6 +79,10 @@ type clientImpl struct {
 }
 
 func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
+	// Close may have won while the configuration was being validated.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pktConn, err := c.config.ConnFactory.New(c.config.ServerAddr)
 	if err != nil {
 		return nil, err
@@ -100,6 +104,17 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 		RootCAs:                        c.config.TLSConfig.RootCAs,
 		GetClientCertificate:           c.config.TLSConfig.GetClientCertificate,
 		EncryptedClientHelloConfigList: c.config.TLSConfig.ECHConfigList,
+	}
+	if get := tlsConfig.GetClientCertificate; get != nil {
+		tlsConfig.GetClientCertificate = func(req *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := get(req)
+			// Match the Chrome profile: crypto/tls requires an empty
+			// certificate, not a nil pointer, to decline a request.
+			if cert == nil && err == nil {
+				return &tls.Certificate{}, nil
+			}
+			return cert, err
+		}
 	}
 	quicConfig := &quic.Config{
 		// Start at the RFC 9000 minimum before probing larger datagrams.
