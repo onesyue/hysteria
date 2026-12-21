@@ -50,12 +50,17 @@ type udpSessionEntry struct {
 	ExitFunc func(err error, idle bool)
 	workers  *sync.WaitGroup
 
+	// Serialize packets for this ID, including the hook, first dial and ACL
+	// cache. Close and the receive loop never wait on a blocked packet.
+	feedMu   sync.Mutex
 	held     []*protocol.UDPMessage // Messages held back until the hook is done with them
-	conn     UDPConn
-	connLock sync.Mutex
-	closed   atomic.Bool // Also read by admission without taking connLock.
-
 	aclCache map[string]error
+
+	connLock       sync.Mutex
+	conn           UDPConn
+	closed         atomic.Bool // Also read by admission without taking connLock.
+	dialing        bool
+	closeAfterDial func(UDPConn)
 }
 
 func newUDPSessionEntry(
@@ -85,20 +90,29 @@ func (e *udpSessionEntry) CloseWithErr(err error) {
 }
 
 func (e *udpSessionEntry) closeBefore(err error, cutoff time.Time) {
-	// We need this lock to ensure not to create conn after session exit
 	e.connLock.Lock()
 
 	idle := !cutoff.IsZero()
-	if e.closed.Load() || (idle && !e.Last.Get().Before(cutoff)) {
+	if e.closed.Load() || (idle && e.Last.Get().After(cutoff)) {
 		// Already closed, or active again since the idle scan.
 		e.connLock.Unlock()
 		return
 	}
 
 	e.closed.Store(true)
+	if e.dialing {
+		// Reserve the slot until the outstanding dial has disposed of its
+		// result. The idle sweep can continue with other sessions meanwhile.
+		e.closeAfterDial = func(conn UDPConn) { e.finishClose(conn, err, idle) }
+		e.connLock.Unlock()
+		return
+	}
 	conn := e.conn
 	e.connLock.Unlock()
+	e.finishClose(conn, err, idle)
+}
 
+func (e *udpSessionEntry) finishClose(conn UDPConn, err error, idle bool) {
 	if conn != nil {
 		_ = conn.Close()
 	}
@@ -122,6 +136,12 @@ func (e *udpSessionEntry) touch() bool {
 // Until the connection is established, messages are held back instead, and are
 // written together once the hook is done with them.
 func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
+	// A closing dial may still hold feedMu. Reject late packets immediately.
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	e.feedMu.Lock()
+	defer e.feedMu.Unlock()
 	if e.closed.Load() {
 		return 0, net.ErrClosed
 	}
@@ -153,6 +173,9 @@ func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
 	firstAddr := held[0].Addr
 	addr := firstAddr
 	done, err := e.IO.Hook(packets, &addr)
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	if err != nil {
 		e.CloseWithErr(err)
 		return 0, err
@@ -195,6 +218,10 @@ func (e *udpSessionEntry) write(dfMsg *protocol.UDPMessage) (int, error) {
 		return 0, err
 	}
 
+	// Policy checks can outlive this session, even across reuse of its ID.
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	return e.conn.WriteTo(dfMsg.Data, addr)
 }
 
@@ -222,21 +249,32 @@ func (e *udpSessionEntry) checkAddr(addr string) error {
 // which is what the hook turned the address of the first message into.
 // If no error is returned, the e.conn is set to the new connection.
 func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
-	// We need this lock to ensure not to create conn after session exit
 	e.connLock.Lock()
-
 	if e.closed.Load() {
 		e.connLock.Unlock()
-		return errors.New("session is closed")
+		return net.ErrClosed
 	}
+	e.dialing = true
+	e.connLock.Unlock()
 
 	conn, err := e.DialFunc(addr)
 	if err != nil {
-		// Fail fast if DialFunc failed
-		// (usually indicates the connection has been rejected by the ACL)
+		// Only a successful dial transfers ownership. A failed outbound
+		// may return a typed nil in the UDPConn interface.
+		conn = nil
+	}
+
+	e.connLock.Lock()
+	e.dialing = false
+	if closeConn := e.closeAfterDial; closeConn != nil {
 		e.connLock.Unlock()
-		// CloseWithErr acquires the connLock again
-		e.CloseWithErr(err)
+		closeConn(conn)
+		return net.ErrClosed
+	}
+	if err != nil {
+		e.closed.Store(true)
+		e.connLock.Unlock()
+		e.finishClose(conn, err, false)
 		return err
 	}
 
@@ -341,8 +379,9 @@ type udpSessionManager struct {
 	idleTimeout time.Duration
 	maxSessions int
 
-	mutex sync.RWMutex
-	m     map[uint32]*udpSessionEntry
+	mutex  sync.RWMutex
+	m      map[uint32]*udpSessionEntry
+	closed bool // Shutdown seals admission before taking the final snapshot.
 
 	// The idle cleanup loop runs only while at least one session exists (yue
 	// fork). Every authenticated HY2 connection owns a manager, and most of
@@ -431,19 +470,21 @@ func (m *udpSessionManager) idleCleanupActive() bool {
 }
 
 func (m *udpSessionManager) cleanup(idleOnly bool) {
-	// We use RLock here as we are only scanning the map, not deleting from it.
-	m.mutex.RLock()
-	timeoutEntry := make([]*udpSessionEntry, 0, len(m.m))
+	m.mutex.Lock()
+	var timeoutEntry []*udpSessionEntry
 	var cutoff time.Time
 	if idleOnly {
 		cutoff = time.Now().Add(-m.idleTimeout)
+	} else {
+		m.closed = true
+		timeoutEntry = make([]*udpSessionEntry, 0, len(m.m))
 	}
 	for _, entry := range m.m {
-		if !idleOnly || entry.Last.Get().Before(cutoff) {
+		if !idleOnly || !entry.Last.Get().After(cutoff) {
 			timeoutEntry = append(timeoutEntry, entry)
 		}
 	}
-	m.mutex.RUnlock()
+	m.mutex.Unlock()
 
 	for _, entry := range timeoutEntry {
 		// This eventually calls entry.ExitFunc,
@@ -460,6 +501,9 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 func (m *udpSessionManager) canAdmit(id uint32) bool {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if m.closed {
+		return false
+	}
 	if entry := m.m[id]; entry != nil {
 		// Close can block. Keep its slot reserved until the socket is gone,
 		// but don't bill packets that Feed would discard in the meantime.
@@ -489,6 +533,10 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 		return
 	}
 	m.mutex.Lock()
+	if m.closed {
+		m.mutex.Unlock()
+		return
+	}
 	entry := m.m[msg.SessionID]
 
 	// Create a new session if not exists
@@ -504,9 +552,10 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 		}
 		id := msg.SessionID
 		dialFunc := func(addr string) (UDPConn, error) {
-			// Log the event
 			m.eventLogger.New(id, addr)
-			// Dial target
+			if entry.closed.Load() {
+				return nil, net.ErrClosed
+			}
 			return m.io.UDP(addr)
 		}
 		exitFunc := func(err error, idle bool) {
