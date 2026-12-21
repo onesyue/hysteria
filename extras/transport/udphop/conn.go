@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -75,6 +76,11 @@ type udpPacket struct {
 
 type ListenUDPFunc = func() (net.PacketConn, error)
 
+func missingConn(conn net.PacketConn) bool {
+	v := reflect.ValueOf(conn)
+	return conn == nil || (v.Kind() == reflect.Pointer && v.IsNil())
+}
+
 func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listenUDPFunc ListenUDPFunc) (net.PacketConn, error) {
 	hopInterval, err := hopInterval.normalized()
 	if err != nil {
@@ -93,7 +99,7 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 	if err != nil {
 		return nil, err
 	}
-	if curConn == nil {
+	if missingConn(curConn) {
 		return nil, errors.New("监听函数未返回连接")
 	}
 	debug, _ := strconv.ParseBool(os.Getenv(debugEnv))
@@ -259,7 +265,7 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	default:
 	}
 	newConn, err := u.ListenUDPFunc()
-	if err != nil || newConn == nil {
+	if err != nil || missingConn(newConn) {
 		if d := diagnostics.Load(); d != nil {
 			d.hopErrors.Add(1)
 		}
@@ -428,6 +434,9 @@ func (u *udpHopPacketConn) applyDeadlines(conn net.PacketConn) error {
 func (u *udpHopPacketConn) setDeadline(t time.Time, apply func(net.PacketConn, time.Time) error, read, write bool) error {
 	u.connMutex.Lock()
 	defer u.connMutex.Unlock()
+	if u.closed {
+		return net.ErrClosed
+	}
 	var prevErr error
 	if u.prevConn != nil {
 		prevErr = apply(u.prevConn, t)
@@ -468,6 +477,9 @@ func (u *udpHopPacketConn) SetWriteDeadline(t time.Time) error {
 func (u *udpHopPacketConn) SetReadBuffer(bytes int) error {
 	u.connMutex.Lock()
 	defer u.connMutex.Unlock()
+	if u.closed {
+		return net.ErrClosed
+	}
 	u.readBufferSize = bytes
 	if u.prevConn != nil {
 		_ = trySetReadBuffer(u.prevConn, bytes)
@@ -478,6 +490,9 @@ func (u *udpHopPacketConn) SetReadBuffer(bytes int) error {
 func (u *udpHopPacketConn) SetWriteBuffer(bytes int) error {
 	u.connMutex.Lock()
 	defer u.connMutex.Unlock()
+	if u.closed {
+		return net.ErrClosed
+	}
 	u.writeBufferSize = bytes
 	if u.prevConn != nil {
 		_ = trySetWriteBuffer(u.prevConn, bytes)
@@ -488,6 +503,9 @@ func (u *udpHopPacketConn) SetWriteBuffer(bytes int) error {
 func (u *udpHopPacketConn) SyscallConn() (syscall.RawConn, error) {
 	u.connMutex.RLock()
 	defer u.connMutex.RUnlock()
+	if u.closed {
+		return nil, net.ErrClosed
+	}
 	sc, ok := u.currentConn.(syscall.Conn)
 	if !ok {
 		return nil, errors.New("not supported")
