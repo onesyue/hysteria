@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -55,12 +56,15 @@ func NewHTTPOutbound(proxyURL string, insecure bool) (PluggableOutbound, error) 
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, errHTTPUnsupportedScheme
 	}
+	if u.Hostname() == "" {
+		return nil, errMissingAddress
+	}
 	addr := u.Host
 	if u.Port() == "" {
 		if u.Scheme == "http" {
-			addr = net.JoinHostPort(u.Host, "80")
+			addr = net.JoinHostPort(u.Hostname(), "80")
 		} else {
-			addr = net.JoinHostPort(u.Host, "443")
+			addr = net.JoinHostPort(u.Hostname(), "443")
 		}
 	}
 	var basicAuth string
@@ -80,6 +84,9 @@ func NewHTTPOutbound(proxyURL string, insecure bool) (PluggableOutbound, error) 
 }
 
 func (o *httpOutbound) dial() (net.Conn, error) {
+	if o == nil || o.Dialer == nil {
+		return nil, errMissingDialer
+	}
 	conn, err := o.Dialer.Dial("tcp", o.Addr)
 	if err != nil {
 		return nil, err
@@ -111,6 +118,12 @@ func (o *httpOutbound) addrExToRequest(reqAddr *AddrEx) (*http.Request, error) {
 }
 
 func (o *httpOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
+	if reqAddr == nil {
+		return nil, errMissingAddress
+	}
+	if o == nil {
+		return nil, errMissingOutbound
+	}
 	req, err := o.addrExToRequest(reqAddr)
 	if err != nil {
 		return nil, err
@@ -119,11 +132,16 @@ func (o *httpOutbound) TCP(reqAddr *AddrEx) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := req.Write(conn); err != nil {
+	return httpConnect(conn, req)
+}
+
+func httpConnect(conn net.Conn, req *http.Request) (net.Conn, error) {
+	// The first write also performs the TLS handshake for HTTPS proxies.
+	if err := conn.SetDeadline(time.Now().Add(httpRequestTimeout)); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	if err := conn.SetDeadline(time.Now().Add(httpRequestTimeout)); err != nil {
+	if err := req.Write(conn); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -178,17 +196,16 @@ func (o *httpOutbound) CheckUDP(reqAddr *AddrEx) error {
 // and then from the underlying net.Conn when the buffer is drained.
 type cachedConn struct {
 	net.Conn
+	mu     sync.Mutex
 	Buffer bytes.Buffer
 }
 
 func (c *cachedConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
 	if c.Buffer.Len() > 0 {
-		n, err := c.Buffer.Read(b)
-		if err == io.EOF {
-			// Buffer is drained, hide it from the caller
-			err = nil
-		}
-		return n, err
+		defer c.mu.Unlock()
+		return c.Buffer.Read(b)
 	}
+	c.mu.Unlock()
 	return c.Conn.Read(b)
 }

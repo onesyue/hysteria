@@ -1,6 +1,7 @@
 package outbounds
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -70,6 +71,12 @@ type PluggableOutboundAdapter struct {
 	PluggableOutbound
 }
 
+var (
+	errMissingOutbound = errors.New("outbound is not configured")
+	errMissingDialer   = errors.New("outbound dialer is not configured")
+	errMissingAddress  = errors.New("missing outbound address")
+)
+
 func parsePortUint16(port string) (uint16, error) {
 	portUint, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
@@ -78,7 +85,10 @@ func parsePortUint16(port string) (uint16, error) {
 	return uint16(portUint), nil
 }
 
-func (a *PluggableOutboundAdapter) TCP(info *server.RequestInfo, reqAddr string) (net.Conn, error) {
+func (a *PluggableOutboundAdapter) requestAddr(info *server.RequestInfo, reqAddr string) (*AddrEx, error) {
+	if a == nil || a.PluggableOutbound == nil {
+		return nil, errMissingOutbound
+	}
 	host, port, err := net.SplitHostPort(reqAddr)
 	if err != nil {
 		return nil, err
@@ -87,47 +97,38 @@ func (a *PluggableOutboundAdapter) TCP(info *server.RequestInfo, reqAddr string)
 	if err != nil {
 		return nil, err
 	}
-	return a.PluggableOutbound.TCP(&AddrEx{
-		Host: host,
-		Port: portUint,
-		Info: info,
-	})
+	return &AddrEx{Host: host, Port: portUint, Info: info}, nil
+}
+
+func (a *PluggableOutboundAdapter) TCP(info *server.RequestInfo, reqAddr string) (net.Conn, error) {
+	addr, err := a.requestAddr(info, reqAddr)
+	if err != nil {
+		return nil, err
+	}
+	return a.PluggableOutbound.TCP(addr)
 }
 
 func (a *PluggableOutboundAdapter) UDP(info *server.RequestInfo, reqAddr string) (server.UDPConn, error) {
-	host, port, err := net.SplitHostPort(reqAddr)
+	addr, err := a.requestAddr(info, reqAddr)
 	if err != nil {
 		return nil, err
 	}
-	portUint, err := parsePortUint16(port)
+	conn, err := a.PluggableOutbound.UDP(addr)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := a.PluggableOutbound.UDP(&AddrEx{
-		Host: host,
-		Port: portUint,
-		Info: info,
-	})
-	if err != nil {
-		return nil, err
+	if conn == nil {
+		return nil, errors.New("outbound returned no UDP connection")
 	}
 	return &udpConnAdapter{UDPConn: conn}, nil
 }
 
 func (a *PluggableOutboundAdapter) CheckUDP(info *server.RequestInfo, reqAddr string) error {
-	host, port, err := net.SplitHostPort(reqAddr)
+	addr, err := a.requestAddr(info, reqAddr)
 	if err != nil {
 		return err
 	}
-	portUint, err := parsePortUint16(port)
-	if err != nil {
-		return err
-	}
-	return a.PluggableOutbound.CheckUDP(&AddrEx{
-		Host: host,
-		Port: portUint,
-		Info: info,
-	})
+	return a.PluggableOutbound.CheckUDP(addr)
 }
 
 type udpConnAdapter struct {

@@ -80,7 +80,7 @@ func addDefaultPortTLS(addr string) string {
 }
 
 func timeoutOrDefault(timeout time.Duration) time.Duration {
-	if timeout == 0 {
+	if timeout <= 0 {
 		return resolverDefaultTimeout
 	}
 	return timeout
@@ -195,10 +195,16 @@ func (r *standardResolver) lookup6WithCNAMEDepth(host string, depth int, seen ma
 	}
 }
 
-func (r *standardResolver) resolve(reqAddr *AddrEx) {
+func (r *standardResolver) resolve(reqAddr *AddrEx) error {
+	if r == nil || r.Next == nil || r.Client == nil {
+		return errMissingOutbound
+	}
+	if reqAddr == nil {
+		return errMissingAddress
+	}
 	if tryParseIP(reqAddr) {
 		// The host is already an IP address, we don't need to resolve it.
-		return
+		return nil
 	}
 	type lookupResult struct {
 		ip  net.IP
@@ -237,19 +243,26 @@ func (r *standardResolver) resolve(reqAddr *AddrEx) {
 	} else if result6.err != nil {
 		reqAddr.ResolveInfo.Err = result6.err
 	}
+	return nil
 }
 
 func (r *standardResolver) TCP(reqAddr *AddrEx) (net.Conn, error) {
-	r.resolve(reqAddr)
+	if err := r.resolve(reqAddr); err != nil {
+		return nil, err
+	}
 	return r.Next.TCP(reqAddr)
 }
 
 func (r *standardResolver) UDP(reqAddr *AddrEx) (UDPConn, error) {
-	r.resolve(reqAddr)
+	if err := r.resolve(reqAddr); err != nil {
+		return nil, err
+	}
 	return r.Next.UDP(reqAddr)
 }
 
 func (r *standardResolver) CheckUDP(reqAddr *AddrEx) error {
-	r.resolve(reqAddr)
+	if err := r.resolve(reqAddr); err != nil {
+		return err
+	}
 	return r.Next.CheckUDP(reqAddr)
 }

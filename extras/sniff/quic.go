@@ -89,20 +89,22 @@ func (c *quicCrypto) feed(b []byte) bool {
 	return found
 }
 
-// stream returns the contiguous start of the CRYPTO stream.
-func (c *quicCrypto) stream() []byte {
+// stream returns the contiguous prefix and whether retransmitted bytes agree.
+func (c *quicCrypto) stream() ([]byte, bool) {
 	slices.SortFunc(c.frames, func(a, b quicCryptoFrame) int { return cmp.Compare(a.offset, b.offset) })
 	var stream []byte
 	for _, f := range c.frames {
-		n := uint64(len(stream))
-		if f.offset > n {
+		if f.offset > uint64(len(stream)) {
 			break
 		}
-		if f.offset+uint64(len(f.data)) > n {
-			stream = append(stream, f.data[n-f.offset:]...)
+		prev := stream[f.offset:]
+		overlap := min(len(prev), len(f.data))
+		if !bytes.Equal(prev[:overlap], f.data[:overlap]) {
+			return nil, false
 		}
+		stream = append(stream, f.data[overlap:]...)
 	}
-	return stream
+	return stream, true
 }
 
 // decryptInitial removes the protection of a client Initial packet (RFC 9001, Section 5),

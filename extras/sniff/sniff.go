@@ -111,7 +111,12 @@ func (h *Sniffer) UDP(packets [][]byte, reqAddr *string) (bool, error) {
 			return true, nil
 		}
 	}
-	hello, more := clientHello(c.stream())
+	stream, ok := c.stream()
+	if !ok {
+		counts.quicMisses.Add(1)
+		return true, nil
+	}
+	hello, more := clientHello(stream)
 	if more {
 		if len(packets) < sniffMaxUDPPackets {
 			return false, nil
@@ -143,6 +148,9 @@ func isHTTP(r *bufio.Reader) bool {
 
 // rewrite replaces the host of reqAddr with a sniffed domain, keeping the port.
 func rewrite(reqAddr *string, host string) bool {
+	if reqAddr == nil {
+		return false
+	}
 	if h, port, err := net.SplitHostPort(host); err == nil {
 		// Only HTTP authorities can include a port.
 		if _, err := strconv.ParseUint(port, 10, 16); err != nil || strings.HasPrefix(host, "[") {
@@ -159,12 +167,18 @@ func rewrite(reqAddr *string, host string) bool {
 }
 
 func isDomain(s string) bool {
+	s = strings.TrimSuffix(s, ".")
 	if s == "" || len(s) > 253 || net.ParseIP(s) != nil {
 		return false
 	}
-	for _, c := range []byte(s) {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '_') {
+	for label := range strings.SplitSeq(s, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
+		}
+		for _, c := range []byte(label) {
+			if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
 		}
 	}
 	return true
