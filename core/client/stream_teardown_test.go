@@ -194,7 +194,7 @@ func TestFastOpenRetryAndRejection(t *testing.T) {
 	unblock()
 	for range 2 {
 		_, err = conn.Read(make([]byte, 1))
-		require.Equal(t, coreErrs.DialError{Message: "refused"}, err)
+		require.Equal(t, coreErrs.DialError{Message: "Failed to connect"}, err)
 	}
 }
 
