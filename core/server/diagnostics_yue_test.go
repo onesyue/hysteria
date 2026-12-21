@@ -21,6 +21,34 @@ func TestDiagnosticsSnapshotOnlyContainsCounts(t *testing.T) {
 	}
 }
 
+func TestDiagnosticsConcurrentRejections(t *testing.T) {
+	var d Diagnostics
+	var wg sync.WaitGroup
+	const attempts = 1000
+	wg.Go(func() {
+		for range attempts {
+			d.authenticatorRejections.Add(1)
+		}
+	})
+	wg.Go(func() {
+		for range attempts {
+			d.connectionTrackerRejections.Add(1)
+		}
+	})
+	for range attempts {
+		s := d.SnapshotWithReasons()
+		require.Equal(t, s.AuthenticatorRejections+s.ConnectionTrackerRejections, s.AuthRejections)
+	}
+	wg.Wait()
+	want := DiagnosticsSnapshotWithReasons{
+		DiagnosticsSnapshot:         DiagnosticsSnapshot{AuthRejections: 2 * attempts},
+		AuthenticatorRejections:     attempts,
+		ConnectionTrackerRejections: attempts,
+	}
+	require.Equal(t, want, d.SnapshotWithReasons())
+	require.Equal(t, want.DiagnosticsSnapshot, d.Snapshot())
+}
+
 func TestDiagnosticsUDPAdmissionAllocations(t *testing.T) {
 	for _, d := range []*Diagnostics{nil, {}} {
 		sm := newUDPSessionManager(&idleTestIO{}, &idleTestEvents{}, time.Minute, 1)

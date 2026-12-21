@@ -258,6 +258,9 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 	e.connLock.Unlock()
 
 	conn, err := e.DialFunc(addr)
+	if err == nil && (conn == nil || typedNil(conn)) {
+		err = errors.New("outbound returned no UDP connection")
+	}
 	if err != nil {
 		// Only a successful dial transfers ownership. A failed outbound
 		// may return a typed nil in the UDPConn interface.
@@ -307,6 +310,9 @@ func (e *udpSessionEntry) receiveLoop() {
 	var msg protocol.UDPMessage
 	for {
 		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
+		if err == nil && (udpN < 0 || udpN > len(udpBuf)) {
+			err = errors.New("invalid UDP read count")
+		}
 		if err != nil {
 			e.CloseWithErr(err)
 			return
@@ -352,8 +358,16 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation
+		if errTooLarge == nil || errTooLarge.MaxDatagramPayloadSize <= int64(msg.HeaderSize()) ||
+			errTooLarge.MaxDatagramPayloadSize >= int64(msg.Size()) {
+			return err
+		}
 		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
+		if len(fMsgs) == 0 {
+			// The payload cannot fit in the protocol's fragment count.
+			return err
+		}
 		for _, fMsg := range fMsgs {
 			err := io.SendMessage(buf, &fMsg)
 			if err != nil {

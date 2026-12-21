@@ -1,11 +1,78 @@
 package server
 
 import (
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/stretchr/testify/require"
+
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
 )
+
+func TestUDPFragmentPayloadBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		room, size, packets int
+	}{
+		{"header_only", 0, 1, 0},
+		{"last_valid_count", 1, 255, 255},
+		{"count_overflow", 1, 256, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := msgOfSize(tc.size)
+			conn := &fakeUDPConn{maxDatagram: msg.HeaderSize() + tc.room}
+			logger := &countingTrafficLogger{allow: true}
+			err := sendMessageAutoFrag(newAccountingIO(conn, logger), make([]byte, msg.Size()), msg)
+			if tc.packets == 0 {
+				var tooLarge *quic.DatagramTooLargeError
+				require.ErrorAs(t, err, &tooLarge)
+				require.Zero(t, logger.calls)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, uint64(tc.size), logger.tx)
+			}
+			require.Len(t, conn.sent, tc.packets)
+		})
+	}
+}
+
+type invalidReadConn struct {
+	*idleTestConn
+	n int
+}
+
+func (c *invalidReadConn) ReadFrom([]byte) (int, string, error) {
+	return c.n, "target:53", nil
+}
+
+func TestUDPInvalidOutbound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		conn UDPConn
+	}{
+		{"nil", nil},
+		{"typed_nil", (*idleTestConn)(nil)},
+		{"negative", &invalidReadConn{newIdleTestConn(), -1}},
+		{"oversize", &invalidReadConn{newIdleTestConn(), protocol.MaxUDPSize + 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			var cause error
+			entry := newUDPSessionEntry(1, &idleTestIO{},
+				func(string) (UDPConn, error) { return tc.conn, nil },
+				func(err error, _ bool) { cause = err }, &wg)
+			err := entry.initConn("target:53", "target:53")
+			wg.Wait()
+			require.Error(t, cause)
+			require.True(t, entry.closed.Load())
+			if _, ok := tc.conn.(*invalidReadConn); !ok {
+				require.ErrorIs(t, err, cause)
+			}
+		})
+	}
+}
 
 func TestUDPInvalidFragmentsBeforeAdmission(t *testing.T) {
 	sm := newUDPSessionManager(&idleTestIO{}, &idleTestEvents{}, time.Minute, 1)

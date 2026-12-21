@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,9 @@ var copyBufPools = [copyBufLevels]sync.Pool{
 }
 
 func copyBufferLog(dst io.Writer, src io.Reader, log func(n uint64) bool) error {
+	if log == nil {
+		return errors.New("missing traffic logger")
+	}
 	return copyBufferCheck(dst, src, func(n uint64) error {
 		if !log(n) {
 			// Log returns false, which means that the client should be disconnected
@@ -42,6 +46,9 @@ func copyBufferLog(dst io.Writer, src io.Reader, log func(n uint64) bool) error 
 // copyBufferCheck is copyBufferLog with a three-way check: a non-nil error
 // from check ends the copy with that error before the chunk is written.
 func copyBufferCheck(dst io.Writer, src io.Reader, check func(n uint64) error) error {
+	if dst == nil || src == nil || check == nil {
+		return errors.New("missing copy endpoint or check")
+	}
 	level := 0
 	bufp := copyBufPools[level].Get().(*[]byte)
 	buf := *bufp
@@ -50,6 +57,9 @@ func copyBufferCheck(dst io.Writer, src io.Reader, check func(n uint64) error) e
 
 	for {
 		nr, er := src.Read(buf)
+		if nr < 0 || nr > len(buf) {
+			return errors.New("invalid read count")
+		}
 		if nr > 0 {
 			if err := check(uint64(nr)); err != nil {
 				return err
@@ -88,39 +98,21 @@ func copyBufferCheck(dst io.Writer, src io.Reader, check func(n uint64) error) e
 // copyTwoWayEx proxies with per-chunk traffic logging. stats may be nil, in
 // which case only LogTraffic runs per chunk (see StreamStatsOptOut).
 func copyTwoWayEx(ctx context.Context, id string, serverRw, remoteRw io.ReadWriter, l TrafficLogger, stats *StreamStats) error {
+	if serverRw == nil || remoteRw == nil {
+		return errors.New("missing copy endpoint")
+	}
+	if l == nil {
+		return copyTwoWay(serverRw, remoteRw)
+	}
 	if vl, ok := l.(TrafficVerdictLogger); ok {
 		return copyTwoWayVerdict(ctx, id, serverRw, remoteRw, vl, stats)
 	}
-	errChan := make(chan error, 2)
-	if stats == nil {
-		go func() {
-			errChan <- copyBufferLog(serverRw, remoteRw, func(n uint64) bool {
-				return l.LogTraffic(id, 0, n)
-			})
-		}()
-		go func() {
-			errChan <- copyBufferLog(remoteRw, serverRw, func(n uint64) bool {
-				return l.LogTraffic(id, n, 0)
-			})
-		}()
-		return <-errChan
-	}
-	go func() {
-		errChan <- copyBufferLog(serverRw, remoteRw, func(n uint64) bool {
-			stats.LastActiveTime.Store(time.Now())
-			stats.Rx.Add(n)
-			return l.LogTraffic(id, 0, n)
-		})
-	}()
-	go func() {
-		errChan <- copyBufferLog(remoteRw, serverRw, func(n uint64) bool {
-			stats.LastActiveTime.Store(time.Now())
-			stats.Tx.Add(n)
-			return l.LogTraffic(id, n, 0)
-		})
-	}()
-	// Block until one of the two goroutines returns
-	return <-errChan
+	return copyTwoWayChecked(serverRw, remoteRw, stats, func(tx, rx uint64) error {
+		if !l.LogTraffic(id, tx, rx) {
+			return errDisconnect
+		}
+		return nil
+	})
 }
 
 // streamVerdictError maps a TrafficVerdict to the copy loop's result.
@@ -145,29 +137,67 @@ func copyTwoWayVerdict(ctx context.Context, id string, serverRw, remoteRw io.Rea
 		// Cancel the other direction's limiter wait at that same boundary,
 		// including when only one peer closed and the QUIC connection survives.
 		var cancel context.CancelFunc
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
 		logTraffic = func(id string, tx, rx uint64) TrafficVerdict {
 			return contextual.LogStreamTrafficContext(ctx, id, tx, rx)
 		}
 	}
+	return copyTwoWayChecked(serverRw, remoteRw, stats, func(tx, rx uint64) error {
+		return streamVerdictError(logTraffic(id, tx, rx))
+	})
+}
+
+func copyTwoWayChecked(serverRw, remoteRw io.ReadWriter, stats *StreamStats, log func(tx, rx uint64) error) error {
+	var check func(tx, rx uint64) error
+	if stats == nil {
+		// Opting out of stats must not bill late reads either.
+		var stopped atomic.Bool
+		defer stopped.Store(true)
+		check = func(tx, rx uint64) error {
+			if stopped.Load() {
+				return io.ErrClosedPipe
+			}
+			return log(tx, rx)
+		}
+	} else {
+		// The caller closes the transports after the first result, so the
+		// other Read may return after UntraceStream. Freeze the counters
+		// before returning, without waiting on I/O or a blocking logger.
+		var mu sync.Mutex
+		defer func() {
+			mu.Lock()
+			stats = nil
+			mu.Unlock()
+		}()
+		check = func(tx, rx uint64) error {
+			mu.Lock()
+			if stats == nil {
+				mu.Unlock()
+				return io.ErrClosedPipe
+			}
+			stats.LastActiveTime.Store(time.Now())
+			if tx != 0 {
+				stats.Tx.Add(tx)
+			} else {
+				stats.Rx.Add(rx)
+			}
+			mu.Unlock()
+			return log(tx, rx)
+		}
+	}
 	errChan := make(chan error, 2)
 	go func() {
 		errChan <- copyBufferCheck(serverRw, remoteRw, func(n uint64) error {
-			if stats != nil {
-				stats.LastActiveTime.Store(time.Now())
-				stats.Rx.Add(n)
-			}
-			return streamVerdictError(logTraffic(id, 0, n))
+			return check(0, n)
 		})
 	}()
 	go func() {
 		errChan <- copyBufferCheck(remoteRw, serverRw, func(n uint64) error {
-			if stats != nil {
-				stats.LastActiveTime.Store(time.Now())
-				stats.Tx.Add(n)
-			}
-			return streamVerdictError(logTraffic(id, n, 0))
+			return check(n, 0)
 		})
 	}()
 	// Block until one of the two goroutines returns
