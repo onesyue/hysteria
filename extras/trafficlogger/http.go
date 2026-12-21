@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -40,7 +42,7 @@ func NewTrafficStatsServer(secret string) TrafficStatsServer {
 		KickMap:   make(map[string]struct{}),
 		OnlineMap: make(map[string]int),
 		StreamMap: make(map[server.HyStream]*tracedStream),
-		Secret:    secret,
+		secret:    secret,
 	}
 }
 
@@ -50,8 +52,12 @@ type trafficStatsServerImpl struct {
 	OnlineMap map[string]int
 	StreamMap map[server.HyStream]*tracedStream
 	KickMap   map[string]struct{}
-	Secret    string
+	secret    string
 }
+
+// Formatting a handler must neither reveal credentials nor traverse live maps.
+func (*trafficStatsServerImpl) String() string     { return "TrafficStatsServer" }
+func (s *trafficStatsServerImpl) GoString() string { return s.String() }
 
 type trafficStatsEntry struct {
 	Tx uint64 `json:"tx"`
@@ -159,33 +165,63 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if s.Secret != "" && r.Header.Get("Authorization") != s.Secret {
+	auth := r.Header.Values("Authorization")
+	if s.secret != "" && (len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte(s.secret)) != 1) {
 		counts.unauthorized.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if r.Method == http.MethodGet && r.URL.Path == "/" {
+	var method string
+	switch r.URL.Path {
+	case "/", "/traffic", "/online", "/dump/streams":
+		method = http.MethodGet
+	case "/kick":
+		method = http.MethodPost
+	default:
+		counts.notFound.Add(1)
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != method {
+		counts.methodNotAllowed.Add(1)
+		w.Header().Set("Allow", method)
+		http.Error(w, "请求方法不支持", http.StatusMethodNotAllowed)
+		return
+	}
+	clearStats, ok := parseStatsQuery(r.URL)
+	if !ok {
+		counts.invalidQueries.Add(1)
+		http.Error(w, "查询参数无效", http.StatusBadRequest)
+		return
+	}
+	switch r.URL.Path {
+	case "/":
 		writeResponse(w, []byte(indexHTML))
-		return
-	}
-	if r.Method == http.MethodGet && r.URL.Path == "/traffic" {
-		s.getTraffic(w, r)
-		return
-	}
-	if r.Method == http.MethodPost && r.URL.Path == "/kick" {
+	case "/traffic":
+		s.getTraffic(w, r, clearStats)
+	case "/kick":
 		s.kick(w, r)
-		return
-	}
-	if r.Method == http.MethodGet && r.URL.Path == "/online" {
+	case "/online":
 		s.getOnline(w, r)
-		return
-	}
-	if r.Method == http.MethodGet && r.URL.Path == "/dump/streams" {
+	case "/dump/streams":
 		s.getDumpStreams(w, r)
-		return
 	}
-	counts.notFound.Add(1)
-	http.NotFound(w, r)
+}
+
+// Only /traffic accepts a query. Never act on a partially decoded clear.
+func parseStatsQuery(u *url.URL) (clearStats, valid bool) {
+	if u.RawQuery == "" {
+		return false, !u.ForceQuery
+	}
+	if u.Path != "/traffic" || strings.Contains(u.RawQuery, "&") {
+		return false, false
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["clear"]) != 1 {
+		return false, false
+	}
+	clearStats, err = strconv.ParseBool(q.Get("clear"))
+	return clearStats, err == nil
 }
 
 // snapshotTraffic gives the caller exclusive ownership of the returned counters.
@@ -206,9 +242,8 @@ func (s *trafficStatsServerImpl) snapshotTraffic(ctx context.Context, clear bool
 	return stats, nil
 }
 
-func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
-	clear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
-	stats, err := s.snapshotTraffic(r.Context(), clear)
+func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request, clearStats bool) {
+	stats, err := s.snapshotTraffic(r.Context(), clearStats)
 	if err != nil {
 		recordError(err, &counts.canceled)
 		w.WriteHeader(http.StatusRequestTimeout)
@@ -217,7 +252,7 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 	// Marshal sorts the user IDs outside the stats lock.
 	jb, err := json.Marshal(stats)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "服务器内部错误", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -230,7 +265,7 @@ func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Reques
 	s.Mutex.RUnlock()
 	jb, err := json.Marshal(online)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "服务器内部错误", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -418,6 +453,9 @@ func decodeKick(body io.Reader) ([]string, error) {
 	if err := dec.Decode(&ids); err != nil {
 		return nil, err
 	}
+	if ids == nil || slices.Contains(ids, "") {
+		return nil, errors.New("用户列表无效")
+	}
 	// Reject a second value at its first byte, without buffering it.
 	tail := bufio.NewReader(io.MultiReader(dec.Buffered(), b))
 	for {
@@ -445,7 +483,7 @@ func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
 	ids, err := decodeKick(r.Body)
 	if err != nil {
 		recordError(err, &counts.invalidBodies)
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "踢出请求无效", http.StatusBadRequest)
 		return
 	}
 	s.Mutex.Lock()
