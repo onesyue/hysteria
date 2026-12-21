@@ -2,25 +2,71 @@ package obfs
 
 import (
 	"bytes"
-	"crypto/rand"
+	"fmt"
+	"math/rand"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"golang.org/x/crypto/blake2b"
 )
 
+func TestObfsKeyBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		want error
+	}{
+		{"nil", nil, ErrPSKTooShort},
+		{"empty", []byte{}, ErrPSKTooShort},
+		{"short", make([]byte, 3), ErrPSKTooShort},
+		{"minimum", make([]byte, 4), nil},
+		{"maximum", make([]byte, 1024), nil},
+		{"too long", make([]byte, 1025), ErrPSKTooLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := WrapPacketConnSalamander(fakePlainConn{}, tc.key)
+			if s != nil {
+				defer closeTestPacketConn(t, s)
+			}
+			if err != tc.want || (s == nil) != (tc.want != nil) {
+				t.Errorf("Salamander returned conn=%t, err=%v, want %v", s != nil, err, tc.want)
+			}
+			g, err := WrapPacketConnGecko(fakePlainConn{}, GeckoOptions{Password: tc.key})
+			if g != nil {
+				defer closeTestPacketConn(t, g)
+			}
+			if err != tc.want || (g == nil) != (tc.want != nil) {
+				t.Errorf("Gecko returned conn=%t, err=%v, want %v", g != nil, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestSalamanderObfuscator(t *testing.T) {
-	o, _ := newSalamanderObfuscator([]byte("average_password"))
-	in := make([]byte, 1200)
-	oOut := make([]byte, 2048)
-	dOut := make([]byte, 2048)
-	for i := 0; i < 1000; i++ {
-		_, _ = rand.Read(in)
-		n := o.Obfuscate(in, oOut)
-		assert.Equal(t, len(in)+smSaltLen, n)
-		n = o.Deobfuscate(oOut[:n], dOut)
-		assert.Equal(t, len(in), n)
-		assert.Equal(t, in, dOut[:n])
+	key := bytes.Repeat([]byte{0xab}, smPSKMaxLen)
+	sender, err := newSalamanderObfuscator(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.RandSrc = rand.New(rand.NewSource(1))
+	receiver, err := newSalamanderObfuscator(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{1, 31, 32, 33, 1200, udpBufferSize - smSaltLen} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			plain := make([]byte, size)
+			for i := range plain {
+				plain[i] = byte(i + 1)
+			}
+			wire := make([]byte, size+smSaltLen)
+			out := make([]byte, size)
+			if n := sender.Obfuscate(plain, wire); n != len(wire) {
+				t.Fatalf("encoded %d bytes, want %d", n, len(wire))
+			}
+			if n := receiver.Deobfuscate(wire, out); n != size || !bytes.Equal(out, plain) {
+				t.Fatalf("bad round trip, decoded %d bytes", n)
+			}
+		})
 	}
 }
 
@@ -55,7 +101,7 @@ func TestSalamanderPSKOwnership(t *testing.T) {
 }
 
 func FuzzSalamanderBuffers(f *testing.F) {
-	for _, size := range []int{0, 1, 31, 32, 33, 1200, udpBufferSize - smSaltLen} {
+	for _, size := range []int{0, 1, 31, 32, 33, 1200, udpBufferSize - smSaltLen, udpBufferSize - smSaltLen + 1} {
 		f.Add(bytes.Repeat([]byte{0x5a}, size))
 	}
 	o, err := newSalamanderObfuscator([]byte{1, 2, 3, 4})
@@ -63,13 +109,22 @@ func FuzzSalamanderBuffers(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Fuzz(func(t *testing.T, plain []byte) {
-		if len(plain) > udpBufferSize-smSaltLen {
+		if len(plain) > udpBufferSize {
 			return
 		}
 		original := bytes.Clone(plain)
 		size := len(plain) + smSaltLen
 		wire := bytes.Repeat([]byte{0xaa}, size+1)
 		before := bytes.Clone(wire)
+		if len(plain) == 0 || size > udpBufferSize {
+			if n := o.Obfuscate(plain, wire); n != 0 || !bytes.Equal(wire, before) {
+				t.Fatal("invalid payload encoded or output modified")
+			}
+			if n := o.Deobfuscate(wire[:size], original); n != 0 || !bytes.Equal(plain, original) {
+				t.Fatal("invalid wire packet decoded or output modified")
+			}
+			return
+		}
 		if n := o.Obfuscate(plain, wire[:size-1]); n != 0 || !bytes.Equal(wire, before) {
 			t.Fatal("short encode buffer modified")
 		}
@@ -79,10 +134,8 @@ func FuzzSalamanderBuffers(f *testing.F) {
 		before = bytes.Clone(wire)
 		out := bytes.Repeat([]byte{0xbb}, len(plain)+1)
 		untouched := bytes.Clone(out)
-		if len(plain) > 0 {
-			if n := o.Deobfuscate(wire[:size], out[:len(plain)-1]); n != 0 || !bytes.Equal(out, untouched) {
-				t.Fatal("short decode buffer modified")
-			}
+		if n := o.Deobfuscate(wire[:size], out[:len(plain)-1]); n != 0 || !bytes.Equal(out, untouched) {
+			t.Fatal("short decode buffer modified")
 		}
 		if n := o.Deobfuscate(wire[:size], out[:len(plain)]); n != len(plain) || !bytes.Equal(out[:n], original) ||
 			out[n] != 0xbb || !bytes.Equal(wire, before) {
@@ -99,7 +152,7 @@ func TestSalamanderWireCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, size := range []int{0, 1, 7, 8, 31, 32, 33, 63, 64, 65, 1192, 1200, udpBufferSize - smSaltLen} {
+	for _, size := range []int{1, 7, 8, 31, 32, 33, 63, 64, 65, 1192, 1200, udpBufferSize - smSaltLen} {
 		plain := make([]byte, size)
 		for i := range plain {
 			plain[i] = byte(i)

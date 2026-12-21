@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"sync"
@@ -228,6 +229,105 @@ func TestGeckoWriteFragmentedNeverPanics(t *testing.T) {
 		if _, err := g.WriteTo(payload, bAddr); err != nil {
 			t.Fatalf("size=%d: WriteTo: %v", size, err)
 		}
+	}
+}
+
+func TestGeckoFragmentCapacity(t *testing.T) {
+	for _, wireSize := range []int{geckoOverhead + 1, geckoOverhead + 3, udpBufferSize} {
+		t.Run(fmt.Sprint(wireSize), func(t *testing.T) {
+			src, dst := makeAddrs()
+			var frames [][]byte
+			wire := salamanderTestConn{
+				write: func(p []byte, addr net.Addr) (int, error) {
+					if len(p) != wireSize || addr != dst {
+						t.Fatalf("unexpected datagram size %d or address %v", len(p), addr)
+					}
+					frames = append(frames, bytes.Clone(p))
+					return len(p), nil
+				},
+				read: func(p []byte) (int, net.Addr, error) {
+					if len(frames) == 0 {
+						return 0, nil, io.EOF
+					}
+					n := copy(p, frames[0])
+					frames = frames[1:]
+					return n, src, nil
+				},
+			}
+			opts := GeckoOptions{Password: make([]byte, smPSKMaxLen), MinPacketSize: wireSize, MaxPacketSize: wireSize}
+			sender, err := WrapPacketConnGecko(wire, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTestPacketConn(t, sender)
+			receiver, err := WrapPacketConnGecko(wire, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTestPacketConn(t, receiver)
+
+			limit := (wireSize - geckoOverhead) * geckoMaxFragmentChunks
+			if n, err := sender.WriteTo(quicLong(limit+1), dst); n != 0 || err != io.ErrShortBuffer || len(frames) != 0 {
+				t.Fatalf("oversize write = (%d, %v), emitted %d frames", n, err, len(frames))
+			}
+			for _, size := range []int{limit - 1, limit} {
+				want := quicLong(size)
+				if n, err := sender.WriteTo(want, dst); err != nil || n != size {
+					t.Fatalf("write size %d = (%d, %v)", size, n, err)
+				}
+				got := make([]byte, size)
+				n, addr, err := receiver.ReadFrom(got)
+				if err != nil || n != size || addr != src || !bytes.Equal(got, want) || len(frames) != 0 {
+					t.Fatalf("read size %d = (%d, %v, %v), %d frames left", size, n, addr, err, len(frames))
+				}
+			}
+		})
+	}
+}
+
+func TestGeckoReadBoundaries(t *testing.T) {
+	src, _ := makeAddrs()
+	frames := [][]byte{
+		{0x81, 0, 2, 0, 0, 0xc0},    // reserved bit
+		{0x80, 1, 0x12, 0, 1, 0xff}, // padding-only final chunk
+		{0x80, 2, 2, 0, 0},          // empty leading chunk for a non-tiny message
+		{0x80, 2, 0x12, 0, 0, 0xc0, 1},
+		{0x80, 3, 3, 0, 0}, // mixed empty and nonempty leading chunks
+		{0x80, 3, 0x13, 0, 0, 0xc0},
+		{0x80, 3, 0x23, 0, 0, 1},
+		{0x40, 1, 2},                // short header too large for caller
+		{0x80, 4, 2, 0, 0, 0xc0, 1}, // reassembled packet too large for caller
+		{0x80, 4, 0x12, 0, 0, 2},
+		{0x40, 7},                   // exact fit
+		{0x80, 4, 0x23, 0, 0, 0xc0}, // legacy tiny message, out of order, reused ID
+		{0x80, 4, 0x13, 0, 0},
+		{0x80, 4, 3, 0, 0},
+	}
+	inner := salamanderTestConn{read: func(p []byte) (int, net.Addr, error) {
+		if len(frames) == 0 {
+			return 0, nil, io.EOF
+		}
+		n := copy(p, frames[0])
+		frames = frames[1:]
+		return n, src, nil
+	}}
+	g := newGeckoPacketConn(inner, geckoDefaultMinPacket, geckoDefaultMaxPacket)
+	defer closeTestPacketConn(t, g)
+	count := len(frames)
+	if n, addr, err := g.ReadFrom(nil); n != 0 || addr != nil || err != io.ErrShortBuffer || len(frames) != count {
+		t.Fatalf("empty read = (%d, %v, %v), consumed %d frames", n, addr, err, count-len(frames))
+	}
+	for _, want := range [][]byte{{0x40, 7}, {0xc0}} {
+		buf := []byte{0xab, 0xab, 0xab}
+		n, addr, err := g.ReadFrom(buf[:2])
+		if err != nil || n != len(want) || addr != src || !bytes.Equal(buf[:n], want) || buf[n] != 0xab {
+			t.Fatalf("read = (%d, %v, %v), got %x, want %x with intact guard", n, addr, err, buf, want)
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.reassembly) != 0 || len(g.perSource) != 0 {
+		t.Fatal("malformed frames left pending reassembly state")
 	}
 }
 
@@ -509,10 +609,12 @@ func TestGeckoRequiresPassword(t *testing.T) {
 }
 
 func TestGeckoRejectsInvalidPacketSize(t *testing.T) {
+	key := make([]byte, smPSKMinLen)
 	cases := []GeckoOptions{
-		{Password: []byte("x"), MinPacketSize: 1000, MaxPacketSize: 500}, // min > max
-		{Password: []byte("x"), MinPacketSize: -1},                       // min <= 0
-		{Password: []byte("x"), MaxPacketSize: geckoBufferSize + 1},      // max too large
+		{Password: key, MinPacketSize: 1000, MaxPacketSize: 500},
+		{Password: key, MinPacketSize: -1},
+		{Password: key, MaxPacketSize: geckoBufferSize + 1},
+		{Password: key, MinPacketSize: 1, MaxPacketSize: geckoOverhead},
 	}
 	for i, opt := range cases {
 		if _, err := WrapPacketConnGecko(nil, opt); err == nil {
