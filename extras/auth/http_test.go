@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,9 +24,12 @@ func TestHTTPAuthenticator(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if req.Tx == 12345 {
+		switch req.Tx {
+		case 12345:
 			_, _ = io.WriteString(w, `{"ok":true,"id":"accepted"}`)
-		} else {
+		case math.MaxUint64:
+			_, _ = io.WriteString(w, `{"ok":true,"id":"maximum"}`)
+		default:
 			_, _ = io.WriteString(w, `{"ok":false,"id":""}`)
 		}
 	}))
@@ -41,7 +45,12 @@ func TestHTTPAuthenticator(t *testing.T) {
 	ok, id = a.Authenticate(addr, "sample", 12345)
 	require.True(t, ok)
 	require.True(t, id == "accepted")
-	before.Accepted++
+	// The server passes the peer's unsigned rate to the authenticator
+	// before limiting it to the local Brutal send rate.
+	ok, id = a.Authenticate(addr, "sample", math.MaxUint64)
+	require.True(t, ok)
+	require.Equal(t, "maximum", id)
+	before.Accepted += 2
 	before.Rejected++
 	require.Equal(t, before, Snapshot())
 }

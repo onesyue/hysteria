@@ -85,3 +85,92 @@ func TestBrutalWindowBounds(t *testing.T) {
 		t.Fatal("compensated rate or window overflowed")
 	}
 }
+
+func TestBrutalLossWindow(t *testing.T) {
+	b := NewBrutalSender(1000, false)
+	const second = monotime.Time(time.Second)
+	lost := make([]congestion.LostPacketInfo, minSampleCount)
+	acked := make([]congestion.AckedPacketInfo, minSampleCount)
+	b.OnCongestionEventEx(0, 10*second, nil, lost)
+	b.OnCongestionEventEx(0, 5*second, acked, nil)
+	if b.ackRate != minAckRate {
+		t.Fatalf("expired event replaced the newest slot: %v", b.ackRate)
+	}
+	b.OnCongestionEventEx(0, 15*second, acked, nil)
+	b.OnCongestionEventEx(0, 11*second, nil, lost)
+	if b.ackRate != minAckRate {
+		t.Fatalf("late sample in the current window was lost: %v", b.ackRate)
+	}
+	b.OnCongestionEventEx(0, 16*second, nil, nil)
+	if b.ackRate != 1 {
+		t.Fatalf("loss survived beyond the five sampling slots: %v", b.ackRate)
+	}
+}
+
+func TestBrutalLossAcrossTimeZero(t *testing.T) {
+	b := NewBrutalSender(1000, false)
+	b.OnCongestionEventEx(0, -1, nil, make([]congestion.LostPacketInfo, minSampleCount))
+	b.OnCongestionEventEx(0, 4*monotime.Time(time.Second), nil, nil)
+	if b.ackRate != 1 {
+		t.Fatalf("sample immediately before second zero did not expire: %v", b.ackRate)
+	}
+}
+
+func TestBrutalCounterOverflow(t *testing.T) {
+	b := NewBrutalSender(1000, false)
+	b.pktInfoSlots[0] = pktInfo{LossCount: math.MaxUint64}
+	b.OnCongestionEventEx(0, 0, nil, make([]congestion.LostPacketInfo, 1))
+	if b.ackRate != minAckRate {
+		t.Fatalf("loss counter wrapped: %v", b.ackRate)
+	}
+	b.pktInfoSlots[1] = pktInfo{Timestamp: 1, AckCount: math.MaxUint64}
+	b.OnCongestionEventEx(0, monotime.Time(time.Second), nil, nil)
+	if b.ackRate != minAckRate {
+		t.Fatalf("combined sample count wrapped: %v", b.ackRate)
+	}
+}
+
+func TestBrutalExtremeRTT(t *testing.T) {
+	b := NewBrutalSender(math.MaxUint64, false)
+	b.SetMaxDatagramSize(math.MaxUint16)
+	b.OnCongestionEventEx(0, 0, nil, make([]congestion.LostPacketInfo, minSampleCount))
+	for _, tc := range []struct {
+		rtt  time.Duration
+		want congestion.ByteCount
+	}{
+		{math.MinInt64, math.MaxUint16},
+		{0, math.MaxUint16},
+		{time.Nanosecond, math.MaxInt64 / 500_000_000},
+		{250 * time.Millisecond, math.MaxInt64 / 2},
+		{time.Duration(math.MaxInt64), math.MaxInt64},
+	} {
+		b.SetRTTStatsProvider(fixedRTT{rtt: tc.rtt})
+		if got := b.GetCongestionWindow(); got != tc.want {
+			t.Errorf("RTT %v: window = %d, want %d", tc.rtt, got, tc.want)
+		}
+	}
+}
+
+func TestBrutalPacingUnderTotalLoss(t *testing.T) {
+	for _, tc := range []struct {
+		disabled bool
+		delay    time.Duration
+		window   congestion.ByteCount
+	}{
+		{false, 800 * time.Millisecond, 3000},
+		{true, time.Second, 2400},
+	} {
+		b := NewBrutalSender(1200, tc.disabled)
+		b.SetMaxDatagramSize(1200)
+		b.SetRTTStatsProvider(fixedRTT{rtt: time.Second})
+		b.OnCongestionEventEx(0, 0, nil, make([]congestion.LostPacketInfo, minSampleCount))
+		b.OnPacketSent(0, 0, 1, 12000, true)
+		due := b.TimeUntilSend(0)
+		if due != monotime.Time(tc.delay) || b.HasPacingBudget(due-1) || !b.HasPacingBudget(due) {
+			t.Errorf("disabled=%v: incorrect pacing boundary at %v", tc.disabled, due)
+		}
+		if got := b.GetCongestionWindow(); got != tc.window {
+			t.Errorf("disabled=%v: window = %d, want %d", tc.disabled, got, tc.window)
+		}
+	}
+}

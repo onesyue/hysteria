@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -308,6 +309,18 @@ func TestParseAddrPorts(t *testing.T) {
 
 	_, err = parseAddrPorts([]string{"not-an-address"})
 	assert.Error(t, err)
+}
+
+func TestClientBrutalBandwidth(t *testing.T) {
+	cfg := clientConfig{Bandwidth: clientConfigBandwidth{Up: "8 bps", Down: "1 gbps", DisableLossCompensation: true}}
+	var out client.Config
+	assert.NoError(t, cfg.fillBandwidthConfig(&out))
+	assert.Equal(t, uint64(1), out.BandwidthConfig.MaxTx)
+	assert.Equal(t, uint64(125_000_000), out.BandwidthConfig.MaxRx)
+	assert.True(t, out.BandwidthConfig.DisableLossCompensation)
+
+	cfg.Bandwidth.Up = "18446744073709551615k"
+	assert.ErrorIs(t, cfg.fillBandwidthConfig(&out), strconv.ErrRange)
 }
 
 func TestClientFillCongestionConfig(t *testing.T) {
