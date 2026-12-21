@@ -35,7 +35,7 @@ func TestPacerRefill(t *testing.T) {
 	p := NewPacer(func() congestion.ByteCount { return rate })
 	p.SetMaxDatagramSize(1)
 	const start = monotime.Time(time.Second)
-	p.SentPacket(start, 10)
+	p.SentPacket(start, maxBurstPackets)
 	p.SentPacket(start-1, 1)
 	due := p.TimeUntilSend()
 	if due != start+333333334 || p.Budget(start-1) != 0 || p.Budget(due-1) != 0 || p.Budget(due) != 1 {

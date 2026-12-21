@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/apernet/hysteria/core/v2/errors"
 
@@ -26,6 +27,24 @@ const (
 	maxVarInt2 = 16383
 	maxVarInt4 = 1073741823
 	maxVarInt8 = 4611686018427387903
+
+	tcpFrameBufSize     = 1536
+	coalescedReqBufSize = 4096
+)
+
+var (
+	tcpFrameBufPool = sync.Pool{
+		New: func() any {
+			var b [tcpFrameBufSize]byte
+			return &b
+		},
+	}
+	coalescedReqBufPool = sync.Pool{
+		New: func() any {
+			var b [coalescedReqBufSize]byte
+			return &b
+		},
+	}
 )
 
 // TCPRequest format:
@@ -65,21 +84,73 @@ func ReadTCPRequest(r io.Reader) (string, error) {
 	return string(addrBuf), nil
 }
 
-func WriteTCPRequest(w io.Writer, addr string) error {
-	padding := tcpRequestPadding.String()
-	paddingLen := len(padding)
-	addrLen := len(addr)
-	sz := int(quicvarint.Len(FrameTypeTCPRequest)) +
+func tcpRequestSize(addrLen, paddingLen int) int {
+	return int(quicvarint.Len(FrameTypeTCPRequest)) +
 		int(quicvarint.Len(uint64(addrLen))) + addrLen +
 		int(quicvarint.Len(uint64(paddingLen))) + paddingLen
+}
+
+func putTCPRequest(dst []byte, addr string, paddingLen int) int {
+	i := varintPut(dst, FrameTypeTCPRequest)
+	i += varintPut(dst[i:], uint64(len(addr)))
+	i += copy(dst[i:], addr)
+	i += varintPut(dst[i:], uint64(paddingLen))
+	fillRandomPadding(dst[i : i+paddingLen])
+	return i + paddingLen
+}
+
+func WriteTCPRequest(w io.Writer, addr string) error {
+	paddingLen := tcpRequestPadding.randLen()
+	sz := tcpRequestSize(len(addr), paddingLen)
+	if sz <= tcpFrameBufSize {
+		bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+		n := putTCPRequest(bufp[:sz], addr, paddingLen)
+		_, err := w.Write(bufp[:n])
+		tcpFrameBufPool.Put(bufp)
+		return err
+	}
 	buf := make([]byte, sz)
-	i := varintPut(buf, FrameTypeTCPRequest)
-	i += varintPut(buf[i:], uint64(addrLen))
-	i += copy(buf[i:], addr)
-	i += varintPut(buf[i:], uint64(paddingLen))
-	copy(buf[i:], padding)
-	_, err := w.Write(buf)
+	n := putTCPRequest(buf, addr, paddingLen)
+	_, err := w.Write(buf[:n])
 	return err
+}
+
+// WriteTCPRequestCoalesced encodes [TCPRequest(addr) || payload] and writes
+// both in a single w.Write call. It returns the number of payload bytes
+// written and any unwritten suffix of the TCPRequest frame if w.Write stopped
+// before completing the request header.
+func WriteTCPRequestCoalesced(w io.Writer, addr string, payload []byte) (payloadWritten int, unsentReq []byte, err error) {
+	paddingLen := tcpRequestPadding.randLen()
+	reqLen := tcpRequestSize(len(addr), paddingLen)
+	total := reqLen + len(payload)
+	if total <= coalescedReqBufSize {
+		bufp := coalescedReqBufPool.Get().(*[coalescedReqBufSize]byte)
+		putTCPRequest(bufp[:reqLen], addr, paddingLen)
+		copy(bufp[reqLen:total], payload)
+		nw, err := w.Write(bufp[:total])
+		if nw < 0 {
+			nw = 0
+		}
+		if nw < reqLen {
+			unsent := make([]byte, reqLen-nw)
+			copy(unsent, bufp[nw:reqLen])
+			coalescedReqBufPool.Put(bufp)
+			return 0, unsent, err
+		}
+		coalescedReqBufPool.Put(bufp)
+		return min(len(payload), nw-reqLen), nil, err
+	}
+	buf := make([]byte, total)
+	putTCPRequest(buf[:reqLen], addr, paddingLen)
+	copy(buf[reqLen:], payload)
+	nw, err := w.Write(buf)
+	if nw < 0 {
+		nw = 0
+	}
+	if nw < reqLen {
+		return 0, buf[nw:reqLen], err
+	}
+	return min(len(payload), nw-reqLen), nil, err
 }
 
 // TCPResponse format:
@@ -127,23 +198,35 @@ func ReadTCPResponse(r io.Reader) (bool, string, error) {
 	return status[0] == 0, string(msgBuf), nil
 }
 
+func putTCPResponse(dst []byte, ok bool, msg string, paddingLen int) int {
+	if ok {
+		dst[0] = 0
+	} else {
+		dst[0] = 1
+	}
+	i := 1
+	i += varintPut(dst[i:], uint64(len(msg)))
+	i += copy(dst[i:], msg)
+	i += varintPut(dst[i:], uint64(paddingLen))
+	fillRandomPadding(dst[i : i+paddingLen])
+	return i + paddingLen
+}
+
 func WriteTCPResponse(w io.Writer, ok bool, msg string) error {
-	padding := tcpResponsePadding.String()
-	paddingLen := len(padding)
+	paddingLen := tcpResponsePadding.randLen()
 	msgLen := len(msg)
 	sz := 1 + int(quicvarint.Len(uint64(msgLen))) + msgLen +
 		int(quicvarint.Len(uint64(paddingLen))) + paddingLen
-	buf := make([]byte, sz)
-	if ok {
-		buf[0] = 0
-	} else {
-		buf[0] = 1
+	if sz <= tcpFrameBufSize {
+		bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+		n := putTCPResponse(bufp[:sz], ok, msg, paddingLen)
+		_, err := w.Write(bufp[:n])
+		tcpFrameBufPool.Put(bufp)
+		return err
 	}
-	i := varintPut(buf[1:], uint64(msgLen))
-	i += copy(buf[1+i:], msg)
-	i += varintPut(buf[1+i:], uint64(paddingLen))
-	copy(buf[1+i:], padding)
-	_, err := w.Write(buf)
+	buf := make([]byte, sz)
+	n := putTCPResponse(buf, ok, msg, paddingLen)
+	_, err := w.Write(buf[:n])
 	return err
 }
 

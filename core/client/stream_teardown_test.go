@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/quicvarint"
 	"github.com/stretchr/testify/require"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
+	"github.com/apernet/hysteria/core/v2/internal/protocol"
 	"github.com/apernet/hysteria/core/v2/server"
 )
 
@@ -223,4 +225,129 @@ func TestStreamCloseInterruptsWrite(t *testing.T) {
 		t.Fatal("write remained blocked after stream close")
 	}
 	require.True(t, c.Stats().Connected)
+}
+
+type recordingTCPStream struct {
+	mu     sync.Mutex
+	writes [][]byte
+	read   bytes.Buffer
+	closed bool
+}
+
+func (s *recordingTCPStream) Read(p []byte) (int, error) {
+	return s.read.Read(p)
+}
+
+func (s *recordingTCPStream) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writes = append(s.writes, bytes.Clone(p))
+	return len(p), nil
+}
+
+func (s *recordingTCPStream) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	return nil
+}
+
+func (s *recordingTCPStream) CancelRead(quic.StreamErrorCode)  {}
+func (s *recordingTCPStream) CancelWrite(quic.StreamErrorCode) {}
+func (s *recordingTCPStream) SetDeadline(time.Time) error      { return nil }
+func (s *recordingTCPStream) SetReadDeadline(time.Time) error  { return nil }
+func (s *recordingTCPStream) SetWriteDeadline(time.Time) error { return nil }
+
+func TestFastOpenCoalescesFirstWriteAndRoundTrips(t *testing.T) {
+	t.Run("first write coalesces TCPRequest and payload into one Orig.Write", func(t *testing.T) {
+		rec := &recordingTCPStream{}
+		conn := &tcpConn{
+			Orig:           rec,
+			response:       &fastOpenResponse{},
+			hasPendingAddr: true,
+			pendingAddr:    "burst.yue.to:443",
+		}
+		firstPayload := []byte("TLS-ClientHello-Burst")
+		secondPayload := []byte("follow-up")
+
+		n, err := conn.Write(firstPayload)
+		require.NoError(t, err)
+		require.Equal(t, len(firstPayload), n)
+
+		n, err = conn.Write(secondPayload)
+		require.NoError(t, err)
+		require.Equal(t, len(secondPayload), n)
+
+		require.Len(t, rec.writes, 2, "first Write must coalesce TCPRequest + payload into 1 stream write")
+		wire := bytes.NewReader(rec.writes[0])
+		ft, err := quicvarint.Read(quicvarint.NewReader(wire))
+		require.NoError(t, err)
+		require.Equal(t, uint64(protocol.FrameTypeTCPRequest), ft)
+		gotAddr, err := protocol.ReadTCPRequest(wire)
+		require.NoError(t, err)
+		require.Equal(t, "burst.yue.to:443", gotAddr)
+		rest, err := io.ReadAll(wire)
+		require.NoError(t, err)
+		require.Equal(t, firstPayload, rest)
+		require.Equal(t, secondPayload, rec.writes[1])
+	})
+
+	t.Run("close before write flushes pending TCPRequest once", func(t *testing.T) {
+		rec := &recordingTCPStream{}
+		conn := &tcpConn{
+			Orig:           rec,
+			response:       &fastOpenResponse{},
+			hasPendingAddr: true,
+			pendingAddr:    "close-first.yue.to:443",
+		}
+		require.NoError(t, conn.Close())
+		require.True(t, rec.closed)
+		require.Len(t, rec.writes, 1)
+		wire := bytes.NewReader(rec.writes[0])
+		ft, err := quicvarint.Read(quicvarint.NewReader(wire))
+		require.NoError(t, err)
+		require.Equal(t, uint64(protocol.FrameTypeTCPRequest), ft)
+		gotAddr, err := protocol.ReadTCPRequest(wire)
+		require.NoError(t, err)
+		require.Equal(t, "close-first.yue.to:443", gotAddr)
+		require.Zero(t, wire.Len())
+	})
+
+	t.Run("end-to-end loopback FastOpen coalesced write and response", func(t *testing.T) {
+		target, peer := net.Pipe()
+		defer target.Close()
+		defer peer.Close()
+		c := streamTestClient(t, true, func() (net.Conn, error) { return target, nil })
+		conn, err := c.TCP("coalesce.yue.to:443")
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const reqBody = "GET /burst HTTP/1.1\r\n\r\n"
+		const respBody = "HTTP/1.1 200 OK\r\n\r\n"
+		errCh := make(chan error, 1)
+		go func() {
+			buf := make([]byte, len(reqBody))
+			if _, err := io.ReadFull(peer, buf); err != nil {
+				errCh <- err
+				return
+			}
+			if string(buf) != reqBody {
+				errCh <- errors.New("payload mismatch at target")
+				return
+			}
+			_, err := peer.Write([]byte(respBody))
+			errCh <- err
+		}()
+
+		n, err := conn.Write([]byte(reqBody))
+		require.NoError(t, err)
+		require.Equal(t, len(reqBody), n)
+
+		got := make([]byte, len(respBody))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, err = io.ReadFull(conn, got)
+		require.NoError(t, err)
+		require.Equal(t, respBody, string(got))
+		require.NoError(t, <-errCh)
+	})
 }

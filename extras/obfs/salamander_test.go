@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/blake2b"
@@ -173,4 +174,149 @@ func TestSalamanderWireCompatibility(t *testing.T) {
 			t.Fatalf("size %d: unexpected decode result", size)
 		}
 	}
+}
+
+func TestSalamanderLockFreeDeterministicEquivalence(t *testing.T) {
+	psk := []byte("thunderclap-wire-equivalence-psk")
+	lockFree, err := newSalamanderObfuscator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lockFree.RandSrc != nil {
+		t.Fatal("default salamanderObfuscator must use lock-free RandSrc == nil path")
+	}
+	detA, err := newSalamanderObfuscator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detA.RandSrc = rand.New(rand.NewSource(42))
+	detB, err := newSalamanderObfuscator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detB.RandSrc = rand.New(rand.NewSource(42))
+
+	for _, size := range []int{1, 7, 31, 32, 33, 64, 255, 256, 257, 512, 1200, 1350, smMaxPayload} {
+		plain := make([]byte, size)
+		for i := range plain {
+			plain[i] = byte(i*13 + 7)
+		}
+		wireA := make([]byte, size+smSaltLen)
+		wireB := make([]byte, size+smSaltLen)
+		if detA.Obfuscate(plain, wireA) != len(wireA) || detB.Obfuscate(plain, wireB) != len(wireB) {
+			t.Fatalf("size %d: deterministic obfuscation failed", size)
+		}
+		if !bytes.Equal(wireA, wireB) {
+			t.Fatalf("size %d: deterministic RandSrc frames diverged", size)
+		}
+		out := make([]byte, size)
+		if lockFree.Deobfuscate(wireA, out) != size || !bytes.Equal(out, plain) {
+			t.Fatalf("size %d: lock-free Deobfuscate failed on deterministic frame", size)
+		}
+
+		wireLF := make([]byte, size+smSaltLen)
+		if lockFree.Obfuscate(plain, wireLF) != len(wireLF) {
+			t.Fatalf("size %d: lock-free Obfuscate failed", size)
+		}
+		key := blake2b.Sum256(append(bytes.Clone(psk), wireLF[:smSaltLen]...))
+		for i, b := range plain {
+			if wireLF[smSaltLen+i] != b^key[i%smKeyLen] {
+				t.Fatalf("size %d: lock-free wire byte %d mismatch", size, i)
+			}
+		}
+		clear(out)
+		if detA.Deobfuscate(wireLF, out) != size || !bytes.Equal(out, plain) {
+			t.Fatalf("size %d: deterministic peer failed to decode lock-free frame", size)
+		}
+	}
+
+	plain1350 := bytes.Repeat([]byte{0x5c}, 1350)
+	wire1350 := make([]byte, 1350+smSaltLen)
+	out1350 := make([]byte, 1350)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if lockFree.Obfuscate(plain1350, wire1350) != len(wire1350) {
+			t.Fatal("Obfuscate failed")
+		}
+		if lockFree.Deobfuscate(wire1350, out1350) != len(out1350) {
+			t.Fatal("Deobfuscate failed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on lock-free path, got %v", allocs)
+	}
+
+	// Verify direct struct literal fallback when len(PSK) > smPSKMaxLen.
+	oversized := &salamanderObfuscator{PSK: bytes.Repeat([]byte{0x7e}, smPSKMaxLen+64)}
+	if oversized.Obfuscate(plain1350, wire1350) != len(wire1350) ||
+		oversized.Deobfuscate(wire1350, out1350) != len(out1350) ||
+		!bytes.Equal(out1350, plain1350) {
+		t.Fatal("oversized PSK fallback round-trip failed")
+	}
+}
+
+func TestSalamanderLockFreeConcurrentRace(t *testing.T) {
+	shared, err := newSalamanderObfuscator([]byte("concurrent-lock-free-shared-psk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			size := 31 + (g*97)%1350
+			plain := make([]byte, size)
+			for i := range plain {
+				plain[i] = byte(g + i)
+			}
+			wire := make([]byte, size+smSaltLen)
+			decoded := make([]byte, size)
+			for range 500 {
+				if n := shared.Obfuscate(plain, wire); n != len(wire) {
+					t.Errorf("Obfuscate = %d, want %d", n, len(wire))
+					return
+				}
+				if n := shared.Deobfuscate(wire, decoded); n != size || !bytes.Equal(decoded, plain) {
+					t.Errorf("Deobfuscate mismatch at size %d", size)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkSalamanderObfuscatorParallel(b *testing.B) {
+	o, err := newSalamanderObfuscator([]byte("parallel-benchmark-psk"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	seedPlain := bytes.Repeat([]byte{0xa5}, 1350)
+	seedWire := make([]byte, len(seedPlain)+smSaltLen)
+	if o.Obfuscate(seedPlain, seedWire) != len(seedWire) {
+		b.Fatal("seed obfuscate failed")
+	}
+	b.Run("Obfuscate_1350", func(b *testing.B) {
+		b.SetBytes(int64(len(seedPlain)))
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			plain := bytes.Clone(seedPlain)
+			wire := make([]byte, len(plain)+smSaltLen)
+			for pb.Next() {
+				if o.Obfuscate(plain, wire) != len(wire) {
+					b.Fatal("Obfuscate failed")
+				}
+			}
+		})
+	})
+	b.Run("Deobfuscate_1350", func(b *testing.B) {
+		b.SetBytes(int64(len(seedPlain)))
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			wire := bytes.Clone(seedWire)
+			plain := make([]byte, len(seedPlain))
+			for pb.Next() {
+				if o.Deobfuscate(wire, plain) != len(plain) {
+					b.Fatal("Deobfuscate failed")
+				}
+			}
+		})
+	})
 }

@@ -164,7 +164,7 @@ func TestBrutalPacingUnderTotalLoss(t *testing.T) {
 		b.SetMaxDatagramSize(1200)
 		b.SetRTTStatsProvider(fixedRTT{rtt: time.Second})
 		b.OnCongestionEventEx(0, 0, nil, make([]congestion.LostPacketInfo, minSampleCount))
-		b.OnPacketSent(0, 0, 1, 12000, true)
+		b.OnPacketSent(0, 0, 1, b.pacer.Budget(0), true)
 		due := b.TimeUntilSend(0)
 		if due != monotime.Time(tc.delay) || b.HasPacingBudget(due-1) || !b.HasPacingBudget(due) {
 			t.Errorf("disabled=%v: incorrect pacing boundary at %v", tc.disabled, due)

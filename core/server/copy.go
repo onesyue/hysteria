@@ -17,17 +17,18 @@ var errStreamRejected = errors.New("traffic logger rejected stream")
 
 const (
 	copyBufMinShift = 12 // 4 KiB
-	copyBufLevels   = 4  // 4, 8, 16, 32 KiB
-	copyGrowReads   = 2
+	copyBufLevels   = 5  // 4, 8, 16, 32, 64 KiB
+	copyGrowReads   = 1
 )
 
 // Most proxy streams are idle or interactive. Start them at 4 KiB and grow
-// only after sustained full reads; bulk streams still reach 32 KiB quickly.
+// immediately on full reads; bulk streams reach 64 KiB in four reads.
 var copyBufPools = [copyBufLevels]sync.Pool{
 	{New: func() any { b := make([]byte, 1<<copyBufMinShift); return &b }},
 	{New: func() any { b := make([]byte, 2<<copyBufMinShift); return &b }},
 	{New: func() any { b := make([]byte, 4<<copyBufMinShift); return &b }},
 	{New: func() any { b := make([]byte, 8<<copyBufMinShift); return &b }},
+	{New: func() any { b := make([]byte, 16<<copyBufMinShift); return &b }},
 }
 
 func copyBufferLog(dst io.Writer, src io.Reader, log func(n uint64) bool) error {

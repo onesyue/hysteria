@@ -132,13 +132,15 @@ func TestNewBbrSenderAppliesProfiles(t *testing.T) {
 		reduceExtraAckedOnBandwidthIncrease bool
 	}{
 		{
-			name:                         "standard",
-			profile:                      ProfileStandard,
-			highGain:                     defaultHighGain,
-			highCwndGain:                 derivedHighCWNDGain,
-			congestionWindowGainConstant: 2.0,
-			numStartupRtts:               roundTripsWithoutGrowthBeforeExitingStartup,
-			bytesLostMultiplier:          2,
+			name:                              "standard",
+			profile:                           ProfileStandard,
+			highGain:                          defaultHighGain,
+			highCwndGain:                      derivedHighCWNDGain,
+			congestionWindowGainConstant:      2.0,
+			numStartupRtts:                    roundTripsWithoutGrowthBeforeExitingStartup,
+			bytesLostMultiplier:               2,
+			enableAckAggregationDuringStartup: true,
+			expireAckAggregationInStartup:     true,
 		},
 		{
 			name:                                "conservative",
@@ -169,6 +171,7 @@ func TestNewBbrSenderAppliesProfiles(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			b := NewBbrSender(DefaultClock{}, congestion.InitialPacketSize, tc.profile)
+			require.Equal(t, congestion.ByteCount(64)*congestion.InitialPacketSize, b.initialCongestionWindow)
 			require.Equal(t, tc.profile, b.profile)
 			require.Equal(t, tc.highGain, b.highGain)
 			require.Equal(t, tc.highCwndGain, b.highCwndGain)

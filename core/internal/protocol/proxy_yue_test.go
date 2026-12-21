@@ -3,7 +3,9 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	protocolerrors "github.com/apernet/hysteria/core/v2/errors"
@@ -109,5 +111,65 @@ func BenchmarkParseUDPMessageLegacy(b *testing.B) {
 		if _, err := parseUDPMessageLegacy(wire); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestZeroAllocTCPFramingAndPadding(t *testing.T) {
+	for range 64 {
+		s := tcpRequestPadding.String()
+		if len(s) < tcpRequestPadding.Min || len(s) >= tcpRequestPadding.Max {
+			t.Fatalf("padding.String() length %d out of [%d, %d)", len(s), tcpRequestPadding.Min, tcpRequestPadding.Max)
+		}
+		for i := range len(s) {
+			if !strings.ContainsRune(paddingChars, rune(s[i])) {
+				t.Fatalf("non-padding byte %#x in padding.String()", s[i])
+			}
+		}
+	}
+
+	allocsReq := testing.AllocsPerRun(1000, func() {
+		if err := WriteTCPRequest(io.Discard, "example.com:443"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsReq != 0 {
+		t.Fatalf("WriteTCPRequest allocs = %v, want 0", allocsReq)
+	}
+
+	allocsResp := testing.AllocsPerRun(1000, func() {
+		if err := WriteTCPResponse(io.Discard, true, "Connected"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsResp != 0 {
+		t.Fatalf("WriteTCPResponse allocs = %v, want 0", allocsResp)
+	}
+
+	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	allocsCoalesced := testing.AllocsPerRun(1000, func() {
+		n, unsent, err := WriteTCPRequestCoalesced(io.Discard, "example.com:443", payload)
+		if err != nil || n != len(payload) || len(unsent) != 0 {
+			t.Fatalf("WriteTCPRequestCoalesced = (%d, %d, %v)", n, len(unsent), err)
+		}
+	})
+	if allocsCoalesced != 0 {
+		t.Fatalf("WriteTCPRequestCoalesced allocs = %v, want 0", allocsCoalesced)
+	}
+
+	var buf bytes.Buffer
+	n, unsent, err := WriteTCPRequestCoalesced(&buf, "cdn.yue.to:443", payload)
+	if err != nil || n != len(payload) || len(unsent) != 0 {
+		t.Fatalf("WriteTCPRequestCoalesced round-trip = (%d, %d, %v)", n, len(unsent), err)
+	}
+	ft, err := quicvarint.Read(quicvarint.NewReader(&buf))
+	if err != nil || ft != FrameTypeTCPRequest {
+		t.Fatalf("frame type = (%#x, %v), want %#x", ft, err, FrameTypeTCPRequest)
+	}
+	gotAddr, err := ReadTCPRequest(&buf)
+	if err != nil || gotAddr != "cdn.yue.to:443" {
+		t.Fatalf("ReadTCPRequest = (%q, %v)", gotAddr, err)
+	}
+	if !bytes.Equal(buf.Bytes(), payload) {
+		t.Fatalf("remaining payload = %q, want %q", buf.Bytes(), payload)
 	}
 }

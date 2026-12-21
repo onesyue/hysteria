@@ -31,7 +31,7 @@ func TestCopyBufferLogGrowsAfterSustainedFullReads(t *testing.T) {
 	if err := copyBufferLog(io.Discard, src, func(uint64) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
-	want := []int{4 << 10, 4 << 10, 8 << 10, 8 << 10, 16 << 10, 16 << 10, 32 << 10, 32 << 10}
+	want := []int{4 << 10, 8 << 10, 16 << 10, 32 << 10, 64 << 10, 64 << 10, 64 << 10, 64 << 10}
 	if !slices.Equal(src.sizes, want) {
 		t.Fatalf("read buffer progression = %v, want %v", src.sizes, want)
 	}

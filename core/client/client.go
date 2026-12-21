@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
@@ -251,12 +252,6 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, wrapIfConnectionClosed(err)
 	}
-	// Send request
-	err = protocol.WriteTCPRequest(stream, addr)
-	if err != nil {
-		_ = stream.Close()
-		return nil, c.streamError(err)
-	}
 	conn := &tcpConn{
 		Orig:             stream,
 		PseudoLocalAddr:  c.conn.LocalAddr(),
@@ -264,7 +259,15 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	}
 	if c.config.FastOpen {
 		conn.response = &fastOpenResponse{}
+		conn.hasPendingAddr = true
+		conn.pendingAddr = addr
 	} else {
+		// Send request
+		err = protocol.WriteTCPRequest(stream, addr)
+		if err != nil {
+			_ = stream.Close()
+			return nil, c.streamError(err)
+		}
 		ok, msg, err := protocol.ReadTCPResponse(stream)
 		if err != nil {
 			_ = stream.Close()
@@ -274,6 +277,7 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 			_ = stream.Close()
 			return nil, c.streamError(coreErrs.DialError{Message: msg})
 		}
+		conn.reqDispatched.Store(true)
 	}
 	// Detach can win while the request or response is in flight.
 	if err := c.closedError(); err != nil {
@@ -360,14 +364,27 @@ func wrapIfConnectionClosed(err error) error {
 	return coreErrs.ClosedError{Err: err}
 }
 
+type tcpStream interface {
+	io.ReadWriteCloser
+	CancelRead(quic.StreamErrorCode)
+	CancelWrite(quic.StreamErrorCode)
+	SetDeadline(time.Time) error
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
 type tcpConn struct {
-	Orig             *utils.QStream
+	Orig             tcpStream
 	PseudoLocalAddr  net.Addr
 	PseudoRemoteAddr net.Addr
 
-	response  *fastOpenResponse
-	writeMu   sync.Mutex
-	closeOnce sync.Once
+	response       *fastOpenResponse
+	writeMu        sync.Mutex
+	reqDispatched  atomic.Bool
+	hasPendingAddr bool
+	pendingAddr    string
+	pendingReq     []byte
+	closeOnce      sync.Once
 }
 
 // Only the first reader consumes the response. A deadline may interrupt
@@ -401,8 +418,50 @@ func (r *fastOpenResponse) read(stream io.Reader) error {
 	return err
 }
 
+func (c *tcpConn) flushPendingRequest() error {
+	if c.reqDispatched.Load() {
+		return nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.flushPendingRequestLocked()
+}
+
+func (c *tcpConn) flushPendingRequestLocked() error {
+	if c.hasPendingAddr {
+		addr := c.pendingAddr
+		c.hasPendingAddr = false
+		c.pendingAddr = ""
+		c.reqDispatched.Store(true)
+		_, unsent, err := protocol.WriteTCPRequestCoalesced(c.Orig, addr, nil)
+		if len(unsent) > 0 {
+			c.pendingReq = unsent
+			c.reqDispatched.Store(false)
+		}
+		return err
+	}
+	if len(c.pendingReq) > 0 {
+		req := c.pendingReq
+		c.pendingReq = nil
+		c.reqDispatched.Store(true)
+		nw, err := c.Orig.Write(req)
+		if nw < 0 {
+			nw = 0
+		}
+		if nw < len(req) {
+			c.pendingReq = req[nw:]
+			c.reqDispatched.Store(false)
+		}
+		return err
+	}
+	return nil
+}
+
 func (c *tcpConn) Read(b []byte) (n int, err error) {
 	if c.response != nil {
+		if err := c.flushPendingRequest(); err != nil {
+			return 0, err
+		}
 		if err := c.response.read(c.Orig); err != nil {
 			return 0, err
 		}
@@ -413,6 +472,36 @@ func (c *tcpConn) Read(b []byte) (n int, err error) {
 func (c *tcpConn) Write(b []byte) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.hasPendingAddr {
+		addr := c.pendingAddr
+		c.hasPendingAddr = false
+		c.pendingAddr = ""
+		c.reqDispatched.Store(true)
+		n, unsent, err := protocol.WriteTCPRequestCoalesced(c.Orig, addr, b)
+		if len(unsent) > 0 {
+			c.pendingReq = unsent
+			c.reqDispatched.Store(false)
+		}
+		return n, err
+	}
+	if len(c.pendingReq) > 0 {
+		reqLen := len(c.pendingReq)
+		combined := make([]byte, reqLen+len(b))
+		copy(combined, c.pendingReq)
+		copy(combined[reqLen:], b)
+		c.pendingReq = nil
+		c.reqDispatched.Store(true)
+		nw, err := c.Orig.Write(combined)
+		if nw < 0 {
+			nw = 0
+		}
+		if nw < reqLen {
+			c.pendingReq = combined[nw:reqLen]
+			c.reqDispatched.Store(false)
+			return 0, err
+		}
+		return min(len(b), nw-reqLen), err
+	}
 	return c.Orig.Write(b)
 }
 
@@ -422,6 +511,7 @@ func (c *tcpConn) Close() (err error) {
 		// Only reset the send side when a writer is active.
 		if c.writeMu.TryLock() {
 			defer c.writeMu.Unlock()
+			_ = c.flushPendingRequestLocked()
 			err = c.Orig.Close()
 			return
 		}

@@ -2,11 +2,12 @@ package obfs
 
 import (
 	"crypto/subtle"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
+	randv2 "math/rand/v2"
 	"net"
 	"sync"
-	"time"
 
 	"golang.org/x/crypto/blake2b"
 )
@@ -31,10 +32,10 @@ var (
 // the BLAKE2b-256 hash of a pre-shared key combined with a random salt.
 // Packet format: [8-byte salt][payload]
 type salamanderObfuscator struct {
+	PSK     []byte
 	RandSrc *rand.Rand
 
-	lk       sync.Mutex
-	keyInput []byte // owned PSK followed by smSaltLen bytes of scratch space
+	lk sync.Mutex
 }
 
 func newSalamanderObfuscator(psk []byte) (*salamanderObfuscator, error) {
@@ -44,11 +45,10 @@ func newSalamanderObfuscator(psk []byte) (*salamanderObfuscator, error) {
 	if len(psk) > smPSKMaxLen {
 		return nil, ErrPSKTooLong
 	}
-	keyInput := make([]byte, len(psk)+smSaltLen)
-	copy(keyInput, psk)
+	pskCopy := make([]byte, len(psk))
+	copy(pskCopy, psk)
 	return &salamanderObfuscator{
-		RandSrc:  rand.New(rand.NewSource(time.Now().UnixNano())),
-		keyInput: keyInput,
+		PSK: pskCopy,
 	}, nil
 }
 
@@ -71,10 +71,14 @@ func (o *salamanderObfuscator) Obfuscate(in, out []byte) int {
 		return 0
 	}
 	outLen := len(in) + smSaltLen
-	o.lk.Lock()
-	_, _ = o.RandSrc.Read(out[:smSaltLen])
-	key := o.keyLocked(out[:smSaltLen])
-	o.lk.Unlock()
+	if o.RandSrc == nil {
+		binary.LittleEndian.PutUint64(out[:smSaltLen], randv2.Uint64())
+	} else {
+		o.lk.Lock()
+		_, _ = o.RandSrc.Read(out[:smSaltLen])
+		o.lk.Unlock()
+	}
+	key := o.key(out[:smSaltLen])
 	xorPacket(out[smSaltLen:outLen], in, &key)
 	return outLen
 }
@@ -84,23 +88,42 @@ func (o *salamanderObfuscator) Deobfuscate(in, out []byte) int {
 	if outLen <= 0 || outLen > smMaxPayload || len(out) < outLen {
 		return 0
 	}
-	o.lk.Lock()
-	key := o.keyLocked(in[:smSaltLen])
-	o.lk.Unlock()
+	key := o.key(in[:smSaltLen])
 	xorPacket(out[:outLen], in[smSaltLen:], &key)
 	return outLen
 }
 
-func (o *salamanderObfuscator) keyLocked(salt []byte) [smKeyLen]byte {
-	copy(o.keyInput[len(o.keyInput)-smSaltLen:], salt)
-	return blake2b.Sum256(o.keyInput)
+func (o *salamanderObfuscator) key(salt []byte) [smKeyLen]byte {
+	pskLen := len(o.PSK)
+	if pskLen <= smPSKMaxLen {
+		var keyBuf [smPSKMaxLen + smSaltLen]byte
+		copy(keyBuf[:pskLen], o.PSK)
+		copy(keyBuf[pskLen:pskLen+smSaltLen], salt[:smSaltLen])
+		return blake2b.Sum256(keyBuf[:pskLen+smSaltLen])
+	}
+	buf := make([]byte, pskLen+smSaltLen)
+	copy(buf, o.PSK)
+	copy(buf[pskLen:], salt[:smSaltLen])
+	return blake2b.Sum256(buf)
 }
 
-// xorPacket applies the same digest to each consecutive block of the packet.
+// xorPacket expands the 32-byte digest 8x on the stack and XORs the packet in
+// 256-byte SIMD chunks.
 func xorPacket(out, in []byte, key *[smKeyLen]byte) {
-	for len(in) >= smKeyLen {
-		subtle.XORBytes(out[:smKeyLen], in[:smKeyLen], key[:])
-		out, in = out[smKeyLen:], in[smKeyLen:]
+	if len(in) <= smKeyLen {
+		subtle.XORBytes(out, in, key[:len(in)])
+		return
 	}
-	subtle.XORBytes(out, in, key[:len(in)])
+	var key256 [256]byte
+	copy(key256[0:32], key[:])
+	copy(key256[32:64], key256[0:32])
+	copy(key256[64:128], key256[0:64])
+	copy(key256[128:256], key256[0:128])
+	for len(in) >= len(key256) {
+		subtle.XORBytes(out[:len(key256)], in[:len(key256)], key256[:])
+		out, in = out[len(key256):], in[len(key256):]
+	}
+	if len(in) > 0 {
+		subtle.XORBytes(out, in, key256[:len(in)])
+	}
 }
