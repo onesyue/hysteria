@@ -28,7 +28,9 @@ func TestClassify(t *testing.T) {
 		{"auth", auth, Classification{Kind: KindAuth, StatusCode: 403}},
 		{"wrapped auth", fmt.Errorf("outer: %w", &auth), Classification{Kind: KindAuth, StatusCode: 403}},
 		{"dial", DialError{Message: "denied"}, Classification{Kind: KindDial}},
+		{"dial pointer", &DialError{}, Classification{Kind: KindDial}},
 		{"closed", &ClosedError{Err: other}, Classification{Kind: KindClosed}},
+		{"closed value", ClosedError{Err: auth}, Classification{Kind: KindClosed}},
 		{"protocol", ProtocolError{}, Classification{Kind: KindProtocol}},
 		{"joined", errors.Join(absent, other, errors.Join(&ProtocolError{}, auth), config), Classification{Kind: KindProtocol}},
 		{"joined unknown", errors.Join(absent, other), Classification{Kind: KindUnknown}},
@@ -47,6 +49,30 @@ type errorGroup []error
 
 func (g errorGroup) Error() string   { panic("classification must not format errors") }
 func (g errorGroup) Unwrap() []error { return g }
+
+func TestClassifyBrokenWrapper(t *testing.T) {
+	t.Parallel()
+	// The promoted Unwrap methods panic on these nil embedded pointers.
+	type single struct{ *ClosedError }
+	type multi struct{ *errorGroup }
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"single", single{}},
+		{"multi", multi{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Classify(tt.err); got.Kind != KindUnknown {
+				t.Errorf("broken wrapper classified as %+v", got)
+			}
+			group := errors.Join(tt.err, AuthError{StatusCode: 401})
+			if got := Classify(group); got != (Classification{Kind: KindAuth, StatusCode: 401}) {
+				t.Errorf("lost sibling after broken wrapper: %+v", got)
+			}
+		})
+	}
+}
 
 type errorLink struct{ next error }
 
