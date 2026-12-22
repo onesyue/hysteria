@@ -29,7 +29,7 @@ const (
 	minBps = 65536 // 64 KB/s
 
 	invalidPacketNumber            = -1
-	initialCongestionWindowPackets = 64
+	initialCongestionWindowPackets = 32
 	minCongestionWindowPackets     = 4
 
 	// Constants based on TCP defaults.
@@ -189,8 +189,6 @@ func configForProfile(profile Profile) profileConfig {
 			congestionWindowGainConstant: 2.0,
 			numStartupRtts:               roundTripsWithoutGrowthBeforeExitingStartup,
 			bytesLostMultiplier:          2,
-			enableAckAggregationStartup:  true,
-			expireAckAggregationStartup:  true,
 		}
 	}
 }

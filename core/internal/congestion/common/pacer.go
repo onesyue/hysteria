@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	maxBurstPackets               = 32
+	maxBurstPackets               = 12
 	maxBurstPacingDelayMultiplier = 4
 )
 

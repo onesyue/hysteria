@@ -381,6 +381,7 @@ type tcpConn struct {
 	response       *fastOpenResponse
 	writeMu        sync.Mutex
 	reqDispatched  atomic.Bool
+	closed         bool
 	hasPendingAddr bool
 	pendingAddr    string
 	pendingReq     []byte
@@ -428,30 +429,36 @@ func (c *tcpConn) flushPendingRequest() error {
 }
 
 func (c *tcpConn) flushPendingRequestLocked() error {
+	if c.reqDispatched.Load() {
+		return nil
+	}
+	if c.closed {
+		return net.ErrClosed
+	}
 	if c.hasPendingAddr {
 		addr := c.pendingAddr
 		c.hasPendingAddr = false
 		c.pendingAddr = ""
-		c.reqDispatched.Store(true)
 		_, unsent, err := protocol.WriteTCPRequestCoalesced(c.Orig, addr, nil)
 		if len(unsent) > 0 {
 			c.pendingReq = unsent
-			c.reqDispatched.Store(false)
+			return err
 		}
+		c.reqDispatched.Store(true)
 		return err
 	}
 	if len(c.pendingReq) > 0 {
 		req := c.pendingReq
 		c.pendingReq = nil
-		c.reqDispatched.Store(true)
 		nw, err := c.Orig.Write(req)
 		if nw < 0 {
 			nw = 0
 		}
 		if nw < len(req) {
 			c.pendingReq = req[nw:]
-			c.reqDispatched.Store(false)
+			return err
 		}
+		c.reqDispatched.Store(true)
 		return err
 	}
 	return nil
@@ -472,16 +479,19 @@ func (c *tcpConn) Read(b []byte) (n int, err error) {
 func (c *tcpConn) Write(b []byte) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
 	if c.hasPendingAddr {
 		addr := c.pendingAddr
 		c.hasPendingAddr = false
 		c.pendingAddr = ""
-		c.reqDispatched.Store(true)
 		n, unsent, err := protocol.WriteTCPRequestCoalesced(c.Orig, addr, b)
 		if len(unsent) > 0 {
 			c.pendingReq = unsent
-			c.reqDispatched.Store(false)
+			return 0, err
 		}
+		c.reqDispatched.Store(true)
 		return n, err
 	}
 	if len(c.pendingReq) > 0 {
@@ -490,16 +500,15 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
 		copy(combined, c.pendingReq)
 		copy(combined[reqLen:], b)
 		c.pendingReq = nil
-		c.reqDispatched.Store(true)
 		nw, err := c.Orig.Write(combined)
 		if nw < 0 {
 			nw = 0
 		}
 		if nw < reqLen {
 			c.pendingReq = combined[nw:reqLen]
-			c.reqDispatched.Store(false)
 			return 0, err
 		}
+		c.reqDispatched.Store(true)
 		return min(len(b), nw-reqLen), err
 	}
 	return c.Orig.Write(b)
@@ -508,10 +517,19 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
 func (c *tcpConn) Close() (err error) {
 	c.closeOnce.Do(func() {
 		// QUIC Close sends a FIN but cannot interrupt a flow-controlled Write.
-		// Only reset the send side when a writer is active.
+		// Only reset the send side when a writer is active or a FastOpen stream
+		// closes before dispatching its TCPRequest header.
 		if c.writeMu.TryLock() {
 			defer c.writeMu.Unlock()
-			_ = c.flushPendingRequestLocked()
+			c.closed = true
+			if c.hasPendingAddr || len(c.pendingReq) > 0 {
+				c.hasPendingAddr = false
+				c.pendingAddr = ""
+				c.pendingReq = nil
+				c.Orig.CancelRead(0)
+				c.Orig.CancelWrite(0)
+				return
+			}
 			err = c.Orig.Close()
 			return
 		}

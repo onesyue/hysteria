@@ -228,17 +228,29 @@ func TestStreamCloseInterruptsWrite(t *testing.T) {
 }
 
 type recordingTCPStream struct {
-	mu     sync.Mutex
-	writes [][]byte
-	read   bytes.Buffer
-	closed bool
+	mu          sync.Mutex
+	writes      [][]byte
+	read        bytes.Buffer
+	closed      bool
+	cancelRead  bool
+	cancelWrite bool
+	writeHook   func([]byte) (int, error)
+	readHook    func([]byte) (int, error)
 }
 
 func (s *recordingTCPStream) Read(p []byte) (int, error) {
+	if s.readHook != nil {
+		return s.readHook(p)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.read.Read(p)
 }
 
 func (s *recordingTCPStream) Write(p []byte) (int, error) {
+	if s.writeHook != nil {
+		return s.writeHook(p)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes = append(s.writes, bytes.Clone(p))
@@ -252,8 +264,17 @@ func (s *recordingTCPStream) Close() error {
 	return nil
 }
 
-func (s *recordingTCPStream) CancelRead(quic.StreamErrorCode)  {}
-func (s *recordingTCPStream) CancelWrite(quic.StreamErrorCode) {}
+func (s *recordingTCPStream) CancelRead(quic.StreamErrorCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelRead = true
+}
+
+func (s *recordingTCPStream) CancelWrite(quic.StreamErrorCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelWrite = true
+}
 func (s *recordingTCPStream) SetDeadline(time.Time) error      { return nil }
 func (s *recordingTCPStream) SetReadDeadline(time.Time) error  { return nil }
 func (s *recordingTCPStream) SetWriteDeadline(time.Time) error { return nil }
@@ -292,7 +313,7 @@ func TestFastOpenCoalescesFirstWriteAndRoundTrips(t *testing.T) {
 		require.Equal(t, secondPayload, rec.writes[1])
 	})
 
-	t.Run("close before write flushes pending TCPRequest once", func(t *testing.T) {
+	t.Run("close before read or write cancels stream without sending ghost TCPRequest", func(t *testing.T) {
 		rec := &recordingTCPStream{}
 		conn := &tcpConn{
 			Orig:           rec,
@@ -301,16 +322,134 @@ func TestFastOpenCoalescesFirstWriteAndRoundTrips(t *testing.T) {
 			pendingAddr:    "close-first.yue.to:443",
 		}
 		require.NoError(t, conn.Close())
-		require.True(t, rec.closed)
-		require.Len(t, rec.writes, 1)
-		wire := bytes.NewReader(rec.writes[0])
-		ft, err := quicvarint.Read(quicvarint.NewReader(wire))
+		require.Empty(t, rec.writes, "closing an unused FastOpen stream must not send a ghost TCPRequest")
+		require.True(t, rec.cancelRead)
+		require.True(t, rec.cancelWrite)
+		require.False(t, conn.reqDispatched.Load())
+		_, err := conn.Write([]byte("late"))
+		require.ErrorIs(t, err, net.ErrClosed)
+
+		// Verify end-to-end loopback server never dials an outbound connection for an unused FastOpen stream.
+		dialed := make(chan struct{}, 1)
+		c := streamTestClient(t, true, func() (net.Conn, error) {
+			select {
+			case dialed <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("unexpected ghost dial")
+		})
+		liveConn, err := c.TCP("ghost.yue.to:443")
+		require.NoError(t, err)
+		require.NoError(t, liveConn.Close())
+
+		// Perform a real subsequent stream open+read to synchronize with the server stream loop.
+		checkConn, err := c.TCP("probe.yue.to:443")
+		require.NoError(t, err)
+		defer checkConn.Close()
+		// Before reading on checkConn, confirm the closed unused stream triggered zero dials.
+		select {
+		case <-dialed:
+			t.Fatal("unused closed FastOpen stream triggered a ghost outbound TCP dial")
+		case <-time.After(80 * time.Millisecond):
+		}
+	})
+
+	t.Run("concurrent Read waits for incomplete header Write instead of skipping flushPendingRequest", func(t *testing.T) {
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		readAttempted := make(chan struct{})
+
+		var wireBuf bytes.Buffer
+		var respBuf bytes.Buffer
+		require.NoError(t, protocol.WriteTCPResponse(&respBuf, true, ""))
+		respBuf.WriteString("pong")
+
+		var rec *recordingTCPStream
+		callCount := 0
+		rec = &recordingTCPStream{
+			writeHook: func(p []byte) (int, error) {
+				rec.mu.Lock()
+				callCount++
+				attempt := callCount
+				rec.mu.Unlock()
+				if attempt == 1 {
+					close(writeEntered)
+					<-releaseWrite
+					// Simulate write deadline partway through the TCPRequest header (2 bytes only).
+					wireBuf.Write(p[:2])
+					return 2, os.ErrDeadlineExceeded
+				}
+				wireBuf.Write(p)
+				return len(p), nil
+			},
+			readHook: func(p []byte) (int, error) {
+				select {
+				case <-readAttempted:
+				default:
+					close(readAttempted)
+				}
+				rec.mu.Lock()
+				dispatched := wireBuf.Len() > 2
+				rec.mu.Unlock()
+				if !dispatched {
+					return 0, errors.New("Read reached Orig.Read before full TCPRequest header was written")
+				}
+				return respBuf.Read(p)
+			},
+		}
+
+		conn := &tcpConn{
+			Orig:           rec,
+			response:       &fastOpenResponse{},
+			hasPendingAddr: true,
+			pendingAddr:    "race.yue.to:443",
+		}
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, err := conn.Write([]byte("hello"))
+			writeErrCh <- err
+		}()
+
+		<-writeEntered
+		require.False(t, conn.reqDispatched.Load(), "reqDispatched must stay false while WriteTCPRequestCoalesced is in flight")
+
+		readResCh := make(chan struct {
+			data string
+			err  error
+		}, 1)
+		go func() {
+			buf := make([]byte, 4)
+			_, err := io.ReadFull(conn, buf)
+			readResCh <- struct {
+				data string
+				err  error
+			}{data: string(buf), err: err}
+		}()
+
+		// Confirm Read has NOT bypassed writeMu into Orig.Read while Write is still blocked.
+		select {
+		case <-readAttempted:
+			t.Fatal("concurrent Read bypassed flushPendingRequest before request header finished writing")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releaseWrite)
+		require.ErrorIs(t, <-writeErrCh, os.ErrDeadlineExceeded)
+
+		res := <-readResCh
+		require.NoError(t, res.err)
+		require.Equal(t, "pong", res.data)
+		require.True(t, conn.reqDispatched.Load())
+
+		// Verify the stitched header bytes form a single valid TCPRequest("race.yue.to:443").
+		ft, err := quicvarint.Read(quicvarint.NewReader(&wireBuf))
 		require.NoError(t, err)
 		require.Equal(t, uint64(protocol.FrameTypeTCPRequest), ft)
-		gotAddr, err := protocol.ReadTCPRequest(wire)
+		gotAddr, err := protocol.ReadTCPRequest(&wireBuf)
 		require.NoError(t, err)
-		require.Equal(t, "close-first.yue.to:443", gotAddr)
-		require.Zero(t, wire.Len())
+		require.Equal(t, "race.yue.to:443", gotAddr)
+		require.Zero(t, wireBuf.Len())
 	})
 
 	t.Run("end-to-end loopback FastOpen coalesced write and response", func(t *testing.T) {
