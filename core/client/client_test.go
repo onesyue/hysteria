@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"go.uber.org/goleak"
 
 	coreErrs "github.com/apernet/hysteria/core/v2/errors"
+	"github.com/apernet/quic-go"
 	"github.com/apernet/hysteria/core/v2/server"
 )
 
@@ -311,4 +313,18 @@ func TestCloseDuringAuthentication(t *testing.T) {
 	require.True(t, d.Closed)
 	require.Zero(t, d.Connections)
 	require.Equal(t, uint64(1), d.Attempts)
+}
+
+func TestWrapIfConnectionClosedStreamLimit(t *testing.T) {
+	require.NoError(t, wrapIfConnectionClosed(nil))
+	for _, err := range []error{
+		&quic.StreamLimitReachedError{},
+		quic.StreamLimitReachedError{},
+		fmt.Errorf("open stream: %w", &quic.StreamLimitReachedError{}),
+	} {
+		require.Equal(t, err, wrapIfConnectionClosed(err))
+	}
+
+	err := errors.New("connection lost")
+	require.Equal(t, coreErrs.ClosedError{Err: err}, wrapIfConnectionClosed(err))
 }
