@@ -26,6 +26,9 @@ type UDPEventLogger interface {
 }
 
 func (r *UDPTProxy) ListenAndServe(laddr *net.UDPAddr) error {
+	if r == nil || r.HyClient == nil {
+		return errMissingClient
+	}
 	conn, err := tproxy.ListenUDP("udp", laddr)
 	if err != nil {
 		return err
@@ -91,7 +94,7 @@ func (r *UDPTProxy) newPair(srcAddr, dstAddr *net.UDPAddr, initPkt []byte) {
 	}()
 }
 
-func (r *UDPTProxy) forwarding(conn *net.UDPConn, hyConn client.HyUDPConn, dst string) error {
+func (r *UDPTProxy) forwarding(conn net.Conn, hyConn client.HyUDPConn, dst string) error {
 	errChan := make(chan error, 2)
 	// Local <- Remote
 	go func() {
@@ -106,14 +109,20 @@ func (r *UDPTProxy) forwarding(conn *net.UDPConn, hyConn client.HyUDPConn, dst s
 				errChan <- err
 				return
 			}
-			_ = r.updateConnDeadline(conn)
+			if err := r.updateConnDeadline(conn); err != nil {
+				errChan <- err
+				return
+			}
 		}
 	}()
 	// Local -> Remote
 	go func() {
 		buf := make([]byte, udpBufferSize)
 		for {
-			_ = r.updateConnDeadline(conn)
+			if err := r.updateConnDeadline(conn); err != nil {
+				errChan <- err
+				return
+			}
 			n, err := conn.Read(buf)
 			if n > 0 {
 				err := hyConn.Send(buf[:n], dst)
@@ -131,7 +140,7 @@ func (r *UDPTProxy) forwarding(conn *net.UDPConn, hyConn client.HyUDPConn, dst s
 	return <-errChan
 }
 
-func (r *UDPTProxy) updateConnDeadline(conn *net.UDPConn) error {
+func (r *UDPTProxy) updateConnDeadline(conn net.Conn) error {
 	if r.Timeout == 0 {
 		return conn.SetReadDeadline(time.Now().Add(defaultTimeout))
 	} else {

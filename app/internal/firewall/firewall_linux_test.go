@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
@@ -16,6 +17,7 @@ type fakeRunner struct {
 	paths map[string]bool
 	cmds  [][]string
 	fail  int
+	errs  map[int]error
 }
 
 func (r *fakeRunner) LookPath(file string) (string, error) {
@@ -30,13 +32,13 @@ func (r *fakeRunner) Run(name string, args ...string) error {
 	if r.fail > 0 && len(r.cmds) == r.fail {
 		return errors.New("boom")
 	}
-	return nil
+	return r.errs[len(r.cmds)]
 }
 
 func TestSetupUDPPortRedirectWithRunnerNFTables(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"nft": true}}
 	addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20002}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20002}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -55,7 +57,7 @@ func TestSetupUDPPortRedirectWithRunnerNFTables(t *testing.T) {
 func TestSetupUDPPortRedirectWithRunnerIPTablesFallback(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"iptables": true}}
 	addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20000}, {20002, 20003}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20000}, {Start: 20002, End: 20003}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -82,7 +84,7 @@ func TestSetupUDPPortRedirectWithRunnerIPTablesFallback(t *testing.T) {
 func TestSetupUDPPortRedirectWithRunnerNFTablesIPv6Specific(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"nft": true}}
 	addr := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20002}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20002}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -120,7 +122,7 @@ func TestSetupUDPPortRedirectWithRunnerNFTablesIPv6Specific(t *testing.T) {
 func TestSetupUDPPortRedirectWithRunnerNFTablesIPv6Unspecified(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"nft": true}}
 	addr := &net.UDPAddr{IP: net.IPv6unspecified, Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20002}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20002}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -143,7 +145,7 @@ func TestSetupUDPPortRedirectWithRunnerNFTablesIPv6Unspecified(t *testing.T) {
 func TestSetupUDPPortRedirectWithRunnerIPTablesIPv6Specific(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"ip6tables": true}}
 	addr := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20002}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20002}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -175,7 +177,7 @@ func TestSetupUDPPortRedirectWithRunnerIPTablesIPv6Specific(t *testing.T) {
 func TestSetupUDPPortRedirectWithRunnerIPTablesIPv6Unspecified(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"iptables": true, "ip6tables": true}}
 	addr := &net.UDPAddr{IP: net.IPv6unspecified, Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20002}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20002}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -193,7 +195,7 @@ func TestSetupUDPPortRedirectWithRunnerIPTablesIPv6Unspecified(t *testing.T) {
 func TestSetupUDPPortRedirectWithRunnerIPTablesIPv4Specific(t *testing.T) {
 	runner := &fakeRunner{paths: map[string]bool{"iptables": true}}
 	addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20002}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20002}}
 
 	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.NoError(t, err)
@@ -219,11 +221,36 @@ func TestSetupUDPPortRedirectWithRunnerRollback(t *testing.T) {
 		fail:  3,
 	}
 	addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 20000}
-	ports := eUtils.PortUnion{{20000, 20001}}
+	ports := eUtils.PortUnion{{Start: 20000, End: 20001}}
 
 	_, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
 	require.Error(t, err)
 	require.Contains(t, runner.cmds[len(runner.cmds)-1], "-X")
+}
+
+func TestUDPPortRedirectConcurrentClose(t *testing.T) {
+	t.Setenv(firewallBackendEnv, "nftables")
+	runner := &fakeRunner{}
+	addr := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 65534}
+	ports := eUtils.PortUnion{{Start: 65534, End: 65535}}
+	cleanup, err := setupUDPPortRedirectWithRunner(runner, addr, ports)
+	require.NoError(t, err)
+	require.NotNil(t, cleanup)
+	require.NotEmpty(t, runner.cmds)
+	require.Len(t, runner.cmds[0], 5)
+	before := len(runner.cmds)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := cleanup.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	require.Len(t, runner.cmds[before:], 1)
+	require.Equal(t, []string{"nft", "delete", "table", "ip", runner.cmds[0][4]}, runner.cmds[before])
 }
 
 // Wildcard listeners must only capture traffic addressed to this host, including
@@ -245,7 +272,7 @@ func TestUDPPortRedirectDestinationScope(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					runner := &fakeRunner{paths: map[string]bool{"nft": true, "iptables": true, "ip6tables": true}}
 					cleanup, err := setupUDPPortRedirectWithRunner(runner,
-						&net.UDPAddr{IP: tc.ip, Port: 443}, eUtils.PortUnion{{443, 443}, {20000, 60000}})
+						&net.UDPAddr{IP: tc.ip, Port: 443}, eUtils.PortUnion{{Start: 443, End: 443}, {Start: 20000, End: 60000}})
 					require.NoError(t, err)
 					wildcard := tc.ip == nil || tc.ip.IsUnspecified()
 					rules := 0
@@ -290,5 +317,70 @@ func TestUDPPortRedirectDestinationScope(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRejectRedirectBeforeBackend(t *testing.T) {
+	// A nil runner makes even a backend lookup observable.
+	for _, tc := range []struct {
+		name  string
+		addr  *net.UDPAddr
+		ports eUtils.PortUnion
+		noOp  bool
+	}{
+		{"nil listener", nil, eUtils.PortUnion{{Start: 1, End: 2}}, false},
+		{"reversed", &net.UDPAddr{Port: 65535}, eUtils.PortUnion{{Start: 65535, End: 1}}, false},
+		{"empty", nil, nil, true},
+		{"single", nil, eUtils.PortUnion{{Start: 1, End: 1}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := setupUDPPortRedirectWithRunner(nil, tc.addr, tc.ports)
+			if c != nil || (err == nil) != tc.noOp {
+				t.Fatal("unexpected redirect result")
+			}
+		})
+	}
+}
+
+func TestRedirectRollbackErrors(t *testing.T) {
+	setup, cleanup := errors.New("setup"), errors.New("cleanup")
+	for _, tc := range []struct {
+		name         string
+		failAt, last int
+	}{
+		{"nft", 2, 3}, // add chain fails, delete table
+		{"ipt", 4, 7}, // output fails, remove prerouting, flush, delete
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(firewallBackendEnv, tc.name)
+			r := &fakeRunner{
+				paths: map[string]bool{"iptables": true, "ip6tables": true},
+				errs:  map[int]error{tc.failAt: setup, tc.failAt + 1: cleanup},
+			}
+			_, err := setupUDPPortRedirectWithRunner(r, &net.UDPAddr{Port: 1}, eUtils.PortUnion{{Start: 1, End: 2}})
+			if !errors.Is(err, setup) || !errors.Is(err, cleanup) || len(r.cmds) != tc.last {
+				t.Fatal("lost installation or rollback failure, or incomplete rollback")
+			}
+		})
+	}
+}
+
+func TestRedirectConcurrentClose(t *testing.T) {
+	failure := errors.New("flush")
+	r := &fakeRunner{paths: map[string]bool{"iptables": true, "ip6tables": true}, errs: map[int]error{11: failure}}
+	ports := eUtils.PortUnion{{Start: 1, End: 2}}
+	c, err := setupIPTablesRedirect(r, &net.UDPAddr{Port: 1}, ports, redirectPortUnion(ports))
+	require.NoError(t, err)
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- c.Close() }()
+	}
+	for range 2 {
+		if !errors.Is(<-results, failure) {
+			t.Fatal("close lost cleanup failure")
+		}
+	}
+	if len(r.cmds) != 16 || r.cmds[15][4] != "-X" {
+		t.Fatal("cleanup did not run exactly once to completion")
 	}
 }

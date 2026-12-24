@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -192,6 +194,29 @@ func TestACLRulesFile(t *testing.T) {
 	file = writeTempFile(t, "empty.yaml", "# nothing\n")
 	_, _, err = (&serverConfigACL{RulesFile: file}).aclRules()
 	assert.EqualError(t, err, "no rules in file")
+}
+
+func TestACLRulesFileRejectsSkippedRules(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+	}{
+		{"second document", "- outbound: direct\n---\n- outbound: reject\n"},
+		{"broken document", "- outbound: direct\n---\n["},
+		{"empty document", "- outbound: direct\n---\n"},
+		{"null entry", "- null\n- outbound: direct\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := serverConfigACL{RulesFile: writeTempFile(t, "rules.yaml", tt.content)}
+			rules, field, err := cfg.aclRules()
+			if err == nil || rules != nil || field != "acl.rulesFile" {
+				t.Fatal("accepted partial rule list or lost the failing field")
+			}
+		})
+	}
+	cfg := serverConfigACL{RulesFile: writeTempFile(t, "rules.yaml", "---\n- outbound: direct\n...\n# end\n")}
+	if rules, _, err := cfg.aclRules(); err != nil || len(rules) != 1 {
+		t.Fatal("rejected a single complete document")
+	}
 }
 
 func TestACLTranslateCommand(t *testing.T) {
@@ -395,6 +420,15 @@ acl:
 `, "example.com:443", aclTestOptions{Proto: "tcp", NoResolve: true})
 	assert.NoError(t, err)
 	assert.Contains(t, out, "Outbound:  default\n")
+}
+
+func TestACLTestOutputError(t *testing.T) {
+	v := viper.New()
+	v.SetConfigFile(writeTempFile(t, "server.yaml", "acl:\n  inline: [direct(all)]\n"))
+	err := runACLTest(v, "test.invalid:443", aclTestOptions{Proto: "tcp", NoResolve: true}, failingReportWriter{})
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal("lost report write failure")
+	}
 }
 
 func TestACLTestCommandErrors(t *testing.T) {

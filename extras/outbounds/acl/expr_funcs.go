@@ -2,7 +2,6 @@ package acl
 
 import (
 	"fmt"
-	"net"
 	"strings"
 
 	"github.com/expr-lang/expr"
@@ -26,28 +25,13 @@ type matcherFunc struct {
 
 var matcherFuncs = []matcherFunc{
 	{"domain", func(pattern string, _ GeoLoader) (hostMatcher, string) {
-		pattern = normalizeHost(pattern)
-		if pattern == "" {
-			return nil, "empty domain"
-		}
-		return compileDomainMatcher(pattern), ""
+		return compileDomainMatcher(normalizeHost(pattern), domainMatchExact)
 	}},
 	{"suffix", func(pattern string, _ GeoLoader) (hostMatcher, string) {
-		return compileSuffixMatcher(normalizeHost(pattern))
+		return compileDomainMatcher(normalizeHost(pattern), domainMatchSuffix)
 	}},
 	{"cidr", func(pattern string, _ GeoLoader) (hostMatcher, string) {
-		pattern = strings.TrimSpace(pattern)
-		if strings.Contains(pattern, "/") {
-			_, ipnet, err := net.ParseCIDR(pattern)
-			if err != nil {
-				return nil, fmt.Sprintf("invalid CIDR address: %s", pattern)
-			}
-			return &cidrMatcher{ipnet}, ""
-		}
-		if ip := net.ParseIP(pattern); ip != nil {
-			return &ipMatcher{ip}, ""
-		}
-		return nil, fmt.Sprintf("invalid CIDR or IP address: %s", pattern)
+		return compileIPMatcher(strings.TrimSpace(pattern))
 	}},
 	{"geoip", func(pattern string, geoLoader GeoLoader) (hostMatcher, string) {
 		return compileGeoIPMatcher(normalizeHost(strings.TrimSpace(pattern)), geoLoader)
@@ -103,17 +87,7 @@ func exprMatcherOptions() []expr.Option {
 	for _, mf := range matcherFuncs {
 		name := mf.Name
 		fn := func(params ...any) (any, error) {
-			m := params[0].(*compiledMatcher)
-			switch v := params[1].(type) {
-			case *Env:
-				return m.Matcher.Match(v.Dst.hostInfo), nil
-			case Dst:
-				return m.Matcher.Match(v.hostInfo), nil
-			case string:
-				return m.Matcher.Match(hostInfoFromString(v)), nil
-			default:
-				return false, fmt.Errorf("%s: unsupported argument type %T", name, v)
-			}
+			return runMatcher(name, params...)
 		}
 		types := []any{
 			new(func(*compiledMatcher, *Env) bool),
@@ -123,6 +97,29 @@ func exprMatcherOptions() []expr.Option {
 		opts = append(opts, expr.Function(name, fn, types...))
 	}
 	return opts
+}
+
+func runMatcher(name string, params ...any) (bool, error) {
+	if len(params) != 2 {
+		return false, fmt.Errorf("%s: expected a matcher and target", name)
+	}
+	m, ok := params[0].(*compiledMatcher)
+	if !ok || m == nil || m.Matcher == nil {
+		return false, fmt.Errorf("%s: invalid matcher", name)
+	}
+	switch v := params[1].(type) {
+	case *Env:
+		if v == nil {
+			return false, fmt.Errorf("%s: nil environment", name)
+		}
+		return m.Matcher.Match(v.Dst.hostInfo), nil
+	case Dst:
+		return m.Matcher.Match(v.hostInfo), nil
+	case string:
+		return m.Matcher.Match(hostInfoFromString(v)), nil
+	default:
+		return false, fmt.Errorf("%s: unsupported argument type %T", name, v)
+	}
 }
 
 // matcherVisitor is an expr patcher that:
@@ -160,6 +157,12 @@ func (v *matcherVisitor) Visit(node *ast.Node) {
 	if !ok {
 		v.Err = fmt.Sprintf("%s(): the pattern (first argument) must be a string literal", mf.Name)
 		return
+	}
+	if len(call.Arguments) == 2 {
+		if _, nilTarget := call.Arguments[1].(*ast.NilNode); nilTarget {
+			v.Err = fmt.Sprintf("%s(): the second argument cannot be nil", mf.Name)
+			return
+		}
 	}
 	key := matcherKey{mf.Name, lit.Value}
 	cm, ok := v.Table.Matchers[key]

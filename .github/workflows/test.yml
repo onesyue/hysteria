@@ -2,11 +2,13 @@ name: "Tests"
 
 on:
   push:
-    branches:
-      - master
   pull_request:
-    branches:
-      - master
+  workflow_dispatch:
+
+
+# Least privilege (W8.2, 2026-10-17): read-only token unless a job widens it.
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -15,17 +17,39 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check out private quic-go dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: onesyue/quic-go
+          ref: a78f54481334b6e050ef1bb6768304b112134ae0
+          path: .ci/quic-go
+          ssh-key: ${{ secrets.QUIC_GO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Check supply-chain contracts
+        run: python3 scripts/ci/check_supply_chain.py
+
+      - name: Test supply-chain guard
+        run: python3 -m unittest scripts.ci.test_check_supply_chain
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27"
-          check-latest: true
+          go-version: "1.27.5"
+          cache-dependency-path: |
+            core/go.sum
+            extras/go.sum
+            app/go.sum
+
+      - name: Use checked-out private dependency
+        run: go work edit -replace=github.com/apernet/quic-go=./.ci/quic-go
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          version: "0.12.0"
           enable-cache: true
 
       - name: Install Python dependencies
@@ -43,7 +67,7 @@ jobs:
           echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
 
       - name: Install gofumpt
-        run: go install mvdan.cc/gofumpt@latest
+        run: go install mvdan.cc/gofumpt@v0.11.0
 
       - name: Check format
         run: python hyperbole.py format-check

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -19,22 +20,27 @@ const (
 	geckoMaxReassembly = 4096
 	geckoMaxPerSource  = 8
 
-	geckoBufferSize = 2048
+	geckoBufferSize = udpBufferSize
+	geckoOverhead   = smSaltLen + geckoHeaderSize
 
 	geckoDefaultMinPacket = 512
 	geckoDefaultMaxPacket = 1200
 )
 
+// GeckoOptions sets the Salamander key and the wire sizes of outgoing
+// long-header fragments, including salt and framing. Zero sizes default to
+// 512 and 1200 bytes. Short-header packets use Salamander directly.
 type GeckoOptions struct {
-	Password      []byte
+	Password      []byte // Salamander PSK, 4 to 1024 bytes.
 	MinPacketSize int
 	MaxPacketSize int
 }
 
+// WrapPacketConnGecko wraps conn with Gecko over Salamander. Long-header
+// packets larger than 8 * (MaxPacketSize - 13) bytes return io.ErrShortBuffer
+// before the first fragment is written. Reads discard packets that do not
+// fit the caller's buffer. An empty read buffer returns io.ErrShortBuffer.
 func WrapPacketConnGecko(conn net.PacketConn, opts GeckoOptions) (net.PacketConn, error) {
-	if len(opts.Password) == 0 {
-		return nil, errors.New("gecko: password is required")
-	}
 	minPkt, maxPkt := opts.MinPacketSize, opts.MaxPacketSize
 	if minPkt == 0 {
 		minPkt = geckoDefaultMinPacket
@@ -42,7 +48,7 @@ func WrapPacketConnGecko(conn net.PacketConn, opts GeckoOptions) (net.PacketConn
 	if maxPkt == 0 {
 		maxPkt = geckoDefaultMaxPacket
 	}
-	if minPkt <= 0 || minPkt > maxPkt || maxPkt > geckoBufferSize {
+	if minPkt <= 0 || minPkt > maxPkt || maxPkt <= geckoOverhead || maxPkt > geckoBufferSize {
 		return nil, errors.New("gecko: invalid min/max packet size")
 	}
 	inner, err := WrapPacketConnSalamander(conn, opts.Password)
@@ -110,16 +116,18 @@ func (g *geckoPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (g *geckoPacketConn) writeFragmented(p []byte, addr net.Addr) (int, error) {
-	chunks := randomFragmentChunks()
-	chunkSize := len(p) / chunks
+	// Check capacity before emitting any part of the message. Spread the
+	// remainder across chunks so the last frame cannot exceed maxPkt.
+	capacity := g.maxPkt - geckoOverhead
+	if len(p) > geckoMaxFragmentChunks*capacity {
+		return 0, io.ErrShortBuffer
+	}
+	lo := max(geckoMinFragmentChunks, (len(p)+capacity-1)/capacity)
+	hi := max(geckoMinFragmentChunks, min(len(p), geckoMaxFragmentChunks))
+	chunks := lo + randIntn(hi-lo+1)
 	msgID := uint8(g.msgID.Add(1))
 	for i := range chunks {
-		start := i * chunkSize
-		end := len(p)
-		if i < chunks-1 {
-			end = start + chunkSize
-		}
-		chunk := p[start:end]
+		chunk := p[i*len(p)/chunks : (i+1)*len(p)/chunks]
 		padLen := g.randomPadLen(len(chunk))
 		buf := make([]byte, geckoHeaderSize+int(padLen)+len(chunk))
 		n, err := encodeFrame(frameHeader{
@@ -139,19 +147,11 @@ func (g *geckoPacketConn) writeFragmented(p []byte, addr net.Addr) (int, error) 
 }
 
 // randomPadLen picks padding so the final UDP datagram (Salamander salt +
-// header + padding + chunk) falls within [minPkt, maxPkt]. If the chunk alone
-// already exceeds maxPkt, no padding is added.
+// header + padding + chunk) falls within [minPkt, maxPkt].
 func (g *geckoPacketConn) randomPadLen(chunkLen int) uint16 {
-	base := smSaltLen + geckoHeaderSize + chunkLen
+	base := geckoOverhead + chunkLen
 	lo := max(g.minPkt, base)
-	if lo > g.maxPkt {
-		return 0
-	}
 	return uint16(lo - base + randIntn(g.maxPkt-lo+1))
-}
-
-func randomFragmentChunks() int {
-	return geckoMinFragmentChunks + randIntn(geckoMaxFragmentChunks-geckoMinFragmentChunks+1)
 }
 
 // randIntn returns a uniform random int in [0, n).
@@ -167,6 +167,9 @@ func randIntn(n int) int {
 // --- Receive path ---
 
 func (g *geckoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if len(p) == 0 {
+		return 0, nil, io.ErrShortBuffer
+	}
 	g.readMu.Lock()
 	defer g.readMu.Unlock()
 	buf := g.readBuf
@@ -175,20 +178,23 @@ func (g *geckoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			return 0, addr, err
 		}
-		if n <= 0 {
+		if n <= 0 || n > smMaxPayload {
 			continue
 		}
 		// Top bit set → Gecko fragment frame; clear → short-header packet
 		// or garbage, passed through for QUIC to handle.
 		if buf[0]&0x80 == 0 {
+			if n > len(p) {
+				continue
+			}
 			return copy(p, buf[:n]), addr, nil
 		}
 		h, payload, decErr := decodeFrame(buf[:n])
-		if decErr != nil {
+		if decErr != nil || addr == nil {
 			// Malformed frame; drop silently.
 			continue
 		}
-		out, ready := g.acceptChunk(addr, h, payload)
+		out, ready := g.acceptChunk(addr, h, payload, len(p))
 		if !ready {
 			continue
 		}
@@ -196,7 +202,7 @@ func (g *geckoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (g *geckoPacketConn) acceptChunk(addr net.Addr, h frameHeader, payload []byte) ([]byte, bool) {
+func (g *geckoPacketConn) acceptChunk(addr net.Addr, h frameHeader, payload []byte, maxLen int) ([]byte, bool) {
 	key := reassemblyKey{addr: addr.String(), msgID: h.msgID}
 
 	g.mu.Lock()
@@ -235,16 +241,26 @@ func (g *geckoPacketConn) acceptChunk(addr net.Addr, h frameHeader, payload []by
 		return nil, false
 	}
 
+	g.dropEntryLocked(key)
 	total := 0
+	hasEmpty := false
 	for _, c := range e.chunks {
 		total += len(c)
+		hasEmpty = hasEmpty || len(c) == 0
+	}
+	if total > maxLen {
+		return nil, false
+	}
+	// Empty chunks are only valid when a tiny packet fits entirely in
+	// the final chunk and is shorter than the number of fragments.
+	if hasEmpty && (total >= len(e.chunks) || total != len(e.chunks[len(e.chunks)-1])) {
+		return nil, false
 	}
 	out := make([]byte, total)
 	off := 0
 	for _, c := range e.chunks {
 		off += copy(out[off:], c)
 	}
-	g.dropEntryLocked(key)
 	return out, true
 }
 

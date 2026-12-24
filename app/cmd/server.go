@@ -86,6 +86,7 @@ type serverConfig struct {
 	SpeedTest             bool                        `mapstructure:"speedTest"`
 	DisableUDP            bool                        `mapstructure:"disableUDP"`
 	UDPIdleTimeout        time.Duration               `mapstructure:"udpIdleTimeout"`
+	MaxUDPSessions        int                         `mapstructure:"maxUDPSessions"`
 	Auth                  serverConfigAuth            `mapstructure:"auth"`
 	Resolver              serverConfigResolver        `mapstructure:"resolver"`
 	Sniff                 serverConfigSniff           `mapstructure:"sniff"`
@@ -173,6 +174,7 @@ type serverConfigQUIC struct {
 	InitConnectionReceiveWindow uint64        `mapstructure:"initConnReceiveWindow"`
 	MaxConnectionReceiveWindow  uint64        `mapstructure:"maxConnReceiveWindow"`
 	MaxIdleTimeout              time.Duration `mapstructure:"maxIdleTimeout"`
+	KeepAlivePeriod             time.Duration `mapstructure:"keepAlivePeriod"`
 	MaxIncomingStreams          int64         `mapstructure:"maxIncomingStreams"`
 	DisablePathMTUDiscovery     bool          `mapstructure:"disablePathMTUDiscovery"`
 	DisableStatelessReset       bool          `mapstructure:"disableStatelessReset"`
@@ -1210,13 +1212,14 @@ func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
 		InitialConnectionReceiveWindow: c.QUIC.InitConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     c.QUIC.MaxConnectionReceiveWindow,
 		MaxIdleTimeout:                 c.QUIC.MaxIdleTimeout,
+		KeepAlivePeriod:                c.QUIC.KeepAlivePeriod,
 		MaxIncomingStreams:             c.QUIC.MaxIncomingStreams,
 		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery,
 		DisableStatelessReset:          c.QUIC.DisableStatelessReset,
 		// See the client side: Mimic and GSO are mutually exclusive.
 		DisableGSO: c.Mimic.Enabled,
 	}
-	return nil
+	return hyConfig.QUICConfig.ValidateIdleSettings()
 }
 
 func serverConfigOutboundDirectToOutbound(c serverConfigOutboundDirect) (outbounds.PluggableOutbound, error) {
@@ -1469,6 +1472,7 @@ func (c *serverConfig) fillDisableUDP(hyConfig *server.Config) error {
 
 func (c *serverConfig) fillUDPIdleTimeout(hyConfig *server.Config) error {
 	hyConfig.UDPIdleTimeout = c.UDPIdleTimeout
+	hyConfig.MaxUDPSessions = c.MaxUDPSessions
 	return nil
 }
 
@@ -1682,9 +1686,9 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 func (c *serverConfig) Config() (*server.Config, error) {
 	hyConfig := &server.Config{}
 	fillers := []func(*server.Config) error{
+		c.fillQUICConfig,
 		c.fillConn,
 		c.fillTLSConfig,
-		c.fillQUICConfig,
 		c.fillRequestHook,
 		c.fillOutboundConfig,
 		c.fillCongestionConfig,

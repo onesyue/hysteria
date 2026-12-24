@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/apernet/hysteria/core/v2/errors"
 
@@ -26,7 +27,104 @@ const (
 	maxVarInt2 = 16383
 	maxVarInt4 = 1073741823
 	maxVarInt8 = 4611686018427387903
+
+	tcpFrameBufSize     = 1536
+	coalescedReqBufSize = 4096
 )
+
+var (
+	tcpFrameBufPool = sync.Pool{
+		New: func() any {
+			var b [tcpFrameBufSize]byte
+			return &b
+		},
+	}
+	coalescedReqBufPool = sync.Pool{
+		New: func() any {
+			var b [coalescedReqBufSize]byte
+			return &b
+		},
+	}
+)
+
+// readVarintFromFirst decodes a QUIC varint whose leading byte has already been
+// read, reading any remaining bytes into scratch (which must have len >= 7 and
+// belong to a pooled buffer so io.ReadFull does not escape a stack slice).
+func readVarintFromFirst(r io.Reader, first byte, scratch []byte) (uint64, error) {
+	l := 1 << (first >> 6)
+	v := uint64(first & 0x3f)
+	if l == 1 {
+		return v, nil
+	}
+	if br, ok := r.(io.ByteReader); ok {
+		for range l - 1 {
+			b, err := br.ReadByte()
+			if err != nil {
+				return 0, err
+			}
+			v = (v << 8) | uint64(b)
+		}
+		return v, nil
+	}
+	if _, err := io.ReadFull(r, scratch[:l-1]); err != nil {
+		return 0, err
+	}
+	for _, b := range scratch[:l-1] {
+		v = (v << 8) | uint64(b)
+	}
+	return v, nil
+}
+
+// readVarint reads a QUIC varint without allocating a quicvarint.NewReader
+// wrapper or a 1-byte heap buffer when r does not implement io.ByteReader
+// (such as *utils.QStream / *quic.Stream). scratch must have len >= 8.
+func readVarint(r io.Reader, scratch []byte) (uint64, error) {
+	if br, ok := r.(io.ByteReader); ok {
+		return quicvarint.Read(br)
+	}
+	if _, err := io.ReadFull(r, scratch[:1]); err != nil {
+		return 0, err
+	}
+	return readVarintFromFirst(r, scratch[0], scratch[1:8])
+}
+
+func discardBytes(r io.Reader, n int, scratch []byte) error {
+	for n > 0 {
+		chunk := min(n, len(scratch))
+		if _, err := io.ReadFull(r, scratch[:chunk]); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
+func readPayloadAndPadding(r io.Reader, nPayload int, buf []byte) (string, error) {
+	if _, err := io.ReadFull(r, buf[:nPayload+1]); err != nil {
+		return "", err
+	}
+	paddingLen, err := readVarintFromFirst(r, buf[nPayload], buf[nPayload+1:nPayload+8])
+	if err != nil {
+		return "", err
+	}
+	if paddingLen > MaxPaddingLength {
+		return "", errors.ProtocolError{Message: "invalid padding length"}
+	}
+	nPad := int(paddingLen)
+	if nPayload+nPad <= len(buf) {
+		if nPad > 0 {
+			if _, err := io.ReadFull(r, buf[nPayload:nPayload+nPad]); err != nil {
+				return "", err
+			}
+		}
+		return string(buf[:nPayload]), nil
+	}
+	s := string(buf[:nPayload])
+	if err := discardBytes(r, nPad, buf); err != nil {
+		return "", err
+	}
+	return s, nil
+}
 
 // TCPRequest format:
 // 0x401 (QUIC varint)
@@ -36,50 +134,96 @@ const (
 // Padding (bytes)
 
 func ReadTCPRequest(r io.Reader) (string, error) {
-	bReader := quicvarint.NewReader(r)
-	addrLen, err := quicvarint.Read(bReader)
+	bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+	defer tcpFrameBufPool.Put(bufp)
+
+	addrLen, err := readVarint(r, bufp[:8])
 	if err != nil {
 		return "", err
 	}
 	if addrLen == 0 || addrLen > MaxAddressLength {
 		return "", errors.ProtocolError{Message: "invalid address length"}
 	}
-	addrBuf := make([]byte, addrLen)
-	_, err = io.ReadFull(r, addrBuf)
-	if err != nil {
-		return "", err
+	nAddr := int(addrLen)
+	if nAddr+8 <= tcpFrameBufSize {
+		return readPayloadAndPadding(r, nAddr, bufp[:])
 	}
-	paddingLen, err := quicvarint.Read(bReader)
-	if err != nil {
-		return "", err
+	if nAddr+8 <= coalescedReqBufSize {
+		largep := coalescedReqBufPool.Get().(*[coalescedReqBufSize]byte)
+		defer coalescedReqBufPool.Put(largep)
+		return readPayloadAndPadding(r, nAddr, largep[:])
 	}
-	if paddingLen > MaxPaddingLength {
-		return "", errors.ProtocolError{Message: "invalid padding length"}
-	}
-	if paddingLen > 0 {
-		_, err = io.CopyN(io.Discard, r, int64(paddingLen))
-		if err != nil {
-			return "", err
-		}
-	}
-	return string(addrBuf), nil
+	buf := make([]byte, nAddr+8)
+	return readPayloadAndPadding(r, nAddr, buf)
+}
+
+func tcpRequestSize(addrLen, paddingLen int) int {
+	return int(quicvarint.Len(FrameTypeTCPRequest)) +
+		int(quicvarint.Len(uint64(addrLen))) + addrLen +
+		int(quicvarint.Len(uint64(paddingLen))) + paddingLen
+}
+
+func putTCPRequest(dst []byte, addr string, paddingLen int) int {
+	i := varintPut(dst, FrameTypeTCPRequest)
+	i += varintPut(dst[i:], uint64(len(addr)))
+	i += copy(dst[i:], addr)
+	i += varintPut(dst[i:], uint64(paddingLen))
+	fillRandomPadding(dst[i : i+paddingLen])
+	return i + paddingLen
 }
 
 func WriteTCPRequest(w io.Writer, addr string) error {
-	padding := tcpRequestPadding.String()
-	paddingLen := len(padding)
-	addrLen := len(addr)
-	sz := int(quicvarint.Len(FrameTypeTCPRequest)) +
-		int(quicvarint.Len(uint64(addrLen))) + addrLen +
-		int(quicvarint.Len(uint64(paddingLen))) + paddingLen
+	paddingLen := tcpRequestPadding.randLen()
+	sz := tcpRequestSize(len(addr), paddingLen)
+	if sz <= tcpFrameBufSize {
+		bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+		n := putTCPRequest(bufp[:sz], addr, paddingLen)
+		_, err := w.Write(bufp[:n])
+		tcpFrameBufPool.Put(bufp)
+		return err
+	}
 	buf := make([]byte, sz)
-	i := varintPut(buf, FrameTypeTCPRequest)
-	i += varintPut(buf[i:], uint64(addrLen))
-	i += copy(buf[i:], addr)
-	i += varintPut(buf[i:], uint64(paddingLen))
-	copy(buf[i:], padding)
-	_, err := w.Write(buf)
+	n := putTCPRequest(buf, addr, paddingLen)
+	_, err := w.Write(buf[:n])
 	return err
+}
+
+// WriteTCPRequestCoalesced encodes [TCPRequest(addr) || payload] and writes
+// both in a single w.Write call. It returns the number of payload bytes
+// written and any unwritten suffix of the TCPRequest frame if w.Write stopped
+// before completing the request header.
+func WriteTCPRequestCoalesced(w io.Writer, addr string, payload []byte) (payloadWritten int, unsentReq []byte, err error) {
+	paddingLen := tcpRequestPadding.randLen()
+	reqLen := tcpRequestSize(len(addr), paddingLen)
+	total := reqLen + len(payload)
+	if total <= coalescedReqBufSize {
+		bufp := coalescedReqBufPool.Get().(*[coalescedReqBufSize]byte)
+		putTCPRequest(bufp[:reqLen], addr, paddingLen)
+		copy(bufp[reqLen:total], payload)
+		nw, err := w.Write(bufp[:total])
+		if nw < 0 {
+			nw = 0
+		}
+		if nw < reqLen {
+			unsent := make([]byte, reqLen-nw)
+			copy(unsent, bufp[nw:reqLen])
+			coalescedReqBufPool.Put(bufp)
+			return 0, unsent, err
+		}
+		coalescedReqBufPool.Put(bufp)
+		return min(len(payload), nw-reqLen), nil, err
+	}
+	buf := make([]byte, total)
+	putTCPRequest(buf[:reqLen], addr, paddingLen)
+	copy(buf[reqLen:], payload)
+	nw, err := w.Write(buf)
+	if nw < 0 {
+		nw = 0
+	}
+	if nw < reqLen {
+		return 0, buf[nw:reqLen], err
+	}
+	return min(len(payload), nw-reqLen), nil, err
 }
 
 // TCPResponse format:
@@ -90,60 +234,87 @@ func WriteTCPRequest(w io.Writer, addr string) error {
 // Padding (bytes)
 
 func ReadTCPResponse(r io.Reader) (bool, string, error) {
-	var status [1]byte
-	if _, err := io.ReadFull(r, status[:]); err != nil {
+	bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+	defer tcpFrameBufPool.Put(bufp)
+
+	if _, err := io.ReadFull(r, bufp[:2]); err != nil {
 		return false, "", err
 	}
-	bReader := quicvarint.NewReader(r)
-	msgLen, err := quicvarint.Read(bReader)
+	ok := bufp[0] == 0
+	msgLen, err := readVarintFromFirst(r, bufp[1], bufp[2:9])
 	if err != nil {
 		return false, "", err
 	}
 	if msgLen > MaxMessageLength {
 		return false, "", errors.ProtocolError{Message: "invalid message length"}
 	}
-	var msgBuf []byte
-	// No message is fine
-	if msgLen > 0 {
-		msgBuf = make([]byte, msgLen)
-		_, err = io.ReadFull(r, msgBuf)
+	nMsg := int(msgLen)
+	if nMsg == 0 {
+		paddingLen, err := readVarint(r, bufp[:8])
 		if err != nil {
 			return false, "", err
 		}
+		if paddingLen > MaxPaddingLength {
+			return false, "", errors.ProtocolError{Message: "invalid padding length"}
+		}
+		if err := discardBytes(r, int(paddingLen), bufp[:]); err != nil {
+			return false, "", err
+		}
+		return ok, "", nil
 	}
-	paddingLen, err := quicvarint.Read(bReader)
+	if nMsg+8 <= tcpFrameBufSize {
+		msg, err := readPayloadAndPadding(r, nMsg, bufp[:])
+		if err != nil {
+			return false, "", err
+		}
+		return ok, msg, nil
+	}
+	if nMsg+8 <= coalescedReqBufSize {
+		largep := coalescedReqBufPool.Get().(*[coalescedReqBufSize]byte)
+		defer coalescedReqBufPool.Put(largep)
+		msg, err := readPayloadAndPadding(r, nMsg, largep[:])
+		if err != nil {
+			return false, "", err
+		}
+		return ok, msg, nil
+	}
+	buf := make([]byte, nMsg+8)
+	msg, err := readPayloadAndPadding(r, nMsg, buf)
 	if err != nil {
 		return false, "", err
 	}
-	if paddingLen > MaxPaddingLength {
-		return false, "", errors.ProtocolError{Message: "invalid padding length"}
+	return ok, msg, nil
+}
+
+func putTCPResponse(dst []byte, ok bool, msg string, paddingLen int) int {
+	if ok {
+		dst[0] = 0
+	} else {
+		dst[0] = 1
 	}
-	if paddingLen > 0 {
-		_, err = io.CopyN(io.Discard, r, int64(paddingLen))
-		if err != nil {
-			return false, "", err
-		}
-	}
-	return status[0] == 0, string(msgBuf), nil
+	i := 1
+	i += varintPut(dst[i:], uint64(len(msg)))
+	i += copy(dst[i:], msg)
+	i += varintPut(dst[i:], uint64(paddingLen))
+	fillRandomPadding(dst[i : i+paddingLen])
+	return i + paddingLen
 }
 
 func WriteTCPResponse(w io.Writer, ok bool, msg string) error {
-	padding := tcpResponsePadding.String()
-	paddingLen := len(padding)
+	paddingLen := tcpResponsePadding.randLen()
 	msgLen := len(msg)
 	sz := 1 + int(quicvarint.Len(uint64(msgLen))) + msgLen +
 		int(quicvarint.Len(uint64(paddingLen))) + paddingLen
-	buf := make([]byte, sz)
-	if ok {
-		buf[0] = 0
-	} else {
-		buf[0] = 1
+	if sz <= tcpFrameBufSize {
+		bufp := tcpFrameBufPool.Get().(*[tcpFrameBufSize]byte)
+		n := putTCPResponse(bufp[:sz], ok, msg, paddingLen)
+		_, err := w.Write(bufp[:n])
+		tcpFrameBufPool.Put(bufp)
+		return err
 	}
-	i := varintPut(buf[1:], uint64(msgLen))
-	i += copy(buf[1+i:], msg)
-	i += varintPut(buf[1+i:], uint64(paddingLen))
-	copy(buf[1+i:], padding)
-	_, err := w.Write(buf)
+	buf := make([]byte, sz)
+	n := putTCPResponse(buf, ok, msg, paddingLen)
+	_, err := w.Write(buf[:n])
 	return err
 }
 
@@ -196,6 +367,9 @@ func ParseUDPMessage(msg []byte) (*UDPMessage, error) {
 // ParseUDPMessageReuseAddr is like ParseUDPMessage, but uses lastAddr as the
 // address when the two are equal, instead of allocating a new string.
 func ParseUDPMessageReuseAddr(msg []byte, lastAddr string) (*UDPMessage, error) {
+	if len(msg) == 0 {
+		return nil, io.EOF
+	}
 	if len(msg) < 8 {
 		return nil, io.ErrUnexpectedEOF
 	}

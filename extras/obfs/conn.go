@@ -1,6 +1,7 @@
 package obfs
 
 import (
+	"io"
 	"net"
 	"sync"
 	"syscall"
@@ -9,9 +10,9 @@ import (
 
 const udpBufferSize = 2048 // QUIC packets are at most 1500 bytes long, so 2k should be more than enough
 
-// obfuscator wraps a per-packet, length-preserving cipher.
+// obfuscator transforms a packet using separate input and output buffers.
 // Obfuscate / Deobfuscate return the number of bytes written to out.
-// If a packet is not valid, the methods should return 0.
+// Invalid packets and insufficient output space return 0.
 type obfuscator interface {
 	Obfuscate(in, out []byte) int
 	Deobfuscate(in, out []byte) int
@@ -55,9 +56,10 @@ type obfsPacketConnUDP struct {
 // obfuscation/deobfuscation.
 func wrapPacketConn(conn net.PacketConn, ob obfuscator) net.PacketConn {
 	opc := &obfsPacketConn{
-		Conn:     conn,
-		Obfs:     ob,
-		readBuf:  make([]byte, udpBufferSize),
+		Conn: conn,
+		Obfs: ob,
+		// A spare byte distinguishes truncated datagrams from exact fits.
+		readBuf:  make([]byte, udpBufferSize+1),
 		writeBuf: make([]byte, udpBufferSize),
 	}
 	if udpConn, ok := conn.(udpLikePacketConn); ok {
@@ -70,15 +72,17 @@ func wrapPacketConn(conn net.PacketConn, ob obfuscator) net.PacketConn {
 	}
 }
 
-func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+func (c *obfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if len(p) == 0 {
+		return 0, nil, io.ErrShortBuffer
+	}
 	for {
 		c.readMutex.Lock()
-		n, addr, err = c.Conn.ReadFrom(c.readBuf)
-		if n <= 0 {
-			c.readMutex.Unlock()
-			return n, addr, err
+		size, addr, err := c.Conn.ReadFrom(c.readBuf)
+		n := 0
+		if size > 0 && size <= udpBufferSize {
+			n = c.Obfs.Deobfuscate(c.readBuf[:size], p)
 		}
-		n = c.Obfs.Deobfuscate(c.readBuf[:n], p)
 		c.readMutex.Unlock()
 		if n > 0 || err != nil {
 			return n, addr, err
@@ -87,15 +91,24 @@ func (c *obfsPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	}
 }
 
-func (c *obfsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	c.writeMutex.Lock()
-	nn := c.Obfs.Obfuscate(p, c.writeBuf)
-	_, err = c.Conn.WriteTo(c.writeBuf[:nn], addr)
-	c.writeMutex.Unlock()
-	if err == nil {
-		n = len(p)
+func (c *obfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return n, err
+	c.writeMutex.Lock()
+	defer c.writeMutex.Unlock()
+	size := c.Obfs.Obfuscate(p, c.writeBuf)
+	if size == 0 {
+		return 0, io.ErrShortBuffer
+	}
+	n, err := c.Conn.WriteTo(c.writeBuf[:size], addr)
+	if err != nil {
+		return 0, err
+	}
+	if n != size {
+		return 0, io.ErrShortWrite
+	}
+	return len(p), nil
 }
 
 func (c *obfsPacketConn) Close() error {

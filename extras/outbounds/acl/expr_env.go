@@ -66,9 +66,15 @@ func clientAddrPort(addr net.Addr) (netip.Addr, uint16) {
 	case nil:
 		return netip.Addr{}, 0
 	case *net.UDPAddr:
+		if a == nil || a.Port < 0 || a.Port > 65535 {
+			return netip.Addr{}, 0
+		}
 		ap := a.AddrPort()
 		return ap.Addr().Unmap(), ap.Port()
 	case *net.TCPAddr:
+		if a == nil || a.Port < 0 || a.Port > 65535 {
+			return netip.Addr{}, 0
+		}
 		ap := a.AddrPort()
 		return ap.Addr().Unmap(), ap.Port()
 	default:
@@ -80,7 +86,10 @@ func clientAddrPort(addr net.Addr) (netip.Addr, uint16) {
 		if err != nil {
 			return netip.Addr{}, 0
 		}
-		p, _ := strconv.ParseUint(port, 10, 16)
+		p, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return netip.Addr{}, 0
+		}
 		return ip.Unmap(), uint16(p)
 	}
 }
@@ -88,6 +97,9 @@ func clientAddrPort(addr net.Addr) (netip.Addr, uint16) {
 // newEnv builds the expression environment for a request.
 // req.Host must already be normalized.
 func newEnv(req *Request, clientIP netip.Addr, clientPort uint16) *Env {
+	if req == nil {
+		return &Env{}
+	}
 	env := &Env{
 		Proto: req.Proto.String(),
 		Auth:  Auth{ID: req.AuthID},
@@ -95,16 +107,18 @@ func newEnv(req *Request, clientIP netip.Addr, clientPort uint16) *Env {
 			Port: int(clientPort),
 		},
 	}
+	host := HostInfo{Name: req.Host, IPv4: req.IPv4, IPv6: req.IPv6}
+	if req.IPv4 == nil && req.IPv6 == nil {
+		// A pipeline without a resolver still has an IP for literal hosts.
+		// Keep dst.ipv4 and dst.ipv6 reserved for actual resolver results.
+		host = hostInfoFromString(req.Host)
+	}
 	env.Dst = Dst{
-		Host: req.Host,
-		Port: int(req.Port),
-		IPv4: ipString(req.IPv4),
-		IPv6: ipString(req.IPv6),
-		hostInfo: HostInfo{
-			Name: req.Host,
-			IPv4: req.IPv4,
-			IPv6: req.IPv6,
-		},
+		Host:     req.Host,
+		Port:     int(req.Port),
+		IPv4:     ipString(req.IPv4),
+		IPv6:     ipString(req.IPv6),
+		hostInfo: host,
 	}
 	if clientIP.IsValid() {
 		env.Client.IP = clientIP.String()

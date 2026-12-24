@@ -2,8 +2,32 @@ package errors
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 )
+
+// A nil pointer stored in an error interface is non-nil. Calling a value
+// receiver through such a pointer panics before the method is entered.
+func nonNil(err error) error {
+	if v := reflect.ValueOf(err); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	return err
+}
+
+func formatCause(prefix, fallback string, cause error) (message string) {
+	if cause == nil {
+		return fallback
+	}
+	// A wrapper such as errors.Join can still call Error on a typed nil.
+	// Keep the outer message without replacing the original cause in Unwrap.
+	defer func() {
+		if recover() != nil {
+			message = fallback
+		}
+	}()
+	return prefix + ": " + cause.Error()
+}
 
 // ConfigError is returned when a configuration field is invalid.
 type ConfigError struct {
@@ -21,11 +45,11 @@ type ConnectError struct {
 }
 
 func (c ConnectError) Error() string {
-	return "connect error: " + c.Err.Error()
+	return formatCause("connect error", "连接失败", c.Unwrap())
 }
 
 func (c ConnectError) Unwrap() error {
-	return c.Err
+	return nonNil(c.Err)
 }
 
 // AuthError is returned when the client fails to authenticate with the server.
@@ -53,15 +77,11 @@ type ClosedError struct {
 }
 
 func (c ClosedError) Error() string {
-	if c.Err == nil {
-		return "connection closed"
-	} else {
-		return "connection closed: " + c.Err.Error()
-	}
+	return formatCause("connection closed", "connection closed", c.Unwrap())
 }
 
 func (c ClosedError) Unwrap() error {
-	return c.Err
+	return nonNil(c.Err)
 }
 
 // ProtocolError is returned when the server/client runs into an unexpected

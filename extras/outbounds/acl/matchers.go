@@ -38,11 +38,16 @@ type domainMatcher struct {
 	Mode    uint8
 }
 
-func (m *domainMatcher) Match(host HostInfo) bool {
-	name, err := idna.ToUnicode(host.Name)
+func unicodeDomain(name string) string {
+	decoded, err := idna.ToUnicode(name)
 	if err != nil {
-		name = host.Name
+		return name
 	}
+	return decoded
+}
+
+func (m *domainMatcher) Match(host HostInfo) bool {
+	name := unicodeDomain(host.Name)
 	switch m.Mode {
 	case domainMatchExact:
 		return name == m.Pattern
@@ -56,20 +61,28 @@ func (m *domainMatcher) Match(host HostInfo) bool {
 }
 
 func deepMatchRune(str, pattern []rune) bool {
-	for len(pattern) > 0 {
-		switch pattern[0] {
+	// Only the most recent star needs to expand. Recursing into both
+	// alternatives at every star causes exponential work on near misses.
+	i, j, star, retry := 0, 0, -1, 0
+	for i < len(str) {
+		switch {
+		case j < len(pattern) && pattern[j] == '*':
+			star, retry = j, i
+			j++
+		case j < len(pattern) && pattern[j] == str[i]:
+			i++
+			j++
+		case star >= 0:
+			retry++
+			i, j = retry, star+1
 		default:
-			if len(str) == 0 || str[0] != pattern[0] {
-				return false
-			}
-		case '*':
-			return deepMatchRune(str, pattern[1:]) ||
-				(len(str) > 0 && deepMatchRune(str[1:], pattern))
+			return false
 		}
-		str = str[1:]
-		pattern = pattern[1:]
 	}
-	return len(str) == 0 && len(pattern) == 0
+	for j < len(pattern) && pattern[j] == '*' {
+		j++
+	}
+	return j == len(pattern)
 }
 
 type allMatcher struct{}

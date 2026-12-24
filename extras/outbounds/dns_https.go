@@ -40,10 +40,16 @@ func NewDoHResolver(addr string, timeout time.Duration, sni string, insecure boo
 	}
 }
 
-func (r *dohResolver) resolve(reqAddr *AddrEx) {
+func (r *dohResolver) resolve(reqAddr *AddrEx) error {
+	if r == nil || r.Next == nil || r.Resolver == nil {
+		return errMissingOutbound
+	}
+	if reqAddr == nil {
+		return errMissingAddress
+	}
 	if tryParseIP(reqAddr) {
 		// The host is already an IP address, we don't need to resolve it.
-		return
+		return nil
 	}
 	type lookupResult struct {
 		ip  net.IP
@@ -76,19 +82,26 @@ func (r *dohResolver) resolve(reqAddr *AddrEx) {
 	} else if result6.err != nil {
 		reqAddr.ResolveInfo.Err = result6.err
 	}
+	return nil
 }
 
 func (r *dohResolver) TCP(reqAddr *AddrEx) (net.Conn, error) {
-	r.resolve(reqAddr)
+	if err := r.resolve(reqAddr); err != nil {
+		return nil, err
+	}
 	return r.Next.TCP(reqAddr)
 }
 
 func (r *dohResolver) UDP(reqAddr *AddrEx) (UDPConn, error) {
-	r.resolve(reqAddr)
+	if err := r.resolve(reqAddr); err != nil {
+		return nil, err
+	}
 	return r.Next.UDP(reqAddr)
 }
 
 func (r *dohResolver) CheckUDP(reqAddr *AddrEx) error {
-	r.resolve(reqAddr)
+	if err := r.resolve(reqAddr); err != nil {
+		return err
+	}
 	return r.Next.CheckUDP(reqAddr)
 }

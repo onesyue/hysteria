@@ -10,6 +10,8 @@ import (
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 )
 
+var errRedirectUnsupported = errors.New("server port-range listening is only supported on Linux")
+
 func SetupUDPPortRedirect(listenAddr *net.UDPAddr, ports eUtils.PortUnion) (io.Closer, error) {
-	return nil, errors.New("server port-range listening is only supported on Linux")
+	return nil, errRedirectUnsupported
 }

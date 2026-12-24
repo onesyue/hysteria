@@ -7,9 +7,12 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,6 +103,71 @@ func TestRunCertOverwritesExistingFilesWithFlag(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tls.LoadX509KeyPair(certPath, keyPath)
 	require.NoError(t, err)
+}
+
+func TestCertRejectsAliasedOutputs(t *testing.T) {
+	for _, name := range []string{"same path", "hard link", "symbolic link"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			certPath := filepath.Join(dir, "cert")
+			keyPath := filepath.Join(dir, "key")
+			switch name {
+			case "same path":
+				keyPath = dir + "/./cert"
+			case "hard link":
+				require.NoError(t, os.WriteFile(certPath, []byte("original"), 0o600))
+				require.NoError(t, os.Link(certPath, keyPath))
+			case "symbolic link":
+				require.NoError(t, os.WriteFile(certPath, []byte("original"), 0o600))
+				require.NoError(t, os.Symlink(certPath, keyPath))
+			}
+			result, err := runCert(certOptions{
+				Hosts: "test.invalid", CertFile: certPath, KeyFile: keyPath,
+				ValidFor: time.Hour, Overwrite: true,
+			})
+			if err == nil || result != nil {
+				t.Fatal("accepted aliases for certificate and key")
+			}
+			data, err := os.ReadFile(certPath)
+			if name == "same path" {
+				require.ErrorIs(t, err, os.ErrNotExist)
+			} else if err != nil || string(data) != "original" {
+				t.Fatal("modified existing file")
+			}
+		})
+	}
+}
+
+func TestCertMalformedHosts(t *testing.T) {
+	for _, tt := range []struct{ name, input string }{
+		{"bracketed DNS", "[test.invalid]"},
+		{"unmatched bracket", "test.invalid]"},
+		{"line break", "test\n.invalid"},
+		{"embedded space", "test .invalid"},
+		{"port", "test.invalid:443"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseCertHosts(tt.input)
+			if err == nil || strings.Contains(err.Error(), tt.input) {
+				t.Fatal("malformed host accepted or echoed")
+			}
+		})
+	}
+}
+
+type failingReportWriter struct{}
+
+func (failingReportWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestCertReportWriteError(t *testing.T) {
+	dir := t.TempDir()
+	result, err := runCert(certOptions{
+		Hosts: "test.invalid", CertFile: filepath.Join(dir, "cert"), KeyFile: filepath.Join(dir, "key"),
+		ValidFor: time.Hour, Out: failingReportWriter{},
+	})
+	if !errors.Is(err, io.ErrClosedPipe) || result != nil {
+		t.Fatal("lost report write failure")
+	}
 }
 
 func readCertFile(t *testing.T, path string) *x509.Certificate {

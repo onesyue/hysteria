@@ -10,8 +10,11 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/apernet/hysteria/app/v2/internal/proxymux"
+	"github.com/apernet/hysteria/app/v2/internal/proxymux/diagnostics"
 	"github.com/apernet/hysteria/core/v2/client"
 )
 
@@ -25,9 +28,17 @@ type Server struct {
 	AuthFunc    func(username, password string) bool // nil = no authentication
 	AuthRealm   string
 	EventLogger EventLogger
+	diag        diagnostics.Recorder
 
+	clientOnce sync.Once
 	httpClient *http.Client
 }
+
+// EnableDiagnostics starts anonymous request counters for this server.
+func (s *Server) EnableDiagnostics() { s.diag.Enable() }
+
+// Snapshot returns a detached copy of the counters, or zeroes if disabled.
+func (s *Server) Snapshot() diagnostics.Snapshot { return s.diag.Snapshot() }
 
 type EventLogger interface {
 	ConnectRequest(addr net.Addr, reqAddr string)
@@ -49,9 +60,14 @@ func (s *Server) Serve(listener net.Listener) error {
 func (s *Server) dispatch(conn net.Conn) {
 	bufReader := bufio.NewReader(conn)
 	for {
+		// An idle keep-alive close is not a malformed request.
+		if _, err := bufReader.Peek(1); err != nil {
+			_ = conn.Close()
+			return
+		}
 		req, err := http.ReadRequest(bufReader)
 		if err != nil {
-			// Connection error or invalid request
+			s.diag.Malformed()
 			_ = conn.Close()
 			return
 		}
@@ -59,7 +75,8 @@ func (s *Server) dispatch(conn net.Conn) {
 			authOK := false
 			// Check the Proxy-Authorization header
 			pAuth := req.Header.Get("Proxy-Authorization")
-			if strings.HasPrefix(strings.ToLower(pAuth), "basic ") {
+			basic := strings.HasPrefix(strings.ToLower(pAuth), "basic ")
+			if basic {
 				userPass, err := base64.StdEncoding.DecodeString(pAuth[6:])
 				if err == nil {
 					userPassParts := strings.SplitN(string(userPass), ":", 2)
@@ -69,37 +86,24 @@ func (s *Server) dispatch(conn net.Conn) {
 				}
 			}
 			if !authOK {
-				// Proxy authentication required
+				if pAuth != "" && !basic {
+					s.diag.UnsupportedMethod()
+				} else {
+					s.diag.AuthRejected()
+				}
 				_ = sendProxyAuthRequired(conn, req, s.AuthRealm)
 				_ = conn.Close()
 				return
 			}
 		}
 		if req.Method == http.MethodConnect {
+			s.diag.Accepted()
+			// Keep the buffered reader for any pipelined tunnel bytes.
+			var reader io.Reader = conn
 			if bufReader.Buffered() > 0 {
-				// There is still data in the buffered reader.
-				// We need to get it out and put it into a cachedConn,
-				// so that handleConnect can read it.
-				data := make([]byte, bufReader.Buffered())
-				_, err := io.ReadFull(bufReader, data)
-				if err != nil {
-					// Read from buffer failed, is this possible?
-					_ = conn.Close()
-					return
-				}
-				cachedConn := &cachedConn{
-					Conn:   conn,
-					Buffer: *bytes.NewBuffer(data),
-				}
-				s.handleConnect(cachedConn, req)
-			} else {
-				// No data in the buffered reader, we can just pass the original connection.
-				s.handleConnect(conn, req)
+				reader = bufReader
 			}
-			// handleConnect will take over the connection,
-			// i.e. it will not return until the connection is closed.
-			// When it returns, there will be no more requests from this connection,
-			// so we simply exit the loop.
+			s.handleConnect(conn, req, reader)
 			return
 		} else {
 			// handleRequest on the other hand handles one request at a time,
@@ -115,26 +119,7 @@ func (s *Server) dispatch(conn net.Conn) {
 	}
 }
 
-// cachedConn is a net.Conn wrapper that first Read()s from a buffer,
-// and then from the underlying net.Conn when the buffer is drained.
-type cachedConn struct {
-	net.Conn
-	Buffer bytes.Buffer
-}
-
-func (c *cachedConn) Read(b []byte) (int, error) {
-	if c.Buffer.Len() > 0 {
-		n, err := c.Buffer.Read(b)
-		if err == io.EOF {
-			// Buffer is drained, hide it from the caller
-			err = nil
-		}
-		return n, err
-	}
-	return c.Conn.Read(b)
-}
-
-func (s *Server) handleConnect(conn net.Conn, req *http.Request) {
+func (s *Server) handleConnect(conn net.Conn, req *http.Request, localReader io.Reader) {
 	defer conn.Close()
 
 	port := req.URL.Port()
@@ -158,6 +143,7 @@ func (s *Server) handleConnect(conn net.Conn, req *http.Request) {
 	// Dial
 	rConn, err := s.HyClient.TCP(reqAddr)
 	if err != nil {
+		s.diag.DialError(err)
 		_ = sendSimpleResponse(conn, req, http.StatusBadGateway)
 		closeErr = err
 		return
@@ -165,17 +151,12 @@ func (s *Server) handleConnect(conn net.Conn, req *http.Request) {
 	defer rConn.Close()
 
 	// Send 200 OK response and start relaying
-	_ = sendSimpleResponse(conn, req, http.StatusOK)
-	copyErrChan := make(chan error, 2)
-	go func() {
-		_, err := io.Copy(rConn, conn)
-		copyErrChan <- err
-	}()
-	go func() {
-		_, err := io.Copy(conn, rConn)
-		copyErrChan <- err
-	}()
-	closeErr = <-copyErrChan
+	if err := sendSimpleResponse(conn, req, http.StatusOK); err != nil {
+		s.diag.ReplyError()
+		closeErr = err
+		return
+	}
+	closeErr = proxymux.Relay(conn, rConn, localReader)
 }
 
 func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
@@ -190,9 +171,12 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
 	removeExtraHTTPHostPort(req)
 
 	if req.URL.Scheme == "" || req.URL.Host == "" {
+		s.diag.Malformed()
 		_ = sendSimpleResponse(conn, req, http.StatusBadRequest)
 		return false
 	}
+
+	s.diag.Accepted()
 
 	// Request & error log
 	if s.EventLogger != nil {
@@ -205,9 +189,7 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
 		}
 	}()
 
-	if s.httpClient == nil {
-		s.initHTTPClient()
-	}
+	s.clientOnce.Do(s.initHTTPClient)
 
 	// Do the request and send the response back
 	resp, err := s.httpClient.Do(req)
@@ -225,16 +207,36 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
 	}
 
 	closeErr = resp.Write(conn)
+	if closeErr != nil {
+		// Write can fail before it reaches (and closes) the body.
+		_ = resp.Body.Close()
+	}
 	return closeErr == nil && keepAlive
+}
+
+func (s *Server) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// TCP has no context argument. Discard late connections instead of
+	// returning a canceled dial to the transport's idle pool.
+	conn, err := s.HyClient.TCP(addr)
+	if err != nil {
+		s.diag.DialError(err)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		s.diag.DialError(err)
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (s *Server) initHTTPClient() {
 	s.httpClient = &http.Client{
 		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				// HyClient doesn't support context for now
-				return s.HyClient.TCP(addr)
-			},
+			DialContext:           s.dialContext,
 			ResponseHeaderTimeout: httpResponseHeaderTimeout,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

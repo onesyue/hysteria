@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -54,6 +55,9 @@ func NewClientUpdateChecker(currentVersion, platform, architecture, channel stri
 			Timeout: updateCheckTimeout,
 			Transport: &http.Transport{
 				DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+					if hyClient == nil {
+						return nil, errors.New("更新检查缺少隧道客户端")
+					}
 					// Unfortunately HyClient doesn't support context for now
 					return hyClient.TCP(addr)
 				},
@@ -70,6 +74,9 @@ type UpdateResponse struct {
 }
 
 func (uc *UpdateChecker) Check() (*UpdateResponse, error) {
+	if uc == nil || uc.Client == nil {
+		return nil, errors.New("更新检查缺少 HTTP 客户端")
+	}
 	url := fmt.Sprintf(
 		"%s?cver=%s&plat=%s&arch=%s&chan=%s&side=%s",
 		updateCheckEndpoint,

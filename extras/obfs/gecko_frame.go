@@ -34,13 +34,22 @@ type frameHeader struct {
 	totalChunks uint8 // [2, 8]
 }
 
+func (h frameHeader) valid(payloadLen int) bool {
+	if h.totalChunks < geckoMinFragmentChunks || h.totalChunks > geckoMaxFragmentChunks || h.chunkIdx >= h.totalChunks {
+		return false
+	}
+	// Older senders split tiny packets into empty leading chunks and a
+	// nonempty final chunk. Reassembly checks that shape across the message.
+	if payloadLen == 0 && h.chunkIdx == h.totalChunks-1 {
+		return false
+	}
+	return payloadLen <= smMaxPayload-geckoHeaderSize-int(h.padLen)
+}
+
 // encodeFrame writes a frame into out, filling the padding region with random
 // bytes. out must be at least geckoHeaderSize + h.padLen + len(payload) long.
 func encodeFrame(h frameHeader, payload, out []byte) (int, error) {
-	if h.totalChunks < geckoMinFragmentChunks || h.totalChunks > geckoMaxFragmentChunks {
-		return 0, errFrameInvalid
-	}
-	if h.chunkIdx >= h.totalChunks {
+	if !h.valid(len(payload)) {
 		return 0, errFrameInvalid
 	}
 	needed := geckoHeaderSize + int(h.padLen) + len(payload)
@@ -64,7 +73,7 @@ func decodeFrame(in []byte) (frameHeader, []byte, error) {
 	if len(in) < geckoHeaderSize {
 		return frameHeader{}, nil, errFrameTruncated
 	}
-	if in[0]&geckoFlagFragment == 0 {
+	if in[0] != geckoFlagFragment {
 		return frameHeader{}, nil, errFrameInvalid
 	}
 	h := frameHeader{
@@ -73,14 +82,12 @@ func decodeFrame(in []byte) (frameHeader, []byte, error) {
 		totalChunks: in[2] & 0x0f,
 		padLen:      binary.BigEndian.Uint16(in[3:5]),
 	}
-	if h.totalChunks < geckoMinFragmentChunks || h.totalChunks > geckoMaxFragmentChunks {
-		return frameHeader{}, nil, errFrameInvalid
-	}
-	if h.chunkIdx >= h.totalChunks {
-		return frameHeader{}, nil, errFrameInvalid
-	}
-	if geckoHeaderSize+int(h.padLen) > len(in) {
+	offset := geckoHeaderSize + int(h.padLen)
+	if offset > len(in) {
 		return frameHeader{}, nil, errFrameTruncated
 	}
-	return h, in[geckoHeaderSize+int(h.padLen):], nil
+	if !h.valid(len(in) - offset) {
+		return frameHeader{}, nil, errFrameInvalid
+	}
+	return h, in[offset:], nil
 }

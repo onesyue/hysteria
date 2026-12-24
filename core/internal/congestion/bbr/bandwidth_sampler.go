@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/apernet/hysteria/core/v2/internal/congestion/common"
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 )
@@ -137,6 +138,9 @@ func (m *maxAckHeightTracker) Update(
 	ackTime monotime.Time,
 	bytesAcked congestion.ByteCount,
 ) congestion.ByteCount {
+	if ackTime < m.aggregationEpochStartTime || bytesAcked <= 0 || bandwidthEstimate == 0 {
+		return 0
+	}
 	forceNewEpoch := false
 
 	if m.reduceExtraAckedOnBandwidthIncrease && isNewMaxBandwidth {
@@ -186,7 +190,7 @@ func (m *maxAckHeightTracker) Update(
 	expectedBytesAcked := bytesFromBandwidthAndTimeDelta(bandwidthEstimate, aggregationDelta)
 	// Reset the current aggregation epoch as soon as the ack arrival rate is less
 	// than or equal to the max bandwidth.
-	if m.aggregationEpochBytes <= congestion.ByteCount(m.ackAggregationBandwidthThreshold*float64(expectedBytesAcked)) {
+	if m.aggregationEpochBytes <= common.ByteCount(m.ackAggregationBandwidthThreshold*float64(expectedBytesAcked)) {
 		// Reset to start measuring a new aggregation epoch.
 		m.aggregationEpochBytes = bytesAcked
 		m.aggregationEpochStartTime = ackTime
@@ -253,7 +257,7 @@ type recentAckPoints struct {
 
 func (r *recentAckPoints) Update(ackTime monotime.Time, totalBytesAcked congestion.ByteCount) {
 	if ackTime.Before(r.ackPoints[1].ackTime) {
-		r.ackPoints[1].ackTime = ackTime
+		return
 	} else if ackTime.After(r.ackPoints[1].ackTime) {
 		r.ackPoints[0] = r.ackPoints[1]
 		r.ackPoints[1].ackTime = ackTime
@@ -439,6 +443,13 @@ func newCongestionEventSample() *congestionEventSample {
 }
 
 type bandwidthSampler struct {
+	diagnostics *Diagnostics
+
+	// ACKs can be timestamped on receipt and processed after a later send.
+	// Track send and congestion event times separately.
+	lastSentTime  monotime.Time
+	lastEventTime monotime.Time
+
 	// The total number of congestion controlled bytes sent during the connection.
 	totalBytesSent congestion.ByteCount
 
@@ -482,9 +493,6 @@ type bandwidthSampler struct {
 
 	recentAckPoints recentAckPoints
 	a0Candidates    RingBuffer[ackPoint]
-
-	// Maximum number of tracked packets.
-	maxTrackedPackets congestion.ByteCount
 
 	maxAckHeightTracker              *maxAckHeightTracker
 	totalBytesAckedAfterLastAckEvent congestion.ByteCount
@@ -558,12 +566,21 @@ func (b *bandwidthSampler) OnPacketSent(
 	bytesInFlight congestion.ByteCount,
 	isRetransmittable bool,
 ) {
+	if packetNumber < 0 || bytes <= 0 {
+		return
+	}
 	b.lastSentPacket = packetNumber
 
 	if !isRetransmittable {
 		return
 	}
 
+	if sentTime < max(b.lastSentTime, b.lastEventTime) {
+		// Retain the packet for byte accounting only.
+		sentTime = 0
+	} else {
+		b.lastSentTime = sentTime
+	}
 	b.totalBytesSent += bytes
 
 	// If there are no packets in flight, the time at which the new transmission
@@ -572,7 +589,7 @@ func (b *bandwidthSampler) OnPacketSent(
 	// artificially low samples for most packets in flight, but it provides with
 	// samples at important points where we would not have them otherwise, most
 	// importantly at the beginning of the connection.
-	if bytesInFlight == 0 {
+	if bytesInFlight == 0 && !sentTime.IsZero() {
 		b.lastAckedPacketAckTime = sentTime
 		if b.overestimateAvoidance {
 			b.recentAckPoints.Clear()
@@ -587,12 +604,18 @@ func (b *bandwidthSampler) OnPacketSent(
 		b.lastAckedPacketSentTime = sentTime
 	}
 
-	b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
+	inserted := b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
 		sentTime,
 		bytes,
 		bytesInFlight+bytes,
 		b,
 	))
+	if d := b.diagnostics; d != nil && inserted {
+		d.mu.Lock()
+		d.stats.MaxQueueEntries = max(d.stats.MaxQueueEntries, b.connectionStateMap.NumberOfPresentEntries())
+		d.stats.MaxQueueSlots = max(d.stats.MaxQueueSlots, b.connectionStateMap.EntrySlotsUsed())
+		d.mu.Unlock()
+	}
 }
 
 func (b *bandwidthSampler) OnCongestionEvent(
@@ -603,6 +626,19 @@ func (b *bandwidthSampler) OnCongestionEvent(
 	estBandwidthUpperBound Bandwidth,
 	roundTripCount roundTripCount,
 ) congestionEventSample {
+	b.lastEventTime = max(b.lastEventTime, ackTime)
+	if d := b.diagnostics; d != nil {
+		d.mu.Lock()
+		if len(ackedPackets) > 0 {
+			d.stats.AckEvents++
+			d.stats.AckedPackets += uint64(len(ackedPackets))
+		}
+		if len(lostPackets) > 0 {
+			d.stats.LossEvents++
+			d.stats.LostPackets += uint64(len(lostPackets))
+		}
+		d.mu.Unlock()
+	}
 	eventSample := newCongestionEventSample()
 
 	var lastLostPacketSendState sendTimeState
@@ -631,7 +667,7 @@ func (b *bandwidthSampler) OnCongestionEvent(
 
 		lastAckedPacketSendState = sample.stateAtSend
 
-		if sample.rtt != 0 {
+		if sample.rtt > 0 {
 			eventSample.sampleRtt = min(eventSample.sampleRtt, sample.rtt)
 		}
 		if sample.bandwidth > eventSample.sampleMaxBandwidth {
@@ -663,6 +699,11 @@ func (b *bandwidthSampler) OnCongestionEvent(
 		}
 	}
 
+	if eventSample.sampleMaxBandwidth == 0 {
+		// Do not charge this batch to a later ACK aggregation epoch.
+		b.totalBytesAckedAfterLastAckEvent = b.totalBytesAcked
+		return *eventSample
+	}
 	isNewMaxBandwidth := eventSample.sampleMaxBandwidth > maxBandwidth
 	maxBandwidth = max(maxBandwidth, eventSample.sampleMaxBandwidth)
 	if b.limitMaxAckHeightTrackerBySendRate {
@@ -675,6 +716,9 @@ func (b *bandwidthSampler) OnCongestionEvent(
 }
 
 func (b *bandwidthSampler) OnPacketLost(packetNumber congestion.PacketNumber, bytesLost congestion.ByteCount) (s sendTimeState) {
+	if packetNumber < 0 || bytesLost <= 0 {
+		return s
+	}
 	b.totalBytesLost += bytesLost
 	if sentPacketPointer := b.connectionStateMap.GetEntry(packetNumber); sentPacketPointer != nil {
 		sentPacketToSendTimeState(sentPacketPointer, &s)
@@ -761,20 +805,12 @@ func (b *bandwidthSampler) chooseA0Point(totalBytesAcked congestion.ByteCount, a
 
 func (b *bandwidthSampler) onPacketAcknowledged(ackTime monotime.Time, packetNumber congestion.PacketNumber) bandwidthSample {
 	sample := newBandwidthSample()
-	b.lastAckedPacket = packetNumber
 	sentPacketPointer := b.connectionStateMap.GetEntry(packetNumber)
 	if sentPacketPointer == nil {
 		return *sample
 	}
 
-	// OnPacketAcknowledgedInner
 	b.totalBytesAcked += sentPacketPointer.size
-	b.totalBytesSentAtLastAckedPacket = sentPacketPointer.sendTimeState.totalBytesSent
-	b.lastAckedPacketSentTime = sentPacketPointer.sentTime
-	b.lastAckedPacketAckTime = ackTime
-	if b.overestimateAvoidance {
-		b.recentAckPoints.Update(ackTime, b.totalBytesAcked)
-	}
 
 	if b.isAppLimited {
 		// Exit app-limited phase in two cases:
@@ -786,6 +822,19 @@ func (b *bandwidthSampler) onPacketAcknowledged(ackTime monotime.Time, packetNum
 			packetNumber > b.endOfAppLimitedPhase {
 			b.isAppLimited = false
 		}
+	}
+
+	// Account for delivery even if the RTT is unusable. Do not let a stale
+	// timestamp become the origin for future delivery-rate measurements.
+	if sentPacketPointer.sentTime.IsZero() || ackTime <= sentPacketPointer.sentTime || ackTime < b.lastAckedPacketAckTime {
+		return *sample
+	}
+	b.lastAckedPacket = packetNumber
+	b.totalBytesSentAtLastAckedPacket = sentPacketPointer.sendTimeState.totalBytesSent
+	b.lastAckedPacketSentTime = sentPacketPointer.sentTime
+	b.lastAckedPacketAckTime = ackTime
+	if b.overestimateAvoidance {
+		b.recentAckPoints.Update(ackTime, b.totalBytesAcked)
 	}
 
 	// There might have been no packets acknowledged at the moment when the
@@ -868,10 +917,17 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	if delta <= 0 {
+		return 0
+	}
+	n := common.MulDiv(uint64(bandwidth), uint64(delta), uint64(time.Second)*8)
+	return congestion.ByteCount(min(n, math.MaxInt64))
 }
 
 func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {
-	return time.Duration(bytes*8) * time.Second / time.Duration(bandwidth)
+	if bytes <= 0 || bandwidth == 0 {
+		return 0
+	}
+	ns := common.MulDiv(uint64(bytes), uint64(time.Second)*8, uint64(bandwidth))
+	return time.Duration(min(ns, math.MaxInt64))
 }

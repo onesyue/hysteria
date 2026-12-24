@@ -234,7 +234,7 @@ func unescape(s string, mode encoding) (string, error) {
 				// to introduce bytes you couldn't just write directly.
 				// But Windows puts spaces here! Yay.
 				v := unhex(s[i+1])<<4 | unhex(s[i+2])
-				if s[i:i+3] != "%25" && v != ' ' && shouldEscape(v, encodeHost) {
+				if v == '[' || v == ']' || (s[i:i+3] != "%25" && v != ' ' && shouldEscape(v, encodeHost)) {
 					return "", EscapeError(s[i : i+3])
 				}
 			}
@@ -625,9 +625,12 @@ func parseHost(host string) (string, error) {
 		if i < 0 {
 			return "", errors.New("missing ']' in host")
 		}
+		if strings.ContainsAny(host[1:i], "[]") {
+			return "", errors.New("主机括号无效")
+		}
 		colonPort := host[i+1:]
 		if !validOptionalPort(colonPort) {
-			return "", fmt.Errorf("invalid port %q after host", colonPort)
+			return "", invalidPortError(colonPort)
 		}
 
 		// RFC 6874 defines that %25 (%-encoded percent) introduces
@@ -652,10 +655,12 @@ func parseHost(host string) (string, error) {
 			}
 			return host1 + host2 + host3, nil
 		}
-	} else if i := strings.LastIndex(host, ":"); i != -1 {
+	} else if strings.ContainsAny(host, "[]") {
+		return "", errors.New("主机括号无效")
+	} else if i := strings.IndexByte(host, ':'); i != -1 {
 		colonPort := host[i:]
 		if !validOptionalPort(colonPort) {
-			return "", fmt.Errorf("invalid port %q after host", colonPort)
+			return "", invalidPortError(colonPort)
 		}
 	}
 
@@ -771,19 +776,32 @@ func (u *URL) EscapedFragment() string {
 	return escape(u.Fragment, encodeFragment)
 }
 
-// validOptionalPort reports whether port is either an empty string
-// or matches /^:\d*$/
+type invalidPortError string
+
+func (e invalidPortError) Error() string {
+	return fmt.Sprintf("invalid port %q after host", string(e))
+}
+
+// validOptionalPort checks syntax only. Keep the optional empty port and
+// open-ended ranges, but never split a malformed list into a host and port.
 func validOptionalPort(port string) bool {
-	if port == "" {
+	if port == "" || port == ":" {
 		return true
 	}
 	if port[0] != ':' {
 		return false
 	}
-	for _, b := range port[1:] {
-		if (b < '0' || b > '9') && (b != '-' && b != ',') {
-			// Neither a digit nor a valid separator character.
+	for part := range strings.SplitSeq(port[1:], ",") {
+		if part == "" || part == "-" {
 			return false
+		}
+		dash := false
+		for _, b := range part {
+			if b == '-' && !dash {
+				dash = true
+			} else if b < '0' || b > '9' {
+				return false
+			}
 		}
 	}
 	return true
@@ -939,7 +957,9 @@ func parseQuery(m Values, query string) (err error) {
 		var key string
 		key, query, _ = strings.Cut(query, "&")
 		if strings.Contains(key, ";") {
-			err = fmt.Errorf("invalid semicolon separator in query")
+			if err == nil {
+				err = errors.New("invalid semicolon separator in query")
+			}
 			continue
 		}
 		if key == "" {
@@ -1152,7 +1172,7 @@ func (u *URL) Hostname() string {
 
 // Port returns the port part of u.Host, without the leading colon.
 //
-// If u.Host doesn't contain a valid numeric port, Port returns an empty string.
+// Port also accepts the Hysteria port hopping syntax.
 func (u *URL) Port() string {
 	_, port := splitHostPort(u.Host)
 	return port
@@ -1160,17 +1180,18 @@ func (u *URL) Port() string {
 
 // splitHostPort separates host and port. If the port is not valid, it returns
 // the entire input as host, and it doesn't check the validity of the host.
-// Unlike net.SplitHostPort, but per RFC 3986, it requires ports to be numeric.
 func splitHostPort(hostPort string) (host, port string) {
 	host = hostPort
 
-	colon := strings.LastIndexByte(host, ':')
-	if colon != -1 && validOptionalPort(host[colon:]) {
-		host, port = host[:colon], host[colon+1:]
+	if strings.HasPrefix(host, "[") {
+		end := strings.IndexByte(host, ']')
+		if end < 0 || !validOptionalPort(host[end+1:]) {
+			return host, ""
+		}
+		return host[1:end], strings.TrimPrefix(host[end+1:], ":")
 	}
-
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
+	if colon := strings.IndexByte(host, ':'); colon != -1 && validOptionalPort(host[colon:]) {
+		host, port = host[:colon], host[colon+1:]
 	}
 
 	return host, port

@@ -2,10 +2,16 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
+	"io"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
 	"unsafe"
+
+	hyerrors "github.com/apernet/hysteria/core/v2/errors"
+	"github.com/apernet/quic-go/quicvarint"
 )
 
 func TestUDPMessage(t *testing.T) {
@@ -378,4 +384,447 @@ func TestWriteTCPResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// streamOnlyReader hides io.ByteReader so tests and benchmarks exercise the
+// exact *utils.QStream / *quic.Stream interface surface used in production.
+type streamOnlyReader struct {
+	data []byte
+	pos  int
+	step int // 0 means full read
+}
+
+func (s *streamOnlyReader) Reset(data []byte) {
+	s.data = data
+	s.pos = 0
+}
+
+func (s *streamOnlyReader) Read(p []byte) (int, error) {
+	if s.pos >= len(s.data) {
+		return 0, io.EOF
+	}
+	avail := s.data[s.pos:]
+	if s.step > 0 && len(avail) > s.step {
+		avail = avail[:s.step]
+	}
+	n := copy(p, avail)
+	s.pos += n
+	return n, nil
+}
+
+func encodeRawTCPRequestBody(addrLen uint64, addrLenWidth int, addr []byte, padLen uint64, padLenWidth int, pad []byte, tail []byte) []byte {
+	var b []byte
+	if addrLenWidth > 0 {
+		b = quicvarint.AppendWithLen(b, addrLen, addrLenWidth)
+	} else {
+		b = quicvarint.Append(b, addrLen)
+	}
+	b = append(b, addr...)
+	if padLenWidth > 0 {
+		b = quicvarint.AppendWithLen(b, padLen, padLenWidth)
+	} else {
+		b = quicvarint.Append(b, padLen)
+	}
+	b = append(b, pad...)
+	b = append(b, tail...)
+	return b
+}
+
+func encodeRawTCPResponse(status byte, msgLen uint64, msgLenWidth int, msg []byte, padLen uint64, padLenWidth int, pad []byte, tail []byte) []byte {
+	b := []byte{status}
+	if msgLenWidth > 0 {
+		b = quicvarint.AppendWithLen(b, msgLen, msgLenWidth)
+	} else {
+		b = quicvarint.Append(b, msgLen)
+	}
+	b = append(b, msg...)
+	if padLenWidth > 0 {
+		b = quicvarint.AppendWithLen(b, padLen, padLenWidth)
+	} else {
+		b = quicvarint.Append(b, padLen)
+	}
+	b = append(b, pad...)
+	b = append(b, tail...)
+	return b
+}
+
+func readTCPRequestReference(r io.Reader) (string, error) {
+	bReader := quicvarint.NewReader(r)
+	addrLen, err := quicvarint.Read(bReader)
+	if err != nil {
+		return "", err
+	}
+	if addrLen == 0 || addrLen > MaxAddressLength {
+		return "", hyerrors.ProtocolError{Message: "invalid address length"}
+	}
+	addrBuf := make([]byte, addrLen)
+	if _, err := io.ReadFull(r, addrBuf); err != nil {
+		return "", err
+	}
+	paddingLen, err := quicvarint.Read(bReader)
+	if err != nil {
+		return "", err
+	}
+	if paddingLen > MaxPaddingLength {
+		return "", hyerrors.ProtocolError{Message: "invalid padding length"}
+	}
+	if paddingLen > 0 {
+		if _, err := io.CopyN(io.Discard, r, int64(paddingLen)); err != nil {
+			return "", err
+		}
+	}
+	return string(addrBuf), nil
+}
+
+func readTCPResponseReference(r io.Reader) (bool, string, error) {
+	var status [1]byte
+	if _, err := io.ReadFull(r, status[:]); err != nil {
+		return false, "", err
+	}
+	bReader := quicvarint.NewReader(r)
+	msgLen, err := quicvarint.Read(bReader)
+	if err != nil {
+		return false, "", err
+	}
+	if msgLen > MaxMessageLength {
+		return false, "", hyerrors.ProtocolError{Message: "invalid message length"}
+	}
+	var msgBuf []byte
+	if msgLen > 0 {
+		msgBuf = make([]byte, msgLen)
+		if _, err := io.ReadFull(r, msgBuf); err != nil {
+			return false, "", err
+		}
+	}
+	paddingLen, err := quicvarint.Read(bReader)
+	if err != nil {
+		return false, "", err
+	}
+	if paddingLen > MaxPaddingLength {
+		return false, "", hyerrors.ProtocolError{Message: "invalid padding length"}
+	}
+	if paddingLen > 0 {
+		if _, err := io.CopyN(io.Discard, r, int64(paddingLen)); err != nil {
+			return false, "", err
+		}
+	}
+	return status[0] == 0, string(msgBuf), nil
+}
+
+func TestReadTCPRequestBoundariesAndZeroExtraAllocs(t *testing.T) {
+	tail := []byte("COALESCED-HTTP-PAYLOAD")
+
+	// Reject addrLen == 0 and addrLen > MaxAddressLength with ProtocolError.
+	for _, badLen := range []uint64{0, MaxAddressLength + 1, 65535} {
+		wire := quicvarint.Append(nil, badLen)
+		_, err := ReadTCPRequest(&streamOnlyReader{data: wire})
+		var protoErr hyerrors.ProtocolError
+		if !errors.As(err, &protoErr) {
+			t.Fatalf("addrLen=%d: err = %v, want ProtocolError", badLen, err)
+		}
+	}
+
+	// Reject paddingLen > MaxPaddingLength with ProtocolError.
+	overPad := encodeRawTCPRequestBody(11, 0, []byte("holy.cc:443"), MaxPaddingLength+1, 0, nil, nil)
+	if _, err := ReadTCPRequest(&streamOnlyReader{data: overPad}); !errors.As(err, new(hyerrors.ProtocolError)) {
+		t.Fatalf("paddingLen=MaxPaddingLength+1: err = %v, want ProtocolError", err)
+	}
+
+	// Exercise pool boundaries: 1, normal, 1528, 1529, 1536, and MaxAddressLength (2048),
+	// combined with padding 0, 256, 1536, and MaxPaddingLength (4096), across both
+	// io.ByteReader and chunked non-ByteReader streams, preserving trailing coalesced bytes.
+	addrSizes := []int{1, 15, tcpFrameBufSize - 8, tcpFrameBufSize - 7, tcpFrameBufSize, MaxAddressLength}
+	padSizes := []int{0, 63, 64, 512, tcpFrameBufSize, MaxPaddingLength}
+	varintWidths := []int{0, 4, 8}
+
+	for _, addrSz := range addrSizes {
+		wantAddr := strings.Repeat("a", addrSz)
+		for _, padSz := range padSizes {
+			pad := bytes.Repeat([]byte{'p'}, padSz)
+			for _, width := range varintWidths {
+				if width > 0 && (quicvarint.Len(uint64(addrSz)) > width || quicvarint.Len(uint64(padSz)) > width) {
+					continue
+				}
+				wire := encodeRawTCPRequestBody(uint64(addrSz), width, []byte(wantAddr), uint64(padSz), width, pad, tail)
+
+				for _, step := range []int{0, 1, 7} {
+					sr := &streamOnlyReader{data: wire, step: step}
+					got, err := ReadTCPRequest(sr)
+					if err != nil {
+						t.Fatalf("addrSz=%d padSz=%d width=%d step=%d: err=%v", addrSz, padSz, width, step, err)
+					}
+					if got != wantAddr {
+						t.Fatalf("addrSz=%d padSz=%d: got len %d, want %d", addrSz, padSz, len(got), len(wantAddr))
+					}
+					rem, _ := io.ReadAll(sr)
+					if !bytes.Equal(rem, tail) {
+						t.Fatalf("addrSz=%d padSz=%d: trailing bytes = %q, want %q", addrSz, padSz, rem, tail)
+					}
+				}
+
+				br := bytes.NewReader(wire)
+				got, err := ReadTCPRequest(br)
+				if err != nil || got != wantAddr {
+					t.Fatalf("ByteReader addrSz=%d padSz=%d: got=(%d, %v)", addrSz, padSz, len(got), err)
+				}
+				rem, _ := io.ReadAll(br)
+				if !bytes.Equal(rem, tail) {
+					t.Fatalf("ByteReader trailing bytes = %q, want %q", rem, tail)
+				}
+			}
+		}
+	}
+
+	// Truncated EOF at every byte position of a max-sized frame must fail cleanly.
+	full := encodeRawTCPRequestBody(MaxAddressLength, 4, bytes.Repeat([]byte{'z'}, MaxAddressLength), MaxPaddingLength, 4, bytes.Repeat([]byte{'x'}, MaxPaddingLength), nil)
+	for cut := range len(full) {
+		if _, err := ReadTCPRequest(&streamOnlyReader{data: full[:cut]}); err == nil {
+			t.Fatalf("truncated ReadTCPRequest at %d/%d unexpectedly succeeded", cut, len(full))
+		}
+		if _, err := ReadTCPRequest(bytes.NewReader(full[:cut])); err == nil {
+			t.Fatalf("truncated ByteReader ReadTCPRequest at %d/%d unexpectedly succeeded", cut, len(full))
+		}
+	}
+
+	// Allocation contract on non-ByteReader stream: exactly 1 alloc (the returned string).
+	normalWire := encodeRawTCPRequestBody(15, 0, []byte("example.com:443"), 256, 0, bytes.Repeat([]byte{'p'}, 256), nil)
+	sr := &streamOnlyReader{}
+	var sink string
+	allocs := testing.AllocsPerRun(1000, func() {
+		sr.Reset(normalWire)
+		var err error
+		sink, err = ReadTCPRequest(sr)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if sink != "example.com:443" {
+		t.Fatalf("sink = %q", sink)
+	}
+	if allocs != 1 {
+		t.Fatalf("ReadTCPRequest allocs = %v, want 1 (only returned string)", allocs)
+	}
+}
+
+func TestReadTCPResponseBoundariesAndZeroExtraAllocs(t *testing.T) {
+	tail := []byte("DOWNSTREAM-PAYLOAD")
+
+	// Reject msgLen > MaxMessageLength and paddingLen > MaxPaddingLength.
+	overMsg := append([]byte{0}, quicvarint.Append(nil, MaxMessageLength+1)...)
+	if _, _, err := ReadTCPResponse(&streamOnlyReader{data: overMsg}); !errors.As(err, new(hyerrors.ProtocolError)) {
+		t.Fatalf("msgLen=MaxMessageLength+1: err = %v, want ProtocolError", err)
+	}
+	overPad := encodeRawTCPResponse(0, 2, 0, []byte("ok"), MaxPaddingLength+1, 0, nil, nil)
+	if _, _, err := ReadTCPResponse(&streamOnlyReader{data: overPad}); !errors.As(err, new(hyerrors.ProtocolError)) {
+		t.Fatalf("paddingLen=MaxPaddingLength+1: err = %v, want ProtocolError", err)
+	}
+
+	msgSizes := []int{0, 1, 9, tcpFrameBufSize - 8, tcpFrameBufSize - 7, tcpFrameBufSize, MaxMessageLength}
+	padSizes := []int{0, 63, 128, 768, tcpFrameBufSize, MaxPaddingLength}
+	for _, status := range []byte{0, 1} {
+		wantOK := status == 0
+		for _, msgSz := range msgSizes {
+			wantMsg := strings.Repeat("m", msgSz)
+			for _, padSz := range padSizes {
+				wire := encodeRawTCPResponse(status, uint64(msgSz), 0, []byte(wantMsg), uint64(padSz), 0, bytes.Repeat([]byte{'p'}, padSz), tail)
+				for _, step := range []int{0, 1, 5} {
+					sr := &streamOnlyReader{data: wire, step: step}
+					ok, msg, err := ReadTCPResponse(sr)
+					if err != nil || ok != wantOK || msg != wantMsg {
+						t.Fatalf("status=%d msgSz=%d padSz=%d step=%d: got (%v, len=%d, %v)", status, msgSz, padSz, step, ok, len(msg), err)
+					}
+					rem, _ := io.ReadAll(sr)
+					if !bytes.Equal(rem, tail) {
+						t.Fatalf("trailing bytes = %q, want %q", rem, tail)
+					}
+				}
+			}
+		}
+	}
+
+	// Truncated EOF at every byte position of a response frame must fail cleanly.
+	full := encodeRawTCPResponse(0, MaxMessageLength, 4, bytes.Repeat([]byte{'m'}, MaxMessageLength), MaxPaddingLength, 4, bytes.Repeat([]byte{'p'}, MaxPaddingLength), nil)
+	for cut := range len(full) {
+		if _, _, err := ReadTCPResponse(&streamOnlyReader{data: full[:cut]}); err == nil {
+			t.Fatalf("truncated ReadTCPResponse at %d/%d unexpectedly succeeded", cut, len(full))
+		}
+	}
+
+	// Allocation contract: 0 allocs when msgLen==0, 1 alloc when msgLen>0 on non-ByteReader stream.
+	emptyMsgWire := encodeRawTCPResponse(0, 0, 0, nil, 512, 0, bytes.Repeat([]byte{'p'}, 512), nil)
+	connMsgWire := encodeRawTCPResponse(0, 9, 0, []byte("Connected"), 512, 0, bytes.Repeat([]byte{'p'}, 512), nil)
+	sr := &streamOnlyReader{}
+	allocsEmpty := testing.AllocsPerRun(1000, func() {
+		sr.Reset(emptyMsgWire)
+		ok, msg, err := ReadTCPResponse(sr)
+		if err != nil || !ok || msg != "" {
+			t.Fatal(err)
+		}
+	})
+	if allocsEmpty != 0 {
+		t.Fatalf("ReadTCPResponse(empty msg) allocs = %v, want 0", allocsEmpty)
+	}
+
+	var sinkMsg string
+	allocsMsg := testing.AllocsPerRun(1000, func() {
+		sr.Reset(connMsgWire)
+		var ok bool
+		var err error
+		ok, sinkMsg, err = ReadTCPResponse(sr)
+		if err != nil || !ok {
+			t.Fatal(err)
+		}
+	})
+	if sinkMsg != "Connected" {
+		t.Fatalf("sinkMsg = %q", sinkMsg)
+	}
+	if allocsMsg != 1 {
+		t.Fatalf("ReadTCPResponse(Connected) allocs = %v, want 1 (only returned string)", allocsMsg)
+	}
+}
+
+func TestReadTCPFramingDifferentialRandom(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261221, 7))
+	for i := range 5000 {
+		raw := make([]byte, rng.IntN(512))
+		for j := range raw {
+			raw[j] = byte(rng.Uint32())
+		}
+
+		srGot := &streamOnlyReader{data: raw}
+		rRef := bytes.NewReader(raw)
+		gotAddr, gotErr := ReadTCPRequest(srGot)
+		wantAddr, wantErr := readTCPRequestReference(rRef)
+		if (gotErr == nil) != (wantErr == nil) {
+			t.Fatalf("req iter %d: gotErr=%v wantErr=%v", i, gotErr, wantErr)
+		}
+		if gotErr == nil {
+			if gotAddr != wantAddr {
+				t.Fatalf("req iter %d: gotAddr=%q wantAddr=%q", i, gotAddr, wantAddr)
+			}
+			if len(raw)-srGot.pos != rRef.Len() {
+				t.Fatalf("req iter %d: remaining bytes %d != %d", i, len(raw)-srGot.pos, rRef.Len())
+			}
+		}
+
+		srResp := &streamOnlyReader{data: raw}
+		rRespRef := bytes.NewReader(raw)
+		gotOK, gotMsg, gotRErr := ReadTCPResponse(srResp)
+		wantOK, wantMsg, wantRErr := readTCPResponseReference(rRespRef)
+		if (gotRErr == nil) != (wantRErr == nil) {
+			t.Fatalf("resp iter %d: gotErr=%v wantErr=%v", i, gotRErr, wantRErr)
+		}
+		if gotRErr == nil {
+			if gotOK != wantOK || gotMsg != wantMsg {
+				t.Fatalf("resp iter %d: got=(%v, %q) want=(%v, %q)", i, gotOK, gotMsg, wantOK, wantMsg)
+			}
+			if len(raw)-srResp.pos != rRespRef.Len() {
+				t.Fatalf("resp iter %d: remaining bytes %d != %d", i, len(raw)-srResp.pos, rRespRef.Len())
+			}
+		}
+	}
+}
+
+func BenchmarkReadTCPRequest(b *testing.B) {
+	const addr = "www.googleapis.com:443"
+	normalWire := encodeRawTCPRequestBody(uint64(len(addr)), 0, []byte(addr), 256, 0, bytes.Repeat([]byte{'p'}, 256), nil)
+	maxWire := encodeRawTCPRequestBody(MaxAddressLength, 0, bytes.Repeat([]byte{'a'}, MaxAddressLength), MaxPaddingLength, 0, bytes.Repeat([]byte{'p'}, MaxPaddingLength), nil)
+
+	b.Run("StreamReader_256Pad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(normalWire)
+			if _, err := ReadTCPRequest(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("ByteReader_256Pad", func(b *testing.B) {
+		var br bytes.Reader
+		b.ReportAllocs()
+		for b.Loop() {
+			br.Reset(normalWire)
+			if _, err := ReadTCPRequest(&br); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("StreamReader_MaxAddrMaxPad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(maxWire)
+			if _, err := ReadTCPRequest(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Reference_StreamReader_256Pad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(normalWire)
+			if _, err := readTCPRequestReference(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkReadTCPResponse(b *testing.B) {
+	emptyMsgWire := encodeRawTCPResponse(0, 0, 0, nil, 512, 0, bytes.Repeat([]byte{'p'}, 512), nil)
+	connMsgWire := encodeRawTCPResponse(0, 9, 0, []byte("Connected"), 512, 0, bytes.Repeat([]byte{'p'}, 512), nil)
+	maxWire := encodeRawTCPResponse(0, MaxMessageLength, 0, bytes.Repeat([]byte{'m'}, MaxMessageLength), MaxPaddingLength, 0, bytes.Repeat([]byte{'p'}, MaxPaddingLength), nil)
+
+	b.Run("StreamReader_EmptyMsg_512Pad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(emptyMsgWire)
+			if _, _, err := ReadTCPResponse(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("StreamReader_Connected_512Pad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(connMsgWire)
+			if _, _, err := ReadTCPResponse(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("ByteReader_Connected_512Pad", func(b *testing.B) {
+		var br bytes.Reader
+		b.ReportAllocs()
+		for b.Loop() {
+			br.Reset(connMsgWire)
+			if _, _, err := ReadTCPResponse(&br); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("StreamReader_MaxMsgMaxPad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(maxWire)
+			if _, _, err := ReadTCPResponse(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Reference_StreamReader_Connected_512Pad", func(b *testing.B) {
+		sr := &streamOnlyReader{}
+		b.ReportAllocs()
+		for b.Loop() {
+			sr.Reset(connMsgWire)
+			if _, _, err := readTCPResponseReference(sr); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

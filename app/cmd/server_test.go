@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -94,6 +95,7 @@ func TestServerConfig(t *testing.T) {
 			InitConnectionReceiveWindow: 77883,
 			MaxConnectionReceiveWindow:  77884,
 			MaxIdleTimeout:              999 * time.Second,
+			KeepAlivePeriod:             4 * time.Second,
 			MaxIncomingStreams:          256,
 			DisablePathMTUDiscovery:     true,
 			DisableStatelessReset:       true,
@@ -118,6 +120,7 @@ func TestServerConfig(t *testing.T) {
 		SpeedTest:             true,
 		DisableUDP:            true,
 		UDPIdleTimeout:        120 * time.Second,
+		MaxUDPSessions:        512,
 		Auth: serverConfigAuth{
 			Type:     "password",
 			Password: "goofy_ahh_password",
@@ -237,6 +240,30 @@ func TestServerConfig(t *testing.T) {
 			ForceHTTPS:  true,
 		},
 	})
+}
+
+func TestServerKeepAlivePeriod(t *testing.T) {
+	for _, period := range []time.Duration{0, 4 * time.Second} {
+		t.Run(period.String(), func(t *testing.T) {
+			cfg := serverConfig{QUIC: serverConfigQUIC{KeepAlivePeriod: period}}
+			var coreConfig server.Config
+			assert.NoError(t, cfg.fillQUICConfig(&coreConfig))
+			assert.Equal(t, period, coreConfig.QUICConfig.KeepAlivePeriod)
+		})
+	}
+}
+
+func TestServerBrutalBandwidth(t *testing.T) {
+	cfg := serverConfig{Bandwidth: serverConfigBandwidth{Up: "1 gbps", Down: "8 bps"}}
+	var out server.Config
+	out.BandwidthConfig.DisableLossCompensation = true
+	assert.NoError(t, cfg.fillBandwidthConfig(&out))
+	assert.Equal(t, uint64(125_000_000), out.BandwidthConfig.MaxTx)
+	assert.Equal(t, uint64(1), out.BandwidthConfig.MaxRx)
+	assert.False(t, out.BandwidthConfig.DisableLossCompensation)
+
+	cfg.Bandwidth.Down = "18446744073709551615k"
+	assert.ErrorIs(t, cfg.fillBandwidthConfig(&out), strconv.ErrRange)
 }
 
 func TestServerFillCongestionConfig(t *testing.T) {

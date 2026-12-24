@@ -1,6 +1,7 @@
 package sniff
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -32,11 +34,11 @@ func TestSnifferCheck(t *testing.T) {
 	sniffer.RewriteDomain = true
 	assert.True(t, sniffer.Check(false, "example.com:443"))
 
-	sniffer.TCPPorts = []utils.PortRange{{80, 80}}
+	sniffer.TCPPorts = []utils.PortRange{{Start: 80, End: 80}}
 	assert.True(t, sniffer.Check(false, "google.com:80"))
 	assert.False(t, sniffer.Check(false, "google.com:443"))
 
-	sniffer.UDPPorts = []utils.PortRange{{443, 443}}
+	sniffer.UDPPorts = []utils.PortRange{{Start: 443, End: 443}}
 	assert.True(t, sniffer.Check(true, "google.com:443"))
 	assert.False(t, sniffer.Check(true, "google.com:80"))
 }
@@ -180,18 +182,57 @@ func TestSnifferTCP(t *testing.T) {
 	}
 }
 
-func TestSnifferTCPTimeout(t *testing.T) {
-	stream, client := newPipeStream()
-	defer client.Close()
-	go client.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n"))
+func TestSnifferTCPMalformed(t *testing.T) {
+	hello := readTestdata(t, "tls-chrome153.bin")
+	oversize := make([]byte, 5+16385)
+	copy(oversize, hello)
+	oversize[3], oversize[4] = 0x40, 1
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"empty TLS record", append([]byte{0x16, 3, 1, 0, 0}, hello...)},
+		{"oversize TLS record", oversize},
+		{"truncated TLS body", hello[:len(hello)-1]},
+		{"truncated HTTP header", []byte("GET / HTTP/1.1\r\nHost: example.com\r\n")},
+		{"empty HTTP label", []byte("GET / HTTP/1.1\r\nHost: a..test\r\n\r\n")},
+		{"oversize HTTP label", []byte("GET / HTTP/1.1\r\nHost: " + strings.Repeat("a", 64) + ".test\r\n\r\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const original = "192.0.2.1:443"
+			addr := original
+			input := bytes.NewReader(tc.data)
+			got, err := (&Sniffer{}).TCP(&testStream{data: input}, &addr)
+			require.NoError(t, err)
+			require.Equal(t, original, addr)
+			require.Equal(t, tc.data[:len(tc.data)-input.Len()], got)
+		})
+	}
+}
 
-	reqAddr := "66.66.66.66:80"
-	start := time.Now()
-	putback, err := (&Sniffer{Timeout: 500 * time.Millisecond}).TCP(stream, &reqAddr)
-	assert.NoError(t, err)
-	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.Equal(t, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n"), putback)
-	assert.Equal(t, "66.66.66.66:80", reqAddr)
+func TestSnifferTCPTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream, client := newPipeStream()
+		defer client.Close()
+		const partial = "GET / HTTP/1.1\r\nHost: partial.test\r\n"
+		go client.Write([]byte(partial))
+
+		reqAddr := "original.test:80"
+		want := Snapshot()
+		start := time.Now()
+		putback, err := (&Sniffer{Timeout: 500 * time.Millisecond}).TCP(stream, &reqAddr)
+		require.NoError(t, err)
+		require.Equal(t, 500*time.Millisecond, time.Since(start))
+		require.Equal(t, partial, string(putback))
+		require.Equal(t, "original.test:80", reqAddr)
+		want.Timeouts++
+		require.Equal(t, want, Snapshot())
+
+		// A stale deadline would break the first read following inspection.
+		go client.Write([]byte("x"))
+		_, err = io.ReadFull(stream, make([]byte, 1))
+		require.NoError(t, err)
+	})
 }
 
 func TestSnifferTCPMaxBytes(t *testing.T) {
@@ -201,7 +242,10 @@ func TestSnifferTCPMaxBytes(t *testing.T) {
 	go client.Write(data)
 
 	reqAddr := "66.66.66.66:80"
+	want := Snapshot()
 	putback, err := (&Sniffer{Timeout: 3 * time.Second}).TCP(stream, &reqAddr)
+	want.Limited++
+	require.Equal(t, want, Snapshot())
 	assert.NoError(t, err)
 	assert.Equal(t, data[:sniffMaxTCPBytes], putback)
 	assert.Equal(t, "66.66.66.66:80", reqAddr)
@@ -259,7 +303,34 @@ func TestSnifferUDPQUICGo(t *testing.T) {
 	}
 }
 
+func TestQUICCryptoOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail string
+		want string
+	}{
+		{"retransmission", "cdef", "abcdef"},
+		{"conflicting overlap", "Xdef", ""},
+		{"conflicting duplicate", "X", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := quicCrypto{frames: []quicCryptoFrame{{2, []byte(tc.tail)}, {0, []byte("abcd")}}}
+			got, ok := c.stream()
+			require.Equal(t, tc.want != "", ok)
+			require.Equal(t, tc.want, string(got))
+		})
+	}
+}
+
+func TestSnifferUDPTruncated(t *testing.T) {
+	packet := readTestdata(t, "quic-ngtcp2-1.11-0.bin")
+	for _, n := range []int{0, 1, 5, 6, 12, 20, len(packet) / 2} {
+		assertSniffUDP(t, [][]byte{packet[:n]}, "1.2.3.4:443", 1)
+	}
+}
+
 func TestRewrite(t *testing.T) {
+	require.False(t, rewrite(nil, "example.com"))
 	tests := []struct {
 		host string
 		want string
@@ -267,6 +338,10 @@ func TestRewrite(t *testing.T) {
 		{"example.com", "example.com:443"},
 		{"example.com:8443", "example.com:443"},
 		{"under_score.example.com.", "under_score.example.com.:443"},
+		{strings.Repeat("a", 63) + ".test", strings.Repeat("a", 63) + ".test:443"},
+		{"-invalid.test", "1.2.3.4:443"},
+		{"invalid-.test", "1.2.3.4:443"},
+		{"example.com..", "1.2.3.4:443"},
 		{"", "1.2.3.4:443"},
 		{"5.6.7.8", "1.2.3.4:443"},
 		{"[2001:db8::1]:80", "1.2.3.4:443"},

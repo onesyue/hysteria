@@ -2,6 +2,7 @@ package sniff
 
 import (
 	"io"
+	"strings"
 
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -15,7 +16,11 @@ func readClientHello(r io.Reader) []byte {
 		if _, err := io.ReadFull(r, header); err != nil || header[0] != 0x16 || header[1] != 0x03 {
 			return nil
 		}
-		fragment := make([]byte, int(header[3])<<8|int(header[4]))
+		n := int(header[3])<<8 | int(header[4])
+		if n == 0 || n > 1<<14 { // TLSPlaintext handshake fragment
+			return nil
+		}
+		fragment := make([]byte, n)
 		if _, err := io.ReadFull(r, fragment); err != nil {
 			return nil
 		}
@@ -45,14 +50,17 @@ func clientHello(stream []byte) (hello []byte, more bool) {
 // serverName returns the host_name in the server_name extension of a ClientHello body.
 func serverName(hello []byte) string {
 	s := cryptobyte.String(hello)
-	var skipped, exts cryptobyte.String
+	var sessionID, suites, compression, exts cryptobyte.String
 	if !s.Skip(2+32) || // legacy_version, random
-		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_session_id
-		!s.ReadUint16LengthPrefixed(&skipped) || // cipher_suites
-		!s.ReadUint8LengthPrefixed(&skipped) || // legacy_compression_methods
-		!s.ReadUint16LengthPrefixed(&exts) {
+		!s.ReadUint8LengthPrefixed(&sessionID) || len(sessionID) > 32 ||
+		!s.ReadUint16LengthPrefixed(&suites) || suites.Empty() || len(suites)%2 != 0 ||
+		!s.ReadUint8LengthPrefixed(&compression) || compression.Empty() ||
+		!s.ReadUint16LengthPrefixed(&exts) || !s.Empty() {
 		return ""
 	}
+	// Validate the entire extension list before trusting any server name.
+	var host string
+	var seenSNI bool
 	for !exts.Empty() {
 		var typ uint16
 		var ext, names cryptobyte.String
@@ -62,9 +70,10 @@ func serverName(hello []byte) string {
 		if typ != 0 { // server_name
 			continue
 		}
-		if !ext.ReadUint16LengthPrefixed(&names) {
+		if seenSNI || !ext.ReadUint16LengthPrefixed(&names) || !ext.Empty() || names.Empty() {
 			return ""
 		}
+		seenSNI = true
 		for !names.Empty() {
 			var nameType uint8
 			var name cryptobyte.String
@@ -72,10 +81,12 @@ func serverName(hello []byte) string {
 				return ""
 			}
 			if nameType == 0 { // host_name
-				return string(name)
+				if host != "" || name.Empty() || strings.Contains(string(name), ":") {
+					return ""
+				}
+				host = string(name)
 			}
 		}
-		return ""
 	}
-	return ""
+	return host
 }

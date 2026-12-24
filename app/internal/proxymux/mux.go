@@ -6,17 +6,18 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 func newMuxListener(listener net.Listener, deleteFunc func()) *muxListener {
 	l := &muxListener{
 		base:       listener,
-		acceptChan: make(chan net.Conn),
-		closeChan:  make(chan struct{}),
+		pending:    make(map[*connWithOneByte]struct{}),
+		done:       make(chan struct{}),
+		released:   make(chan struct{}),
 		deleteFunc: deleteFunc,
 	}
 	go l.acceptLoop()
-	go l.mainLoop()
 	return l
 }
 
@@ -24,278 +25,262 @@ type muxListener struct {
 	lock      sync.Mutex
 	base      net.Listener
 	acceptErr error
-
-	acceptChan chan net.Conn
-	closeChan  chan struct{}
+	failed    bool                          // remains set after the first Accept consumes acceptErr
+	pending   map[*connWithOneByte]struct{} // owned by the mux until Accept commits
+	done      chan struct{}
+	released  chan struct{} // base closed and removed from the manager
 
 	socksListener *subListener
 	httpListener  *subListener
+	diagnostics   *Diagnostics
+	accepted      uint64
+	acceptErrors  uint64
 
 	deleteFunc func()
 }
 
-func (l *muxListener) acceptLoop() {
-	defer close(l.acceptChan)
+// ListenerSnapshot extends the routing counters with base listener activity.
+// Pending includes both first-byte reads and deliveries waiting for Accept.
+type ListenerSnapshot struct {
+	Snapshot
+	Accepted, Pending, AcceptErrors uint64
+}
 
+// SnapshotListener reports connections accepted since EnableDiagnostics on
+// either protocol. Disabled and unrelated listeners return zeroes.
+func SnapshotListener(listener net.Listener) ListenerSnapshot {
+	sl, ok := listener.(*subListener)
+	if !ok || sl == nil {
+		return ListenerSnapshot{}
+	}
+	m := sl.mux
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	s := m.diagnostics.Snapshot()
+	return ListenerSnapshot{
+		Snapshot:     s,
+		Accepted:     m.accepted,
+		Pending:      m.accepted - s.HTTP - s.SOCKS - s.ReadErrors - s.Unavailable,
+		AcceptErrors: m.acceptErrors,
+	}
+}
+
+func (l *muxListener) acceptLoop() {
 	for {
 		conn, err := l.base.Accept()
-		if err != nil {
-			l.lock.Lock()
+		l.lock.Lock()
+		if l.pending == nil {
+			l.lock.Unlock()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		if err != nil || conn == nil {
+			if err == nil {
+				err = net.ErrClosed
+			}
+			if l.diagnostics != nil {
+				l.acceptErrors++
+			}
+			l.failed = true
 			l.acceptErr = err
-			l.lock.Unlock()
+			l.shutdownLocked()
+			if conn != nil {
+				_ = conn.Close()
+			}
 			return
 		}
-		select {
-		case <-l.closeChan:
-			return
-		case l.acceptChan <- conn:
+		if l.diagnostics != nil {
+			l.accepted++
 		}
-	}
-}
-
-func (l *muxListener) mainLoop() {
-	defer func() {
-		l.deleteFunc()
-		l.base.Close()
-
-		close(l.closeChan)
-
-		l.lock.Lock()
-		defer l.lock.Unlock()
-
-		if sl := l.httpListener; sl != nil {
-			close(sl.acceptChan)
-			l.httpListener = nil
-		}
-		if sl := l.socksListener; sl != nil {
-			close(sl.acceptChan)
-			l.socksListener = nil
-		}
-	}()
-
-	for {
-		var socksCloseChan, httpCloseChan chan struct{}
-		l.lock.Lock()
-		if l.httpListener != nil {
-			httpCloseChan = l.httpListener.closeChan
-		}
-		if l.socksListener != nil {
-			socksCloseChan = l.socksListener.closeChan
-		}
+		c := &connWithOneByte{Conn: conn, diag: l.diagnostics}
+		l.pending[c] = struct{}{}
 		l.lock.Unlock()
-		select {
-		case <-l.closeChan:
-			return
-		case conn, ok := <-l.acceptChan:
-			if !ok {
-				return
-			}
-			go l.dispatch(conn)
-		case <-socksCloseChan:
-			l.lock.Lock()
-			if socksCloseChan == l.socksListener.closeChan {
-				// not replaced by another ListenSOCKS()
-				l.socksListener = nil
-			}
-			l.lock.Unlock()
-			if l.checkIdle() {
-				return
-			}
-		case <-httpCloseChan:
-			l.lock.Lock()
-			if httpCloseChan == l.httpListener.closeChan {
-				// not replaced by another ListenHTTP()
-				l.httpListener = nil
-			}
-			l.lock.Unlock()
-			if l.checkIdle() {
-				return
-			}
-		}
+		go l.dispatch(c)
 	}
 }
 
-func (l *muxListener) dispatch(conn net.Conn) {
-	var b [1]byte
-	if _, err := io.ReadFull(conn, b[:]); err != nil {
-		conn.Close()
-		return
+// shutdownLocked consumes the lock. Detach pending sockets before closing any
+// sockets so a concurrent dispatch cannot transfer ownership to an Accept.
+func (l *muxListener) shutdownLocked() {
+	pending := l.pending
+	l.pending = nil
+	if l.diagnostics != nil {
+		for c := range pending {
+			c.diag.routeUnavailable()
+		}
 	}
+	close(l.done)
+	l.lock.Unlock()
+
+	_ = l.base.Close()
+	l.deleteFunc()
+	close(l.released)
+	for c := range pending {
+		_ = c.Close()
+	}
+}
+
+func (l *muxListener) dispatch(c *connWithOneByte) {
+	var b [1]byte
+	_, err := io.ReadFull(c.Conn, b[:])
 
 	l.lock.Lock()
-	var target *subListener
+	if l.pending == nil {
+		l.lock.Unlock()
+		return // shutdown owns the socket
+	}
+	if err != nil {
+		delete(l.pending, c)
+		c.diag.readError()
+		l.lock.Unlock()
+		_ = c.Close()
+		return
+	}
+	target := l.httpListener
 	if b[0] == 5 {
 		target = l.socksListener
-	} else {
-		target = l.httpListener
 	}
 	l.lock.Unlock()
 
-	if target == nil {
-		conn.Close()
+	if target != nil {
+		c.b = b[0]
+		select {
+		case <-l.done:
+			return
+		case <-target.closeChan:
+		case target.acceptChan <- c:
+			return
+		}
+	}
+	l.lock.Lock()
+	if l.pending == nil {
+		l.lock.Unlock()
 		return
 	}
-
-	wconn := &connWithOneByte{Conn: conn, b: b[0]}
-
-	select {
-	case <-target.closeChan:
-	case target.acceptChan <- wconn:
-	}
-}
-
-func (l *muxListener) checkIdle() bool {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-
-	return l.httpListener == nil && l.socksListener == nil
-}
-
-func (l *muxListener) getAndClearAcceptError() error {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-
-	if l.acceptErr == nil {
-		return nil
-	}
-	err := l.acceptErr
-	l.acceptErr = nil
-	return err
+	delete(l.pending, c)
+	c.diag.routeUnavailable()
+	l.lock.Unlock()
+	_ = c.Close()
 }
 
 func (l *muxListener) ListenHTTP() (net.Listener, error) {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-
-	if l.httpListener != nil {
-		subListenerPendingClosed := false
-		select {
-		case <-l.httpListener.closeChan:
-			subListenerPendingClosed = true
-		default:
-		}
-		if !subListenerPendingClosed {
-			return nil, OpErr{
-				Addr:     l.base.Addr(),
-				Protocol: "http",
-				Op:       "bind-protocol",
-				Err:      ErrProtocolInUse,
-			}
-		}
-		l.httpListener = nil
-	}
-
-	select {
-	case <-l.closeChan:
-		return nil, net.ErrClosed
-	default:
-	}
-
-	sl := newSubListener(l.getAndClearAcceptError, l.base.Addr)
-	l.httpListener = sl
-	return sl, nil
+	return l.listen(&l.httpListener, "http")
 }
 
 func (l *muxListener) ListenSOCKS() (net.Listener, error) {
+	return l.listen(&l.socksListener, "socks")
+}
+
+func (l *muxListener) listen(slot **subListener, protocol string) (net.Listener, error) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 
-	if l.socksListener != nil {
-		subListenerPendingClosed := false
-		select {
-		case <-l.socksListener.closeChan:
-			subListenerPendingClosed = true
-		default:
-		}
-		if !subListenerPendingClosed {
-			return nil, OpErr{
-				Addr:     l.base.Addr(),
-				Protocol: "socks",
-				Op:       "bind-protocol",
-				Err:      ErrProtocolInUse,
-			}
-		}
-		l.socksListener = nil
-	}
-
-	select {
-	case <-l.closeChan:
+	if l.pending == nil {
 		return nil, net.ErrClosed
-	default:
+	}
+	if *slot != nil {
+		return nil, OpErr{
+			Addr:     l.base.Addr(),
+			Protocol: protocol,
+			Op:       "bind-protocol",
+			Err:      ErrProtocolInUse,
+		}
 	}
 
-	sl := newSubListener(l.getAndClearAcceptError, l.base.Addr)
-	l.socksListener = sl
+	sl := &subListener{
+		mux:        l,
+		acceptChan: make(chan *connWithOneByte),
+		closeChan:  make(chan struct{}),
+	}
+	*slot = sl
 	return sl, nil
 }
 
-func newSubListener(acceptErrorFunc func() error, addrFunc func() net.Addr) *subListener {
-	return &subListener{
-		acceptChan:      make(chan net.Conn),
-		acceptErrorFunc: acceptErrorFunc,
-		closeChan:       make(chan struct{}),
-		addrFunc:        addrFunc,
-	}
-}
-
 type subListener struct {
-	// receive connections or closure from upstream
-	acceptChan chan net.Conn
-	// get an error of Accept() from upstream
-	acceptErrorFunc func() error
-	// notify upstream that we are closed
-	closeChan chan struct{}
-	closeOnce sync.Once
-
-	// Listener.Addr() implementation of base listener
-	addrFunc func() net.Addr
+	mux *muxListener
+	// Never close the handoff channel. Dispatchers may still be sending.
+	acceptChan chan *connWithOneByte
+	closeChan  chan struct{}
 }
 
 func (l *subListener) Accept() (net.Conn, error) {
+	var conn *connWithOneByte
 	select {
 	case <-l.closeChan:
-		// closed by ourselves
 		return nil, net.ErrClosed
-	case conn, ok := <-l.acceptChan:
-		if !ok {
-			// closed by upstream
-			if acceptErr := l.acceptErrorFunc(); acceptErr != nil {
-				return nil, acceptErr
-			}
-			return nil, net.ErrClosed
-		}
-		return conn, nil
+	case <-l.mux.done:
+	case conn = <-l.acceptChan:
 	}
+
+	// A channel handoff can win select even after Close. Commit ownership
+	// under the same lock that detaches a protocol or shuts down the mux.
+	m := l.mux
+	m.lock.Lock()
+	registered := l == m.httpListener || l == m.socksListener
+	if m.pending == nil {
+		defer m.lock.Unlock()
+		if registered && m.acceptErr != nil {
+			err := m.acceptErr
+			m.acceptErr = nil
+			return nil, err
+		}
+		return nil, net.ErrClosed
+	}
+	delete(m.pending, conn)
+	if !registered {
+		conn.diag.routeUnavailable()
+		m.lock.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	conn.diag.routed(conn.b)
+	conn.diag = nil
+	m.lock.Unlock()
+	return conn, nil
 }
 
 func (l *subListener) Addr() net.Addr {
-	return l.addrFunc()
+	return l.mux.base.Addr()
 }
 
-// Close implements net.Listener.Close.
-// Upstream should use close(l.acceptChan) instead.
 func (l *subListener) Close() error {
-	l.closeOnce.Do(func() { close(l.closeChan) })
+	m := l.mux
+	m.lock.Lock()
+	switch l {
+	case m.httpListener:
+		m.httpListener = nil
+	case m.socksListener:
+		m.socksListener = nil
+	default:
+		m.lock.Unlock()
+		return nil
+	}
+	close(l.closeChan)
+	if m.pending != nil && m.socksListener == nil && m.httpListener == nil {
+		m.shutdownLocked()
+	} else {
+		m.lock.Unlock()
+	}
 	return nil
 }
 
-// connWithOneByte is a net.Conn that returns b for the first read
-// request, then forwards everything else to Conn.
+// connWithOneByte replays the byte consumed by protocol detection once.
 type connWithOneByte struct {
 	net.Conn
-
 	b     byte
-	bRead bool
+	bRead atomic.Bool
+	diag  *Diagnostics
 }
 
 func (c *connWithOneByte) Read(bs []byte) (int, error) {
-	if c.bRead {
-		return c.Conn.Read(bs)
-	}
 	if len(bs) == 0 {
 		return 0, nil
 	}
-	c.bRead = true
+	if !c.bRead.CompareAndSwap(false, true) {
+		return c.Conn.Read(bs)
+	}
 	bs[0] = c.b
 	return 1, nil
 }

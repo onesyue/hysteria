@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -16,7 +19,11 @@ import (
 const (
 	idleCleanupInterval = 1 * time.Second
 	maxSessionACLCache  = 256
+	maxHookPackets      = 8 // Matches the built-in QUIC sniffer's window.
+	maxHookBytes        = 64 << 10
 )
+
+var errUDPHookLimit = errors.New("UDP hook packet buffer limit reached")
 
 type udpIO interface {
 	ReceiveMessage() (*protocol.UDPMessage, error)
@@ -40,20 +47,27 @@ type udpSessionEntry struct {
 	IO           udpIO
 
 	DialFunc func(addr string) (UDPConn, error)
-	ExitFunc func(err error)
+	ExitFunc func(err error, idle bool)
+	workers  *sync.WaitGroup
 
+	// Serialize packets for this ID, including the hook, first dial and ACL
+	// cache. Close and the receive loop never wait on a blocked packet.
+	feedMu   sync.Mutex
 	held     []*protocol.UDPMessage // Messages held back until the hook is done with them
-	conn     UDPConn
-	connLock sync.Mutex
-	closed   bool
-
 	aclCache map[string]error
+
+	connLock       sync.Mutex
+	conn           UDPConn
+	closed         atomic.Bool // Also read by admission without taking connLock.
+	dialing        bool
+	closeAfterDial func(UDPConn)
 }
 
 func newUDPSessionEntry(
 	id uint32, io udpIO,
 	dialFunc func(string) (UDPConn, error),
-	exitFunc func(error),
+	exitFunc func(error, bool),
+	workers *sync.WaitGroup,
 ) (e *udpSessionEntry) {
 	e = &udpSessionEntry{
 		ID:   id,
@@ -63,30 +77,56 @@ func newUDPSessionEntry(
 
 		DialFunc: dialFunc,
 		ExitFunc: exitFunc,
+		workers:  workers,
 	}
 
 	return e
 }
 
 // CloseWithErr closes the session and calls ExitFunc with the given error.
-// A nil error indicates the session is cleaned up due to timeout.
+// A nil error indicates manager shutdown.
 func (e *udpSessionEntry) CloseWithErr(err error) {
-	// We need this lock to ensure not to create conn after session exit
+	e.closeBefore(err, time.Time{})
+}
+
+func (e *udpSessionEntry) closeBefore(err error, cutoff time.Time) {
 	e.connLock.Lock()
 
-	if e.closed {
-		// Already closed
+	idle := !cutoff.IsZero()
+	if e.closed.Load() || (idle && e.Last.Get().After(cutoff)) {
+		// Already closed, or active again since the idle scan.
 		e.connLock.Unlock()
 		return
 	}
 
-	e.closed = true
-	if e.conn != nil {
-		_ = e.conn.Close()
+	e.closed.Store(true)
+	if e.dialing {
+		// Reserve the slot until the outstanding dial has disposed of its
+		// result. The idle sweep can continue with other sessions meanwhile.
+		e.closeAfterDial = func(conn UDPConn) { e.finishClose(conn, err, idle) }
+		e.connLock.Unlock()
+		return
 	}
+	conn := e.conn
 	e.connLock.Unlock()
+	e.finishClose(conn, err, idle)
+}
 
-	e.ExitFunc(err)
+func (e *udpSessionEntry) finishClose(conn UDPConn, err error, idle bool) {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	e.ExitFunc(err, idle)
+}
+
+func (e *udpSessionEntry) touch() bool {
+	e.connLock.Lock()
+	defer e.connLock.Unlock()
+	if e.closed.Load() {
+		return false
+	}
+	e.Last.Set(time.Now())
+	return true
 }
 
 // Feed feeds a UDP message to the session.
@@ -96,28 +136,60 @@ func (e *udpSessionEntry) CloseWithErr(err error) {
 // Until the connection is established, messages are held back instead, and are
 // written together once the hook is done with them.
 func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
-	e.Last.Set(time.Now())
+	// A closing dial may still hold feedMu. Reject late packets immediately.
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	e.feedMu.Lock()
+	defer e.feedMu.Unlock()
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	// The first fragment reserves a slot. Only a complete datagram can
+	// refresh it, so repeated or constantly replaced partial packets expire.
 	dfMsg := e.D.Feed(msg)
 	if dfMsg == nil {
 		return 0, nil
+	}
+	if !e.touch() {
+		return 0, net.ErrClosed
 	}
 	if e.conn != nil {
 		return e.write(dfMsg)
 	}
 
-	e.held = append(e.held, dfMsg)
-	packets := make([][]byte, len(e.held))
-	for i, m := range e.held {
+	held := append(e.held, dfMsg)
+	e.held = nil
+	packets := make([][]byte, len(held))
+	size := 0
+	for i, m := range held {
+		size += len(m.Data)
 		packets[i] = m.Data
 	}
-	firstAddr := e.held[0].Addr
+	if size > maxHookBytes {
+		e.CloseWithErr(errUDPHookLimit)
+		return 0, errUDPHookLimit
+	}
+	firstAddr := held[0].Addr
 	addr := firstAddr
 	done, err := e.IO.Hook(packets, &addr)
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	if err != nil {
 		e.CloseWithErr(err)
 		return 0, err
 	}
 	if !done {
+		if len(held) >= maxHookPackets || size >= maxHookBytes {
+			e.CloseWithErr(errUDPHookLimit)
+			return 0, errUDPHookLimit
+		}
+		// Retain only the payload, not the receive buffer backing it.
+		saved := *dfMsg
+		saved.Data = bytes.Clone(dfMsg.Data)
+		held[len(held)-1] = &saved
+		e.held = held
 		return 0, nil
 	}
 	if err := e.initConn(firstAddr, addr); err != nil {
@@ -126,8 +198,6 @@ func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
 	if e.OverrideAddr == "" {
 		e.aclCache = map[string]error{firstAddr: nil}
 	}
-	held := e.held
-	e.held = nil
 	total := 0
 	for _, m := range held {
 		n, err := e.write(m)
@@ -148,6 +218,10 @@ func (e *udpSessionEntry) write(dfMsg *protocol.UDPMessage) (int, error) {
 		return 0, err
 	}
 
+	// Policy checks can outlive this session, even across reuse of its ID.
+	if e.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	return e.conn.WriteTo(dfMsg.Data, addr)
 }
 
@@ -175,21 +249,35 @@ func (e *udpSessionEntry) checkAddr(addr string) error {
 // which is what the hook turned the address of the first message into.
 // If no error is returned, the e.conn is set to the new connection.
 func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
-	// We need this lock to ensure not to create conn after session exit
 	e.connLock.Lock()
-
-	if e.closed {
+	if e.closed.Load() {
 		e.connLock.Unlock()
-		return errors.New("session is closed")
+		return net.ErrClosed
 	}
+	e.dialing = true
+	e.connLock.Unlock()
 
 	conn, err := e.DialFunc(addr)
+	if err == nil && (conn == nil || typedNil(conn)) {
+		err = errors.New("outbound returned no UDP connection")
+	}
 	if err != nil {
-		// Fail fast if DialFunc failed
-		// (usually indicates the connection has been rejected by the ACL)
+		// Only a successful dial transfers ownership. A failed outbound
+		// may return a typed nil in the UDPConn interface.
+		conn = nil
+	}
+
+	e.connLock.Lock()
+	e.dialing = false
+	if closeConn := e.closeAfterDial; closeConn != nil {
 		e.connLock.Unlock()
-		// CloseWithErr acquires the connLock again
-		e.CloseWithErr(err)
+		closeConn(conn)
+		return net.ErrClosed
+	}
+	if err != nil {
+		e.closed.Store(true)
+		e.connLock.Unlock()
+		e.finishClose(conn, err, false)
 		return err
 	}
 
@@ -200,10 +288,16 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 		e.OverrideAddr = addr
 		e.OriginalAddr = firstAddr
 	}
-	go e.receiveLoop()
+	e.workers.Go(e.receiveLoop)
 
 	e.connLock.Unlock()
 	return nil
+}
+
+var udpMsgBufPool = sync.Pool{
+	New: func() any {
+		return new([protocol.MaxUDPSize]byte)
+	},
 }
 
 // receiveLoop receives incoming UDP packets, packs them into UDP messages,
@@ -212,16 +306,20 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 // or the IO returns error when sending.
 func (e *udpSessionEntry) receiveLoop() {
 	udpBuf := make([]byte, protocol.MaxUDPSize)
-	msgBuf := make([]byte, protocol.MaxUDPSize)
 	// Reused for every packet, SendMessage does not keep it
-	msg := &protocol.UDPMessage{}
+	var msg protocol.UDPMessage
 	for {
 		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
+		if err == nil && (udpN < 0 || udpN > len(udpBuf)) {
+			err = errors.New("invalid UDP read count")
+		}
 		if err != nil {
 			e.CloseWithErr(err)
 			return
 		}
-		e.Last.Set(time.Now())
+		if !e.touch() {
+			return
+		}
 
 		if e.OriginalAddr != "" {
 			// Use the original address in the opposite direction,
@@ -230,7 +328,7 @@ func (e *udpSessionEntry) receiveLoop() {
 			rAddr = e.OriginalAddr
 		}
 
-		*msg = protocol.UDPMessage{
+		msg = protocol.UDPMessage{
 			SessionID: e.ID,
 			PacketID:  0,
 			FragID:    0,
@@ -238,7 +336,13 @@ func (e *udpSessionEntry) receiveLoop() {
 			Addr:      rAddr,
 			Data:      udpBuf[:udpN],
 		}
-		err = sendMessageAutoFrag(e.IO, msgBuf, msg)
+		// Borrow the serialization buffer only across sendMessageAutoFrag:
+		// quic.Conn.SendDatagram copies the serialized frame payload into a new
+		// DatagramFrame synchronously before queueing, so returning msgBufPtr
+		// before blocking in ReadFrom cuts idle per-session buffer retention by 50%.
+		msgBufPtr := udpMsgBufPool.Get().(*[protocol.MaxUDPSize]byte)
+		err = sendMessageAutoFrag(e.IO, msgBufPtr[:], &msg)
+		udpMsgBufPool.Put(msgBufPtr)
 		if err != nil {
 			e.CloseWithErr(err)
 			return
@@ -254,8 +358,16 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation
-		msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
+		if errTooLarge == nil || errTooLarge.MaxDatagramPayloadSize <= int64(msg.HeaderSize()) ||
+			errTooLarge.MaxDatagramPayloadSize >= int64(msg.Size()) {
+			return err
+		}
+		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
+		if len(fMsgs) == 0 {
+			// The payload cannot fit in the protocol's fragment count.
+			return err
+		}
 		for _, fMsg := range fMsgs {
 			err := io.SendMessage(buf, &fMsg)
 			if err != nil {
@@ -274,19 +386,33 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 // Similar to standard NAT, a UDP session is destroyed when no UDP message is received
 // for a certain period of time (specified by idleTimeout).
 type udpSessionManager struct {
+	diagnostics *Diagnostics
+	workers     sync.WaitGroup
 	io          udpIO
 	eventLogger udpEventLogger
 	idleTimeout time.Duration
+	maxSessions int
 
-	mutex sync.RWMutex
-	m     map[uint32]*udpSessionEntry
+	mutex  sync.RWMutex
+	m      map[uint32]*udpSessionEntry
+	closed bool // Shutdown seals admission before taking the final snapshot.
+
+	// The idle cleanup loop runs only while at least one session exists (yue
+	// fork). Every authenticated HY2 connection owns a manager, and most of
+	// them never carry UDP, so an always-on 1 s ticker per connection was pure
+	// scheduler/timer upkeep. Both fields are guarded by mutex, which is also
+	// what inserts into and deletes from m, so "last session gone -> loop
+	// exits" and "first session added -> loop starts" cannot interleave badly.
+	stopCh         chan struct{} // set by Run; nil until then
+	cleanupRunning bool
 }
 
-func newUDPSessionManager(io udpIO, eventLogger udpEventLogger, idleTimeout time.Duration) *udpSessionManager {
+func newUDPSessionManager(io udpIO, eventLogger udpEventLogger, idleTimeout time.Duration, maxSessions int) *udpSessionManager {
 	return &udpSessionManager{
 		io:          io,
 		eventLogger: eventLogger,
 		idleTimeout: idleTimeout,
+		maxSessions: maxSessions,
 		m:           make(map[uint32]*udpSessionEntry),
 	}
 }
@@ -295,9 +421,15 @@ func newUDPSessionManager(io udpIO, eventLogger udpEventLogger, idleTimeout time
 // Exit and returns error when the underlying io returns error (e.g. closed).
 func (m *udpSessionManager) Run() error {
 	stopCh := make(chan struct{})
-	go m.idleCleanupLoop(stopCh)
-	defer close(stopCh)
-	defer m.cleanup(false)
+	m.mutex.Lock()
+	m.stopCh = stopCh
+	m.mutex.Unlock()
+	defer func() {
+		close(stopCh)
+		m.cleanup(false)
+		// No more feed calls can add workers after the receive loop exits.
+		m.workers.Wait()
+	}()
 
 	for {
 		msg, err := m.io.ReceiveMessage()
@@ -308,6 +440,17 @@ func (m *udpSessionManager) Run() error {
 	}
 }
 
+// startIdleCleanupLocked starts the idle cleanup loop if it is not running.
+// The caller holds m.mutex for writing.
+func (m *udpSessionManager) startIdleCleanupLocked() {
+	if m.cleanupRunning || m.stopCh == nil {
+		return
+	}
+	m.cleanupRunning = true
+	stop := m.stopCh
+	m.workers.Go(func() { m.idleCleanupLoop(stop) })
+}
+
 func (m *udpSessionManager) idleCleanupLoop(stopCh <-chan struct{}) {
 	ticker := time.NewTicker(idleCleanupInterval)
 	defer ticker.Stop()
@@ -315,61 +458,146 @@ func (m *udpSessionManager) idleCleanupLoop(stopCh <-chan struct{}) {
 		select {
 		case <-ticker.C:
 			m.cleanup(true)
+			// Exit once no session is left; the next new session restarts
+			// the loop under the same lock (see startIdleCleanupLocked).
+			m.mutex.Lock()
+			if len(m.m) == 0 {
+				m.cleanupRunning = false
+				m.mutex.Unlock()
+				return
+			}
+			m.mutex.Unlock()
 		case <-stopCh:
+			m.mutex.Lock()
+			m.cleanupRunning = false
+			m.mutex.Unlock()
 			return
 		}
 	}
 }
 
-func (m *udpSessionManager) cleanup(idleOnly bool) {
-	// We use RLock here as we are only scanning the map, not deleting from it.
+// idleCleanupActive reports whether the idle cleanup loop is running.
+func (m *udpSessionManager) idleCleanupActive() bool {
 	m.mutex.RLock()
-	timeoutEntry := make([]*udpSessionEntry, 0, len(m.m))
-	now := time.Now()
+	defer m.mutex.RUnlock()
+	return m.cleanupRunning
+}
+
+func (m *udpSessionManager) cleanup(idleOnly bool) {
+	m.mutex.Lock()
+	var timeoutEntry []*udpSessionEntry
+	var cutoff time.Time
+	if idleOnly {
+		cutoff = time.Now().Add(-m.idleTimeout)
+	} else {
+		m.closed = true
+		timeoutEntry = make([]*udpSessionEntry, 0, len(m.m))
+	}
 	for _, entry := range m.m {
-		if !idleOnly || now.Sub(entry.Last.Get()) > m.idleTimeout {
+		if !idleOnly || !entry.Last.Get().After(cutoff) {
 			timeoutEntry = append(timeoutEntry, entry)
 		}
 	}
-	m.mutex.RUnlock()
+	m.mutex.Unlock()
 
 	for _, entry := range timeoutEntry {
 		// This eventually calls entry.ExitFunc,
 		// where the m.mutex will be locked again to remove the entry from the map.
-		entry.CloseWithErr(nil)
+		entry.closeBefore(nil, cutoff)
+	}
+}
+
+// canAdmit decides admission for one datagram before receive accounting.
+// Rejected datagrams never reach feed. Run is the only producer of
+// sessions, so between this check and feed no other goroutine can consume a
+// free slot; concurrent cleanup can only release one. feed keeps its own cap
+// for non-network callers and reserves before allocating fragment state.
+func (m *udpSessionManager) canAdmit(id uint32) bool {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if m.closed {
+		return false
+	}
+	if entry := m.m[id]; entry != nil {
+		// Close can block. Keep its slot reserved until the socket is gone,
+		// but don't bill packets that Feed would discard in the meantime.
+		if entry.closed.Load() {
+			if d := m.diagnostics; d != nil {
+				d.udpClosingDrops.Add(1)
+			}
+			return false
+		}
+		return true
+	}
+	if len(m.m) < m.maxSessions {
+		return true
+	}
+	m.recordLimitDrop()
+	return false
+}
+
+func (m *udpSessionManager) recordLimitDrop() {
+	if d := m.diagnostics; d != nil {
+		d.udpSessionLimitDrops.Add(1)
 	}
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
-	m.mutex.RLock()
+	if !frag.ValidMessage(msg) {
+		return
+	}
+	m.mutex.Lock()
+	if m.closed {
+		m.mutex.Unlock()
+		return
+	}
 	entry := m.m[msg.SessionID]
-	m.mutex.RUnlock()
 
 	// Create a new session if not exists
 	if entry == nil {
+		// Reserve before defragmentation, hooks or socket creation: incomplete
+		// fragments consume memory too. Never evict a working session to make
+		// room for a new ID, or close the QUIC connection when it reaches its
+		// cap. A later datagram may retry after idle/error cleanup frees space.
+		if len(m.m) >= m.maxSessions {
+			m.mutex.Unlock()
+			m.recordLimitDrop()
+			return
+		}
+		id := msg.SessionID
 		dialFunc := func(addr string) (UDPConn, error) {
-			// Log the event
-			m.eventLogger.New(msg.SessionID, addr)
-			// Dial target
+			m.eventLogger.New(id, addr)
+			if entry.closed.Load() {
+				return nil, net.ErrClosed
+			}
 			return m.io.UDP(addr)
 		}
-		exitFunc := func(err error) {
-			// Log the event
-			m.eventLogger.Close(entry.ID, err)
-
-			// Remove the session from the map
+		exitFunc := func(err error, idle bool) {
+			// Release capacity before calling an external logger.
 			m.mutex.Lock()
-			delete(m.m, entry.ID)
+			if m.m[entry.ID] == entry {
+				delete(m.m, entry.ID)
+				if d := m.diagnostics; d != nil {
+					d.udpSessionsClosed.Add(1)
+					if idle {
+						d.udpIdleCloses.Add(1)
+					}
+				}
+			}
 			m.mutex.Unlock()
+			m.eventLogger.Close(entry.ID, err)
 		}
 
-		entry = newUDPSessionEntry(msg.SessionID, m.io, dialFunc, exitFunc)
+		entry = newUDPSessionEntry(id, m.io, dialFunc, exitFunc, &m.workers)
 
 		// Insert the session into the map
-		m.mutex.Lock()
-		m.m[msg.SessionID] = entry
-		m.mutex.Unlock()
+		m.m[id] = entry
+		if d := m.diagnostics; d != nil {
+			d.udpSessionsOpened.Add(1)
+		}
+		m.startIdleCleanupLocked()
 	}
+	m.mutex.Unlock()
 
 	// Feed the message to the session
 	// Feed (send) errors are ignored for now,

@@ -2,8 +2,8 @@ package realm
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -12,7 +12,8 @@ import (
 const defaultServerPunchEventBuffer = 16
 
 type ServerPuncher struct {
-	conn *PunchPacketConn
+	conn   *PunchPacketConn
+	parent context.Context
 
 	mu       sync.Mutex
 	attempts map[string]chan PunchPacketEvent
@@ -27,9 +28,10 @@ func NewServerPuncher(ctx context.Context, conn *PunchPacketConn) (*ServerPunche
 	}
 	p := &ServerPuncher{
 		conn:     conn,
+		parent:   ctx,
 		attempts: make(map[string]chan PunchPacketEvent),
 	}
-	go p.dispatch(ctx)
+	go p.dispatch()
 	return p, nil
 }
 
@@ -76,15 +78,25 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	select {
+	case <-p.conn.done:
+		return PunchResult{}, net.ErrClosed
+	case <-p.parent.Done():
+		return PunchResult{}, punchContextError(p.parent)
+	case <-ctx.Done():
+		return PunchResult{}, punchContextError(ctx)
+	default:
+	}
 	sendPunchPackets(p.conn, candidates, meta, PunchPacketHello)
 
 	for {
 		select {
+		case <-p.conn.done:
+			return PunchResult{}, net.ErrClosed
+		case <-p.parent.Done():
+			return PunchResult{}, punchContextError(p.parent)
 		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return PunchResult{}, ErrPunchTimeout
-			}
-			return PunchResult{}, ctx.Err()
+			return PunchResult{}, punchContextError(ctx)
 		case <-ticker.C:
 			sendPunchPackets(p.conn, candidates, meta, PunchPacketHello)
 		case ev := <-events:
@@ -99,10 +111,12 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, localAddr
 	}
 }
 
-func (p *ServerPuncher) dispatch(ctx context.Context) {
+func (p *ServerPuncher) dispatch() {
 	for {
 		select {
-		case <-ctx.Done():
+		case <-p.conn.done:
+			return
+		case <-p.parent.Done():
 			return
 		case ev := <-p.conn.Events():
 			p.mu.Lock()

@@ -10,6 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func closeTestPacketConn(t *testing.T, conn net.PacketConn) {
+	t.Helper()
+	assert.NoError(t, conn.Close())
+}
+
 // fakeUDPLikeConn satisfies udpLikePacketConn without being a *net.UDPConn,
 // representing wrappers like realm.PunchPacketConn that proxy SyscallConn /
 // Set{Read,Write}Buffer through to a real UDP socket.

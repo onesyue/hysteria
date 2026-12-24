@@ -1,11 +1,11 @@
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
 
 # GOPROXY is disabled by default, use:
 # docker build --build-arg GOPROXY="https://goproxy.io" ...
 # to enable GOPROXY.
 ARG GOPROXY=""
 
-ENV GOPROXY ${GOPROXY}
+ENV GOPROXY=${GOPROXY}
 
 COPY . /go/src/github.com/apernet/hysteria
 
@@ -13,11 +13,12 @@ WORKDIR /go/src/github.com/apernet/hysteria
 
 RUN set -ex \
     && apk add git build-base bash python3 \
+    && go work edit -replace=github.com/apernet/quic-go=./.ci/quic-go \
     && python hyperbole.py build -r \
     && mv ./build/hysteria-* /go/bin/hysteria
 
 # multi-stage builds to create the final image
-FROM alpine AS dist
+FROM alpine:3.24.1@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b AS dist
 
 # set up nsswitch.conf for Go's "netgo" implementation
 # - https://github.com/golang/go/blob/go1.9.1/src/net/conf.go#L194-L275

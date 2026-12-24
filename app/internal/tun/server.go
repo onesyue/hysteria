@@ -61,17 +61,31 @@ type EventLogger interface {
 	UDPError(addr string, err error)
 }
 
+var (
+	errInvalidConfig  = errors.New("TUN 配置无效")
+	errAlreadyServing = errors.New("TUN 服务已启动")
+)
+
 // Serve sets up the TUN interface (and its routes, if AutoRoute is set),
 // then forwards traffic until Close is called.
 func (s *Server) Serve() error {
+	if s == nil {
+		return errInvalidConfig
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return net.ErrClosed
 	}
+	if s.done != nil {
+		s.mu.Unlock()
+		return errAlreadyServing
+	}
 	s.done = make(chan struct{})
-	if err := s.start(); err != nil {
-		_ = s.closeLocked()
+	if err := s.start(isIPv6Supported); err != nil {
+		if closeErr := s.closeLocked(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 		s.mu.Unlock()
 		return err
 	}
@@ -105,15 +119,21 @@ func (s *Server) closeLocked() error {
 	return errors.Join(errs...)
 }
 
-func (s *Server) start() error {
+func (s *Server) start(supportsIPv6 func() bool) error {
+	if s.HyClient == nil || CheckConfig(s) != OK {
+		return errInvalidConfig
+	}
 	logger := s.Logger
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	inet6Address := s.Inet6Address
-	if !isIPv6Supported() {
+	if !supportsIPv6() {
 		logger.Warn("IPv6 is not supported or enabled on this system, TUN device is created without IPv6 support")
 		inet6Address = nil
+		if len(s.Inet4Address) == 0 {
+			return errInvalidConfig
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -46,7 +46,7 @@ func (h *Sniffer) Check(isUDP bool, reqAddr string) bool {
 		// Is a domain and domain rewriting is disabled
 		return false
 	}
-	portNum, err := strconv.Atoi(port)
+	portNum, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
 		return false
 	}
@@ -65,49 +65,69 @@ func (h *Sniffer) TCP(stream server.HyStream, reqAddr *string) ([]byte, error) {
 		timeout = sniffDefaultTimeout
 	}
 	if err := stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		recordReadError(err)
 		return nil, err
 	}
 	// Make sure to reset the deadline after sniffing
-	defer stream.SetReadDeadline(time.Time{})
+	defer func() {
+		if err := stream.SetReadDeadline(time.Time{}); err != nil {
+			counts.resetErrors.Add(1)
+		}
+	}()
 
 	rec := &recorder{r: io.LimitReader(stream, sniffMaxTCPBytes)}
-	rewrite(reqAddr, sniffStream(bufio.NewReader(rec)))
+	r := bufio.NewReader(rec)
+	b, err := r.Peek(1)
+	switch {
+	case err != nil:
+		rec.recordMiss(&counts.unknown)
+	case b[0] == 0x16: // TLS handshake record
+		if rewrite(reqAddr, serverName(readClientHello(r))) {
+			counts.tlsHits.Add(1)
+		} else {
+			rec.recordMiss(&counts.tlsMisses)
+		}
+	case isHTTP(r):
+		req, err := http.ReadRequest(r)
+		if err == nil && rewrite(reqAddr, req.Host) {
+			counts.httpHits.Add(1)
+		} else {
+			rec.recordMiss(&counts.httpMisses)
+		}
+	default:
+		rec.recordMiss(&counts.unknown)
+	}
 	return rec.buf, nil
 }
 
 // UDP looks for a QUIC ClientHello, which can span multiple packets.
 func (h *Sniffer) UDP(packets [][]byte, reqAddr *string) (bool, error) {
+	packets = packets[:min(len(packets), sniffMaxUDPPackets)]
 	var c quicCrypto
 	for i, p := range packets {
 		if !c.feed(p) && i == 0 {
 			// Not QUIC
+			counts.unknown.Add(1)
 			return true, nil
 		}
 	}
-	hello, more := clientHello(c.stream())
-	if more && len(packets) < sniffMaxUDPPackets {
-		return false, nil
+	stream, ok := c.stream()
+	if !ok {
+		counts.quicMisses.Add(1)
+		return true, nil
 	}
-	rewrite(reqAddr, serverName(hello))
-	return true, nil
-}
-
-// sniffStream returns the domain in an HTTP request or a TLS ClientHello read from r.
-func sniffStream(r *bufio.Reader) string {
-	b, err := r.Peek(1)
-	switch {
-	case err != nil:
-		return ""
-	case b[0] == 0x16: // TLS handshake record
-		return serverName(readClientHello(r))
-	case isHTTP(r):
-		req, err := http.ReadRequest(r)
-		if err != nil {
-			return ""
+	hello, more := clientHello(stream)
+	if more {
+		if len(packets) < sniffMaxUDPPackets {
+			return false, nil
 		}
-		return req.Host
+		counts.limited.Add(1)
+	} else if rewrite(reqAddr, serverName(hello)) {
+		counts.quicHits.Add(1)
+	} else {
+		counts.quicMisses.Add(1)
 	}
-	return ""
+	return true, nil
 }
 
 // isHTTP reports whether r starts with an HTTP method, like GET or M-SEARCH, and a space.
@@ -127,25 +147,38 @@ func isHTTP(r *bufio.Reader) bool {
 }
 
 // rewrite replaces the host of reqAddr with a sniffed domain, keeping the port.
-func rewrite(reqAddr *string, host string) {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		// HTTP Host can have a port
+func rewrite(reqAddr *string, host string) bool {
+	if reqAddr == nil {
+		return false
+	}
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		// Only HTTP authorities can include a port.
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil || strings.HasPrefix(host, "[") {
+			return false
+		}
 		host = h
 	}
 	_, port, err := net.SplitHostPort(*reqAddr)
 	if err != nil || !isDomain(host) {
-		return
+		return false
 	}
 	*reqAddr = net.JoinHostPort(host, port)
+	return true
 }
 
 func isDomain(s string) bool {
+	s = strings.TrimSuffix(s, ".")
 	if s == "" || len(s) > 253 || net.ParseIP(s) != nil {
 		return false
 	}
-	for _, c := range []byte(s) {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '_') {
+	for label := range strings.SplitSeq(s, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
+		}
+		for _, c := range []byte(label) {
+			if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
 		}
 	}
 	return true
@@ -155,10 +188,12 @@ func isDomain(s string) bool {
 type recorder struct {
 	r   io.Reader
 	buf []byte
+	err error
 }
 
 func (r *recorder) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.buf = append(r.buf, p[:n]...)
+	r.err = err
 	return n, err
 }

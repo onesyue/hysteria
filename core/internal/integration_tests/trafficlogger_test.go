@@ -85,13 +85,21 @@ func TestClientServerTrafficLoggerTCP(t *testing.T) {
 	time.Sleep(1 * time.Second) // Need some time for the server to receive the data
 
 	// Client reads from server again but blocked
-	trafficLogger.EXPECT().UntraceStream(mock.Anything).Return().Once()
+	streamDone := make(chan struct{})
+	trafficLogger.EXPECT().UntraceStream(mock.Anything).Run(func(server.HyStream) {
+		close(streamDone)
+	}).Return().Once()
 	trafficLogger.EXPECT().LogTraffic("nobody", uint64(0), uint64(4)).Return(false).Once()
 	trafficLogger.EXPECT().LogOnlineState("nobody", false).Return().Once()
 	sobConnCh <- []byte("nope")
 	n, err = conn.Read(buf)
 	assert.Zero(t, n)
 	assert.Error(t, err)
+	select {
+	case <-streamDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the server stream handler to stop")
+	}
 
 	// The client should be disconnected
 	_, err = c.TCP("whatever")
@@ -165,14 +173,25 @@ func TestClientServerTrafficLoggerUDP(t *testing.T) {
 	assert.Equal(t, rAddr, addr)
 	assert.Equal(t, "big mad", string(bs))
 
-	// Client reads from server again but blocked
+	// Account downstream UDP after sending so fragmented datagrams are billed once.
+	// A refused datagram may reach the client before the connection closes; QUIC
+	// does not order those events. Assert disconnect within at most two reads.
+	// core/server/udp_accounting_yue_test.go covers exact billing independently.
 	trafficLogger.EXPECT().LogTraffic("nobody", uint64(0), uint64(4)).Return(false).Once()
 	trafficLogger.EXPECT().LogOnlineState("nobody", false).Return().Once()
 	sobConnCh <- []byte("nope")
-	bs, rAddr, err = conn.Receive()
-	assert.Equal(t, err, io.EOF)
-	assert.Empty(t, rAddr)
-	assert.Empty(t, bs)
+	// At most one datagram may still get through; the read after it must fail.
+	// Two reads is the exact bound: one for the in-flight overshoot, one to
+	// observe the teardown. A third would mean the block never landed.
+	for range 2 {
+		bs, rAddr, err = conn.Receive()
+		if err != nil {
+			break
+		}
+		assert.Equal(t, addr, rAddr)
+		assert.Equal(t, "nope", string(bs))
+	}
+	assert.Equal(t, io.EOF, err)
 
 	// The client should be disconnected
 	_, err = c.UDP()

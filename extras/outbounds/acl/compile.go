@@ -100,30 +100,20 @@ func parseProtoPort(s string) (protoPort, bool) {
 	if len(parts) == 1 || parts[1] == "*" {
 		return pp, true
 	}
-	// We allow either a single port or a range (e.g. "1000-2000")
-	ports := strings.SplitN(strings.TrimSpace(parts[1]), "-", 2)
-	if len(ports) == 1 {
-		p64, err := strconv.ParseUint(parts[1], 10, 16)
-		if err != nil {
-			return protoPort{}, false
-		}
-		pp.StartPort = uint16(p64)
-		pp.EndPort = pp.StartPort
-	} else {
-		p64, err := strconv.ParseUint(ports[0], 10, 16)
-		if err != nil {
-			return protoPort{}, false
-		}
-		pp.StartPort = uint16(p64)
-		p64, err = strconv.ParseUint(ports[1], 10, 16)
-		if err != nil {
-			return protoPort{}, false
-		}
-		pp.EndPort = uint16(p64)
-		if pp.StartPort > pp.EndPort {
+	// The parser already trimmed the field. Both endpoints must be decimal.
+	first, last, isRange := strings.Cut(parts[1], "-")
+	start, err := strconv.ParseUint(first, 10, 16)
+	if err != nil {
+		return protoPort{}, false
+	}
+	end := start
+	if isRange {
+		end, err = strconv.ParseUint(last, 10, 16)
+		if err != nil || start > end {
 			return protoPort{}, false
 		}
 	}
+	pp.StartPort, pp.EndPort = uint16(start), uint16(end)
 	pp.HasPort = true
 	return pp, true
 }
@@ -131,7 +121,11 @@ func parseProtoPort(s string) (protoPort, bool) {
 // compileHostMatcher compiles a legacy address field into a host matcher.
 // The returned string is an error message, empty on success.
 func compileHostMatcher(addr string, geoLoader GeoLoader) (hostMatcher, string) {
+	raw := addr
 	addr = normalizeHost(addr)
+	if strings.TrimSpace(addr) == "" {
+		return nil, "empty address"
+	}
 	if addr == "*" || addr == "all" {
 		// Match all hosts
 		return &allMatcher{}, ""
@@ -143,48 +137,51 @@ func compileHostMatcher(addr string, geoLoader GeoLoader) (hostMatcher, string) 
 		return compileGeoSiteMatcher(addr[8:], geoLoader)
 	}
 	if strings.HasPrefix(addr, "suffix:") {
-		return compileSuffixMatcher(addr[7:])
+		return compileDomainMatcher(addr[7:], domainMatchSuffix)
 	}
-	if strings.Contains(addr, "/") {
-		// CIDR matcher
-		_, ipnet, err := net.ParseCIDR(addr)
-		if err != nil {
-			return nil, fmt.Sprintf("invalid CIDR address: %s", addr)
-		}
-		return &cidrMatcher{ipnet}, ""
+	// Do not remove trailing dots from prefixes or IPv6 literals, or
+	// reinterpret malformed IP syntax as an exact domain.
+	if strings.ContainsAny(raw, "/:[]") {
+		return compileIPMatcher(raw)
 	}
 	if ip := net.ParseIP(addr); ip != nil {
 		// Single IP matcher
 		return &ipMatcher{ip}, ""
 	}
-	return compileDomainMatcher(addr), ""
+	return compileDomainMatcher(addr, domainMatchExact)
 }
 
-// compileDomainMatcher compiles an exact or wildcard domain pattern.
-// The pattern must already be normalized.
-func compileDomainMatcher(pattern string) hostMatcher {
-	if strings.Contains(pattern, "*") {
-		return &domainMatcher{
-			Pattern: pattern,
-			Mode:    domainMatchWildcard,
+// compileIPMatcher accepts either a CIDR prefix or a single IP literal.
+func compileIPMatcher(pattern string) (hostMatcher, string) {
+	if strings.Contains(pattern, "/") {
+		_, ipnet, err := net.ParseCIDR(pattern)
+		if err != nil {
+			return nil, fmt.Sprintf("invalid CIDR address: %s", pattern)
 		}
+		return &cidrMatcher{ipnet}, ""
 	}
-	return &domainMatcher{
-		Pattern: pattern,
-		Mode:    domainMatchExact,
+	if ip := net.ParseIP(pattern); ip != nil {
+		return &ipMatcher{ip}, ""
 	}
+	return nil, fmt.Sprintf("invalid CIDR or IP address: %s", pattern)
 }
 
-// compileSuffixMatcher compiles a domain suffix pattern.
-// The pattern must already be normalized.
-func compileSuffixMatcher(suffix string) (hostMatcher, string) {
-	if len(suffix) == 0 {
-		return nil, "empty domain suffix"
+// Patterns and request names must use the same representation for IDNs.
+func compileDomainMatcher(pattern string, mode uint8) (hostMatcher, string) {
+	if mode == domainMatchExact && strings.Contains(pattern, "*") {
+		mode = domainMatchWildcard
 	}
-	return &domainMatcher{
-		Pattern: suffix,
-		Mode:    domainMatchSuffix,
-	}, ""
+	pattern = unicodeDomain(pattern)
+	if strings.TrimSpace(pattern) == "" {
+		if mode == domainMatchSuffix {
+			return nil, "empty domain suffix"
+		}
+		return nil, "empty domain"
+	}
+	if strings.HasPrefix(pattern, ".") || strings.Contains(pattern, "..") {
+		return nil, "invalid domain pattern: empty label"
+	}
+	return &domainMatcher{Pattern: pattern, Mode: mode}, ""
 }
 
 // compileGeoIPMatcher compiles a GeoIP country code.

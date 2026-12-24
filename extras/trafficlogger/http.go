@@ -1,10 +1,19 @@
 package trafficlogger
 
 import (
+	"bufio"
 	"cmp"
+	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"math"
 	"net/http"
+	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,74 +34,126 @@ type TrafficStatsServer interface {
 	http.Handler
 }
 
+// NewTrafficStatsServer returns a traffic logger and HTTP handler. Callers can
+// wrap the handler with http.MaxBytesHandler to limit the entire /kick body.
 func NewTrafficStatsServer(secret string) TrafficStatsServer {
 	return &trafficStatsServerImpl{
-		StatsMap:  make(map[string]*trafficStatsEntry),
+		StatsMap:  make(map[string]trafficStatsEntry),
 		KickMap:   make(map[string]struct{}),
 		OnlineMap: make(map[string]int),
-		StreamMap: make(map[server.HyStream]*server.StreamStats),
-		Secret:    secret,
+		StreamMap: make(map[server.HyStream]*tracedStream),
+		secret:    secret,
 	}
 }
 
 type trafficStatsServerImpl struct {
 	Mutex     sync.RWMutex
-	StatsMap  map[string]*trafficStatsEntry
+	StatsMap  map[string]trafficStatsEntry
 	OnlineMap map[string]int
-	StreamMap map[server.HyStream]*server.StreamStats
+	StreamMap map[server.HyStream]*tracedStream
 	KickMap   map[string]struct{}
-	Secret    string
+	secret    string
 }
+
+// Formatting a handler must neither reveal credentials nor traverse live maps.
+func (*trafficStatsServerImpl) String() string     { return "TrafficStatsServer" }
+func (s *trafficStatsServerImpl) GoString() string { return s.String() }
 
 type trafficStatsEntry struct {
 	Tx uint64 `json:"tx"`
 	Rx uint64 `json:"rx"`
 }
 
-func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) (ok bool) {
+func addBytes(total, delta uint64) uint64 {
+	if delta > math.MaxUint64-total {
+		return math.MaxUint64
+	}
+	return total + delta
+}
+
+func (s *trafficStatsServerImpl) LogTraffic(id string, tx, rx uint64) bool {
+	// A typed nil logger is disabled and must not disconnect the client.
+	if s == nil {
+		return true
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
-	_, ok = s.KickMap[id]
-	if ok {
+	if _, ok := s.KickMap[id]; ok {
 		delete(s.KickMap, id)
 		return false
 	}
 
-	entry, ok := s.StatsMap[id]
-	if !ok {
-		entry = &trafficStatsEntry{}
-		s.StatsMap[id] = entry
-	}
-	entry.Tx += tx
-	entry.Rx += rx
+	entry := s.StatsMap[id]
+	entry.Tx = addBytes(entry.Tx, tx)
+	entry.Rx = addBytes(entry.Rx, rx)
+	s.StatsMap[id] = entry
 
 	return true
 }
 
 // LogOnlineState updates the online state to the online map.
 func (s *trafficStatsServerImpl) LogOnlineState(id string, online bool) {
+	if s == nil {
+		return
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
 	if online {
-		s.OnlineMap[id]++
-	} else {
-		s.OnlineMap[id]--
-		if s.OnlineMap[id] <= 0 {
-			delete(s.OnlineMap, id)
+		if n := s.OnlineMap[id]; n < math.MaxInt {
+			s.OnlineMap[id] = n + 1
 		}
+	} else if s.OnlineMap[id] > 1 {
+		s.OnlineMap[id]--
+	} else {
+		delete(s.OnlineMap, id)
 	}
 }
 
+type tracedStream struct {
+	id          uint64
+	authID      string
+	connID      uint32
+	initialTime time.Time
+	stats       *server.StreamStats
+}
+
+func validStreamKey(stream server.HyStream) bool {
+	v := reflect.ValueOf(stream)
+	return v.IsValid() && v.Comparable() && (v.Kind() != reflect.Pointer || !v.IsNil())
+}
+
 func (s *trafficStatsServerImpl) TraceStream(stream server.HyStream, stats *server.StreamStats) {
+	if s == nil || stats == nil || !validStreamKey(stream) {
+		return
+	}
+	// Reserve this registration before calling the stream outside the lock.
+	// UntraceStream or a later TraceStream can detach it during StreamID.
+	entry := &tracedStream{}
+	s.Mutex.Lock()
+	s.StreamMap[stream] = entry
+	s.Mutex.Unlock()
+
+	id := uint64(stream.StreamID())
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
-
-	s.StreamMap[stream] = stats
+	current, ok := s.StreamMap[stream]
+	if !ok || current != entry {
+		return
+	}
+	// Non-atomic metadata is frozen at registration. Counters stay live.
+	entry.id = id
+	entry.authID = stats.AuthID
+	entry.connID = stats.ConnID
+	entry.initialTime = stats.InitialTime
+	entry.stats = stats
 }
 
 func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
+	if s == nil || !validStreamKey(stream) {
+		return
+	}
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 
@@ -100,66 +161,115 @@ func (s *trafficStatsServerImpl) UntraceStream(stream server.HyStream) {
 }
 
 func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.Secret != "" && r.Header.Get("Authorization") != s.Secret {
+	if s == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	auth := r.Header.Values("Authorization")
+	if s.secret != "" && (len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte(s.secret)) != 1) {
+		counts.unauthorized.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if r.Method == http.MethodGet && r.URL.Path == "/" {
-		_, _ = w.Write([]byte(indexHTML))
+	var method string
+	switch r.URL.Path {
+	case "/", "/traffic", "/online", "/dump/streams":
+		method = http.MethodGet
+	case "/kick":
+		method = http.MethodPost
+	default:
+		counts.notFound.Add(1)
+		http.NotFound(w, r)
 		return
 	}
-	if r.Method == http.MethodGet && r.URL.Path == "/traffic" {
-		s.getTraffic(w, r)
+	if r.Method != method {
+		counts.methodNotAllowed.Add(1)
+		w.Header().Set("Allow", method)
+		http.Error(w, "请求方法不支持", http.StatusMethodNotAllowed)
 		return
 	}
-	if r.Method == http.MethodPost && r.URL.Path == "/kick" {
+	clearStats, ok := parseStatsQuery(r.URL)
+	if !ok {
+		counts.invalidQueries.Add(1)
+		http.Error(w, "查询参数无效", http.StatusBadRequest)
+		return
+	}
+	switch r.URL.Path {
+	case "/":
+		writeResponse(w, []byte(indexHTML))
+	case "/traffic":
+		s.getTraffic(w, r, clearStats)
+	case "/kick":
 		s.kick(w, r)
-		return
-	}
-	if r.Method == http.MethodGet && r.URL.Path == "/online" {
+	case "/online":
 		s.getOnline(w, r)
-		return
-	}
-	if r.Method == http.MethodGet && r.URL.Path == "/dump/streams" {
+	case "/dump/streams":
 		s.getDumpStreams(w, r)
-		return
 	}
-	http.NotFound(w, r)
 }
 
-func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request) {
-	bClear, _ := strconv.ParseBool(r.URL.Query().Get("clear"))
-	var jb []byte
-	var err error
-	if bClear {
-		s.Mutex.Lock()
-		jb, err = json.Marshal(s.StatsMap)
-		s.StatsMap = make(map[string]*trafficStatsEntry)
-		s.Mutex.Unlock()
-	} else {
-		s.Mutex.RLock()
-		jb, err = json.Marshal(s.StatsMap)
-		s.Mutex.RUnlock()
+// Only /traffic accepts a query. Never act on a partially decoded clear.
+func parseStatsQuery(u *url.URL) (clearStats, valid bool) {
+	if u.RawQuery == "" {
+		return false, !u.ForceQuery
 	}
+	if u.Path != "/traffic" || strings.Contains(u.RawQuery, "&") {
+		return false, false
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["clear"]) != 1 {
+		return false, false
+	}
+	clearStats, err = strconv.ParseBool(q.Get("clear"))
+	return clearStats, err == nil
+}
+
+// snapshotTraffic gives the caller exclusive ownership of the returned counters.
+// On clear, every accepted update belongs to exactly one side of the map swap.
+func (s *trafficStatsServerImpl) snapshotTraffic(ctx context.Context, clear bool) (map[string]trafficStatsEntry, error) {
+	if !clear {
+		s.Mutex.RLock()
+		defer s.Mutex.RUnlock()
+		return maps.Clone(s.StatsMap), nil
+	}
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stats := s.StatsMap
+	s.StatsMap = make(map[string]trafficStatsEntry)
+	return stats, nil
+}
+
+func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request, clearStats bool) {
+	stats, err := s.snapshotTraffic(r.Context(), clearStats)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		recordError(err, &counts.canceled)
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	}
+	// Marshal sorts the user IDs outside the stats lock.
+	jb, err := json.Marshal(stats)
+	if err != nil {
+		http.Error(w, "服务器内部错误", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(jb)
+	writeResponse(w, jb)
 }
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
 	s.Mutex.RLock()
-	defer s.Mutex.RUnlock()
-
-	jb, err := json.Marshal(s.OnlineMap)
+	online := maps.Clone(s.OnlineMap)
+	s.Mutex.RUnlock()
+	jb, err := json.Marshal(online)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "服务器内部错误", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(jb)
+	writeResponse(w, jb)
 }
 
 type dumpStreamEntry struct {
@@ -183,19 +293,23 @@ type dumpStreamEntry struct {
 	lastActiveTime time.Time
 }
 
-func (e *dumpStreamEntry) fromStreamStats(stream server.HyStream, s *server.StreamStats) {
-	e.State = s.State.Load().String()
-	e.Auth = s.AuthID
-	e.Connection = s.ConnID
-	e.Stream = uint64(stream.StreamID())
-	e.ReqAddr = s.ReqAddr.Load()
-	e.HookedReqAddr = s.HookedReqAddr.Load()
-	e.Tx = s.Tx.Load()
-	e.Rx = s.Rx.Load()
-	e.initialTime = s.InitialTime
-	e.lastActiveTime = s.LastActiveTime.Load()
-	e.InitialAt = e.initialTime.Format(time.RFC3339Nano)
-	e.LastActiveAt = e.lastActiveTime.Format(time.RFC3339Nano)
+func (stream *tracedStream) snapshot() (dumpStreamEntry, bool) {
+	if stream == nil || stream.stats == nil {
+		return dumpStreamEntry{}, false // StreamID is still pending.
+	}
+	s := stream.stats
+	return dumpStreamEntry{
+		State:          s.State.Load().String(),
+		Auth:           stream.authID,
+		Connection:     stream.connID,
+		Stream:         stream.id,
+		ReqAddr:        s.ReqAddr.Load(),
+		HookedReqAddr:  s.HookedReqAddr.Load(),
+		Tx:             s.Tx.Load(),
+		Rx:             s.Rx.Load(),
+		initialTime:    stream.initialTime,
+		lastActiveTime: s.LastActiveTime.Load(),
+	}, true
 }
 
 func formatDumpStreamLine(state, auth, connection, stream, reqAddr, hookedReqAddr, tx, rx, lifetime, lastActive string) string {
@@ -232,15 +346,26 @@ func (e *dumpStreamEntry) String() string {
 	return formatDumpStreamLine(stateText, e.Auth, connectionText, streamText, reqAddrText, hookedReqAddrText, txText, rxText, lifetime.String(), lastActive.String())
 }
 
-func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
-	var entries []dumpStreamEntry
+// Compare wall times without monotonic readings. RFC3339 preserves the offset
+// even when two timestamps represent the same instant.
+func compareStreamTime(a, b time.Time) int {
+	if order := a.UTC().Compare(b.UTC()); order != 0 {
+		return order
+	}
+	_, aOffset := a.Zone()
+	_, bOffset := b.Zone()
+	return cmp.Compare(aOffset, bOffset)
+}
 
+func (s *trafficStatsServerImpl) snapshotStreams() []dumpStreamEntry {
 	s.Mutex.RLock()
-	entries = make([]dumpStreamEntry, len(s.StreamMap))
-	index := 0
-	for stream, stats := range s.StreamMap {
-		entries[index].fromStreamStats(stream, stats)
-		index++
+	entries := make([]dumpStreamEntry, 0, len(s.StreamMap))
+	for _, stream := range s.StreamMap {
+		entry, ok := stream.snapshot()
+		if !ok {
+			continue
+		}
+		entries = append(entries, entry)
 	}
 	s.Mutex.RUnlock()
 
@@ -254,9 +379,22 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 		if ret := cmp.Compare(lhs.Stream, rhs.Stream); ret != 0 {
 			return ret
 		}
-		return 0
+		// Distinct connections may reuse both the connection and stream IDs.
+		return cmp.Or(
+			compareStreamTime(lhs.initialTime, rhs.initialTime),
+			cmp.Compare(lhs.ReqAddr, rhs.ReqAddr),
+			cmp.Compare(lhs.HookedReqAddr, rhs.HookedReqAddr),
+			cmp.Compare(lhs.State, rhs.State),
+			cmp.Compare(lhs.Tx, rhs.Tx),
+			cmp.Compare(lhs.Rx, rhs.Rx),
+			compareStreamTime(lhs.lastActiveTime, rhs.lastActiveTime),
+		)
 	})
+	return entries
+}
 
+func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.Request) {
+	entries := s.snapshotStreams()
 	accept := r.Header.Get("Accept")
 
 	if strings.Contains(accept, "text/plain") {
@@ -264,36 +402,101 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 
 		// Print table header
-		_, _ = fmt.Fprintln(w, formatDumpStreamLine("State", "Auth", "Connection", "Stream", "Req-Addr", "Hooked-Req-Addr", "TX-Bytes", "RX-Bytes", "Lifetime", "Last-Active"))
+		if _, err := fmt.Fprintln(w, formatDumpStreamLine("State", "Auth", "Connection", "Stream", "Req-Addr", "Hooked-Req-Addr", "TX-Bytes", "RX-Bytes", "Lifetime", "Last-Active")); err != nil {
+			recordError(err, &counts.writeErrors)
+			return
+		}
 		for _, entry := range entries {
-			_, _ = fmt.Fprintln(w, entry.String())
+			if _, err := fmt.Fprintln(w, entry.String()); err != nil {
+				recordError(err, &counts.writeErrors)
+				return
+			}
 		}
 		return
 	}
 
 	// Response with json by default
+	for i := range entries {
+		e := &entries[i]
+		e.InitialAt = e.initialTime.Format(time.RFC3339Nano)
+		e.LastActiveAt = e.lastActiveTime.Format(time.RFC3339Nano)
+	}
 	wrapper := struct {
 		Streams []dumpStreamEntry `json:"streams"`
 	}{entries}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	err := json.NewEncoder(w).Encode(&wrapper)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if err := json.NewEncoder(w).Encode(&wrapper); err != nil {
+		recordError(err, &counts.writeErrors)
+	}
+}
+
+// Preserve a read error returned alongside the closing bracket. Decode can
+// succeed on those bytes even though the request body was cut short.
+type kickReader struct {
+	io.Reader
+	err error
+}
+
+func (b *kickReader) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, err := b.Reader.Read(p)
+	b.err = err
+	return n, err
+}
+
+func decodeKick(body io.Reader) ([]string, error) {
+	b := &kickReader{Reader: body}
+	dec := json.NewDecoder(b)
+	var ids []string
+	if err := dec.Decode(&ids); err != nil {
+		return nil, err
+	}
+	if ids == nil || slices.Contains(ids, "") {
+		return nil, errors.New("用户列表无效")
+	}
+	// Reject a second value at its first byte, without buffering it.
+	tail := bufio.NewReader(io.MultiReader(dec.Buffered(), b))
+	for {
+		c, err := tail.ReadByte()
+		if err == io.EOF {
+			return ids, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return nil, errors.New("请求体只能包含一个 JSON 数组")
+		}
 	}
 }
 
 func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
-	var ids []string
-	err := json.NewDecoder(r.Body).Decode(&ids)
+	if err := r.Context().Err(); err != nil {
+		recordError(err, &counts.canceled)
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	}
+	ids, err := decodeKick(r.Body)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		recordError(err, &counts.invalidBodies)
+		http.Error(w, "踢出请求无效", http.StatusBadRequest)
 		return
 	}
 	s.Mutex.Lock()
+	if err := r.Context().Err(); err != nil {
+		s.Mutex.Unlock()
+		recordError(err, &counts.canceled)
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	}
 	for _, id := range ids {
 		s.KickMap[id] = struct{}{}
 	}
 	s.Mutex.Unlock()
-
+	counts.kicks.Add(1)
 	w.WriteHeader(http.StatusOK)
 }

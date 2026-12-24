@@ -58,6 +58,7 @@ func TestCloseUnblocksTimeoutDeliveryToFullQueue(t *testing.T) {
 			return make([]byte, udpBufferSize)
 		}},
 	}
+	u.readEpoch.Store(&readEpoch{changed: make(chan struct{})})
 	u.recvQueue <- &udpPacket{}
 	done := make(chan struct{})
 	t.Cleanup(func() {
@@ -79,7 +80,7 @@ func TestCloseUnblocksTimeoutDeliveryToFullQueue(t *testing.T) {
 		}
 	})
 	go func() {
-		u.recvLoop(conn)
+		u.recvLoop(conn, nil)
 		close(done)
 	}()
 	select {
@@ -148,25 +149,18 @@ func TestRecvLoopTimeoutIsNotFatal(t *testing.T) {
 			{n: 3, addr: &net.UDPAddr{}},
 		},
 	}
-	u := &udpHopPacketConn{
-		Addr:      &net.UDPAddr{},
-		recvQueue: make(chan *udpPacket, 2),
-		closeChan: make(chan struct{}),
-		bufPool: sync.Pool{New: func() any {
-			return make([]byte, udpBufferSize)
-		}},
-	}
+	u := testHopConn(conn)
+	go u.recvLoop(conn, nil)
 
-	go u.recvLoop(conn)
+	buf := make([]byte, 3)
+	_, _, err := u.ReadFrom(buf)
+	require.Error(t, err)
+	require.True(t, errors.As(err, new(net.Error)))
 
-	first := <-u.recvQueue
-	require.Error(t, first.Err)
-	require.True(t, errors.As(first.Err, new(net.Error)))
-
-	second := <-u.recvQueue
-	require.NoError(t, second.Err)
-	require.Equal(t, 3, second.N)
-	u.bufPool.Put(second.Buf)
+	n, _, err := u.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.Equal(t, "pay", string(buf))
 }
 
 func TestHopReappliesStoredDeadlines(t *testing.T) {

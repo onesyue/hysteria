@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -43,7 +45,8 @@ type Addr struct {
 func ParseAddr(s string) (*Addr, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidAddr, err)
+		// A URL parse error can include the entire address, including the token.
+		return nil, fmt.Errorf("%w: 地址格式无效", ErrInvalidAddr)
 	}
 
 	rendezvousScheme, defaultPort, err := schemeInfo(u.Scheme)
@@ -57,13 +60,13 @@ func ParseAddr(s string) (*Addr, error) {
 		return nil, fmt.Errorf("%w: realm token is required", ErrInvalidAddr)
 	}
 	token, err := url.PathUnescape(u.User.String())
-	if err != nil || token == "" {
+	if err != nil || token == "" || strings.IndexFunc(token, unicode.IsControl) >= 0 {
 		return nil, fmt.Errorf("%w: realm token is required", ErrInvalidAddr)
 	}
-	if u.RawQuery != "" && u.ForceQuery {
+	if u.ForceQuery {
 		return nil, fmt.Errorf("%w: empty query marker is not supported", ErrInvalidAddr)
 	}
-	if u.Fragment != "" || u.RawFragment != "" {
+	if strings.Contains(s, "#") {
 		return nil, fmt.Errorf("%w: fragment is not supported", ErrInvalidAddr)
 	}
 
@@ -73,8 +76,18 @@ func ParseAddr(s string) (*Addr, error) {
 	}
 
 	host := u.Hostname()
-	if host == "" {
-		return nil, fmt.Errorf("%w: rendezvous host is required", ErrInvalidAddr)
+	// Validate the original authority before JoinHostPort can repair missing
+	// brackets or turn an explicitly empty port into the default.
+	if host == "" || strings.HasSuffix(u.Host, ":") {
+		return nil, fmt.Errorf("%w: 主机或端口为空", ErrInvalidAddr)
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || strings.ContainsAny(ip.Zone(), "[]") {
+			return nil, fmt.Errorf("%w: IPv6 地址无效", ErrInvalidAddr)
+		}
+	} else if strings.ContainsAny(host, ":[]%") || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return nil, fmt.Errorf("%w: 主机名无效", ErrInvalidAddr)
 	}
 	port := u.Port()
 	if port == "" {
@@ -83,12 +96,10 @@ func ParseAddr(s string) (*Addr, error) {
 	if err := validatePort(port); err != nil {
 		return nil, err
 	}
-	hostPort := net.JoinHostPort(host, port)
-	if _, _, err := net.SplitHostPort(hostPort); err != nil {
-		return nil, fmt.Errorf("%w: invalid rendezvous host or port", ErrInvalidAddr)
+	params, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 查询参数无效", ErrInvalidAddr)
 	}
-
-	params := cloneValues(u.Query())
 	localPort, err := parseLocalPort(params["lport"])
 	if err != nil {
 		return nil, err
@@ -100,7 +111,7 @@ func ParseAddr(s string) (*Addr, error) {
 		Token:            token,
 		Host:             host,
 		Port:             port,
-		HostPort:         hostPort,
+		HostPort:         net.JoinHostPort(host, port),
 		RealmID:          realmID,
 		LocalPort:        localPort,
 		Params:           params,
@@ -114,16 +125,16 @@ func parseLocalPort(values []string) (int, error) {
 	if len(values) > 1 {
 		return 0, fmt.Errorf("%w: lport must be specified at most once", ErrInvalidAddr)
 	}
-	p, err := strconv.Atoi(values[0])
-	if err != nil || p < 1 || p > 65535 {
+	p, err := strconv.ParseUint(values[0], 10, 16)
+	if err != nil || p == 0 {
 		return 0, fmt.Errorf("%w: lport must be an integer in 1-65535", ErrInvalidAddr)
 	}
-	return p, nil
+	return int(p), nil
 }
 
 func validatePort(port string) error {
-	p, err := strconv.Atoi(port)
-	if err != nil || p <= 0 || p > 65535 {
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
 		return fmt.Errorf("%w: invalid rendezvous port", ErrInvalidAddr)
 	}
 	return nil
@@ -160,16 +171,9 @@ func parseRealmID(u *url.URL) (string, error) {
 		return "", fmt.Errorf("%w: realm id must be a single path segment", ErrInvalidAddr)
 	}
 	realmID, err := url.PathUnescape(trimmed)
-	if err != nil || realmID == "" || strings.Contains(realmID, "/") {
+	if err != nil || realmID == "" || realmID == "." || realmID == ".." ||
+		strings.Contains(realmID, "/") || strings.IndexFunc(realmID, unicode.IsControl) >= 0 {
 		return "", fmt.Errorf("%w: realm id must be a single path segment", ErrInvalidAddr)
 	}
 	return realmID, nil
-}
-
-func cloneValues(v url.Values) url.Values {
-	out := make(url.Values, len(v))
-	for k, values := range v {
-		out[k] = append([]string(nil), values...)
-	}
-	return out
 }

@@ -32,13 +32,13 @@ func NewUserPassAuthenticator(users map[string]string) *UserPassAuthenticator {
 func (a *UserPassAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
 	u, p, ok := splitUserPass(auth)
 	if !ok {
-		return false, ""
+		return decision(false, "")
 	}
 	rp, ok := a.users[u]
 	if !ok || rp != p {
-		return false, ""
+		return decision(false, "")
 	}
-	return true, u
+	return decision(true, u)
 }
 
 func splitUserPass(auth string) (user, pass string, ok bool) {

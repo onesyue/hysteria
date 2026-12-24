@@ -1,0 +1,207 @@
+package server
+
+import (
+	"errors"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/apernet/hysteria/core/v2/internal/protocol"
+)
+
+// The idle cleanup loop used to be started unconditionally for every
+// authenticated HY2 connection, with a 1 s ticker, even when the connection
+// never carried a single UDP datagram. These tests pin the on-demand contract:
+// no session -> no loop; first session -> loop; last session expired -> loop
+// exits; a later session restarts it and still expires; Run returning stops
+// everything.
+
+type idleTestIO struct {
+	msgs chan *protocol.UDPMessage
+}
+
+func (io *idleTestIO) ReceiveMessage() (*protocol.UDPMessage, error) {
+	m, ok := <-io.msgs
+	if !ok {
+		return nil, errors.New("closed")
+	}
+	return m, nil
+}
+func (io *idleTestIO) SendMessage([]byte, *protocol.UDPMessage) error { return nil }
+func (io *idleTestIO) Hook([][]byte, *string) (bool, error)           { return true, nil }
+func (io *idleTestIO) UDP(string) (UDPConn, error)                    { return newIdleTestConn(), nil }
+func (io *idleTestIO) CheckUDP(string) error                          { return nil }
+
+type idleTestConn struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newIdleTestConn() *idleTestConn { return &idleTestConn{closed: make(chan struct{})} }
+
+func (c *idleTestConn) ReadFrom([]byte) (int, string, error) {
+	<-c.closed
+	return 0, "", errors.New("closed")
+}
+func (c *idleTestConn) WriteTo(b []byte, _ string) (int, error) { return len(b), nil }
+func (c *idleTestConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+type idleTestEvents struct {
+	mu     sync.Mutex
+	closed int
+}
+
+func (e *idleTestEvents) New(uint32, string) {}
+func (e *idleTestEvents) Close(uint32, error) {
+	e.mu.Lock()
+	e.closed++
+	e.mu.Unlock()
+}
+
+func (e *idleTestEvents) closedCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closed
+}
+
+func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func udpMsg(id uint32) *protocol.UDPMessage {
+	return &protocol.UDPMessage{SessionID: id, FragCount: 1, Addr: "example.com:53", Data: []byte("x")}
+}
+
+type idleCloseCallback struct {
+	idleTestEvents
+	onClose func(uint32)
+}
+
+func (e *idleCloseCallback) Close(id uint32, err error) {
+	e.idleTestEvents.Close(id, err)
+	if e.onClose != nil {
+		e.onClose(id)
+	}
+}
+
+// Both entries are idle when the scan starts. During the first close a new
+// datagram for each ID must be able to replace one and refresh the other.
+func TestUDPIdleScanReusesSlotAndPreservesRefresh(t *testing.T) {
+	events := &idleCloseCallback{}
+	sm := newUDPSessionManager(&idleTestIO{}, events, time.Minute, 2)
+	defer sm.workers.Wait()
+	defer sm.cleanup(false)
+	fragment := func(id uint32) *protocol.UDPMessage {
+		msg := udpMsg(id)
+		msg.FragCount = 2
+		return msg
+	}
+	for _, id := range []uint32{1, 2} {
+		sm.feed(fragment(id))
+		sm.m[id].Last.Set(time.Now().Add(-2 * time.Minute))
+	}
+	events.onClose = func(id uint32) {
+		events.onClose = nil
+		if !sm.canAdmit(3) {
+			t.Error("closed session still occupies a slot during notification")
+		}
+		sm.feed(fragment(id))
+		last := fragment(3 - id)
+		last.FragID = 1
+		sm.feed(last)
+	}
+	sm.cleanup(true)
+	if sm.Count() != 2 || events.closedCount() != 1 || sm.canAdmit(3) {
+		t.Fatalf("stale idle scan lost a live session: sessions=%d closed=%d", sm.Count(), events.closedCount())
+	}
+}
+
+func TestUDPIdleCleanupRunsOnlyWhileSessionsExist(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		io := &idleTestIO{msgs: make(chan *protocol.UDPMessage)}
+		events := &idleTestEvents{}
+		sm := newUDPSessionManager(io, events, 2*idleCleanupInterval, 1)
+		done := make(chan error, 1)
+		go func() { done <- sm.Run() }()
+		defer func() {
+			close(io.msgs)
+			<-done
+			if sm.idleCleanupActive() || sm.Count() != 0 || events.closedCount() != 3 {
+				t.Error("shutdown did not close the last session and stop cleanup")
+			}
+		}()
+
+		synctest.Wait()
+		if sm.idleCleanupActive() {
+			t.Fatal("idle cleanup loop running with zero sessions")
+		}
+		for _, id := range []uint32{1, 2} {
+			io.msgs <- udpMsg(id)
+			synctest.Wait()
+			if !sm.idleCleanupActive() || sm.Count() != 1 || sm.canAdmit(id+1) {
+				t.Fatal("session did not reserve the only slot and start cleanup")
+			}
+			time.Sleep(sm.idleTimeout - time.Nanosecond)
+			synctest.Wait()
+			if sm.Count() != 1 {
+				t.Fatal("session expired before its deadline")
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if sm.idleCleanupActive() || sm.Count() != 0 || !sm.canAdmit(id+1) {
+				t.Fatal("deadline tick did not release the slot and stop cleanup")
+			}
+		}
+		io.msgs <- udpMsg(3)
+		synctest.Wait()
+	})
+}
+
+func TestUDPIdleCleanupKeepsRunningForActiveSessions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		io := &idleTestIO{msgs: make(chan *protocol.UDPMessage)}
+		events := &idleTestEvents{}
+		sm := newUDPSessionManager(io, events, 2*idleCleanupInterval, 2)
+		done := make(chan error, 1)
+		go func() { done <- sm.Run() }()
+		defer func() {
+			close(io.msgs)
+			<-done
+		}()
+
+		io.msgs <- udpMsg(1)
+		partial := udpMsg(2)
+		partial.FragCount = 2
+		io.msgs <- partial
+		synctest.Wait()
+		time.Sleep(idleCleanupInterval)
+		synctest.Wait()
+		io.msgs <- udpMsg(1)
+		io.msgs <- partial // A duplicate fragment must not extend the deadline.
+		synctest.Wait()
+		time.Sleep(idleCleanupInterval)
+		synctest.Wait()
+		sm.mutex.RLock()
+		active := sm.m[1] != nil
+		sm.mutex.RUnlock()
+		if !sm.idleCleanupActive() || sm.Count() != 1 || !active || events.closedCount() != 1 {
+			t.Fatal("cleanup must expire only the incomplete session")
+		}
+		time.Sleep(idleCleanupInterval)
+		synctest.Wait()
+		if sm.idleCleanupActive() || sm.Count() != 0 || events.closedCount() != 2 {
+			t.Fatal("refreshed session did not expire at its new deadline")
+		}
+	})
+}

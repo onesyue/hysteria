@@ -3,6 +3,7 @@ package udphop
 import (
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/apernet/hysteria/extras/v2/utils"
 )
@@ -27,18 +28,28 @@ func (a *UDPHopAddr) Network() string {
 }
 
 func (a *UDPHopAddr) String() string {
+	if a == nil {
+		return "<nil>"
+	}
 	return net.JoinHostPort(a.IP.String(), a.PortStr)
 }
 
 // addrs returns a list of net.Addr's, one for each port.
 func (a *UDPHopAddr) addrs() ([]net.Addr, error) {
-	var addrs []net.Addr
-	for _, port := range a.Ports {
-		addr := &net.UDPAddr{
-			IP:   a.IP,
+	if a == nil || len(a.Ports) == 0 {
+		return nil, InvalidPortError{}
+	}
+	if slices.Contains(a.Ports, 0) {
+		return nil, InvalidPortError{a.PortStr}
+	}
+	// Keep the write targets independent of the caller's address.
+	ip := slices.Clone(a.IP)
+	addrs := make([]net.Addr, len(a.Ports))
+	for i, port := range a.Ports {
+		addrs[i] = &net.UDPAddr{
+			IP:   ip,
 			Port: int(port),
 		}
-		addrs = append(addrs, addr)
 	}
 	return addrs, nil
 }
@@ -48,20 +59,24 @@ func ResolveUDPHopAddr(addr string) (*UDPHopAddr, error) {
 	if err != nil {
 		return nil, err
 	}
+	pu := utils.ParsePortUnion(portStr)
+	if len(pu) == 0 {
+		return nil, InvalidPortError{portStr}
+	}
+	// The shared parser includes port zero in wildcards, but it is not
+	// a usable remote destination.
+	if portStr == "*" || portStr == "all" {
+		pu[0].Start = 1
+	} else if pu.Contains(0) {
+		return nil, InvalidPortError{portStr}
+	}
 	ip, err := net.ResolveIPAddr("ip", host)
 	if err != nil {
 		return nil, err
 	}
-	result := &UDPHopAddr{
+	return &UDPHopAddr{
 		IP:      ip.IP,
+		Ports:   pu.Ports(),
 		PortStr: portStr,
-	}
-
-	pu := utils.ParsePortUnion(portStr)
-	if pu == nil {
-		return nil, InvalidPortError{portStr}
-	}
-	result.Ports = pu.Ports()
-
-	return result, nil
+	}, nil
 }

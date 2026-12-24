@@ -2,32 +2,54 @@ name: "Build common"
 
 on:
   workflow_call:
+    secrets:
+      QUIC_GO_DEPLOY_KEY:
+        required: true
+
+
+# Least privilege (W8.2, 2026-10-17): read-only token unless a job widens it.
+permissions:
+  contents: read
 
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    env:
-      ACTIONS_ALLOW_UNSECURE_COMMANDS: true
     outputs:
       files: ${{ steps.list-files.outputs.files }}
 
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check out private quic-go dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: onesyue/quic-go
+          ref: a78f54481334b6e050ef1bb6768304b112134ae0
+          path: .ci/quic-go
+          ssh-key: ${{ secrets.QUIC_GO_DEPLOY_KEY }}
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27"
-          check-latest: true
+          go-version: "1.27.5"
+          cache-dependency-path: |
+            core/go.sum
+            extras/go.sum
+            app/go.sum
+
+      - name: Use checked-out private dependency
+        run: go work edit -replace=github.com/apernet/quic-go=./.ci/quic-go
 
       - name: Setup uv # This is for the build script
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          version: "0.12.0"
           enable-cache: true
 
-      - uses: nttld/setup-ndk@v1
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
         id: setup-ndk
         with:
           ndk-version: r29
@@ -37,23 +59,24 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          export HY_APP_PLATFORMS=$(sed 's/\r$//' platforms.txt | awk '!/^#/ && !/^$/' | paste -sd ",")
+          HY_APP_PLATFORMS=$(sed 's/\r$//' platforms.txt | awk '!/^#/ && !/^$/' | paste -sd ",")
+          export HY_APP_PLATFORMS
           uv run python hyperbole.py build -r
 
       - name: Generate hashes
         run: |
           for file in build/*; do
-            sha256sum $file >> build/hashes.txt
+            sha256sum "$file" >> build/hashes.txt
           done
 
       - name: List build files
         id: list-files
         run: |
-          files=$(ls -1 build/ | jq -R -s -c 'split("\n") | map(select(length > 0))')
-          echo "files=$files" >> $GITHUB_OUTPUT
+          files=$(find build -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "files=$files" >> "$GITHUB_OUTPUT"
 
       - name: Upload build directory
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-temp-${{ github.sha }}
           path: build/
@@ -68,12 +91,12 @@ jobs:
         file: ${{ fromJson(needs.build.outputs.files) }}
     steps:
       - name: Download build
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: build-temp-${{ github.sha }}
 
       - name: Upload ${{ matrix.file }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ matrix.file }}
           path: ${{ matrix.file }}

@@ -5,40 +5,52 @@ on:
     tags:
       - app/v*.*.*
 
+
+# Least privilege (W8.2, 2026-10-17): read-only token unless a job widens it.
+permissions:
+  contents: read
+
 jobs:
   build:
     uses: ./.github/workflows/build-common.yml
+    secrets:
+      QUIC_GO_DEPLOY_KEY: ${{ secrets.QUIC_GO_DEPLOY_KEY }}
 
   publish:
     name: Publish
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # softprops/action-gh-release creates the release
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Get version
         id: get_version
-        run: echo "version=$(git describe --tags --always --match 'app/v*' | sed -n 's|app/\([^/-]*\)\(-.*\)\{0,1\}|\1|p')" >> $GITHUB_OUTPUT
+        run: |
+          version=$(git describe --tags --always --match 'app/v*' | sed -n 's|app/\([^/-]*\)\(-.*\)\{0,1\}|\1|p')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
+          version: "0.12.0"
           enable-cache: true
 
       - name: Download build
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: build-temp-${{ github.sha }}
           path: build
 
       - name: Upload GitHub
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           files: build/*
 
       - name: Upload CF bucket
-        uses: shallwefootball/upload-s3-action@v1.3.3
+        uses: shallwefootball/upload-s3-action@4350529f410221787ccf424e50133cbc1b52704e # v1.3.3
         with:
           aws_key_id: ${{ secrets.CF_KEY_ID }}
           aws_secret_access_key: ${{ secrets.CF_KEY }}
@@ -48,6 +60,8 @@ jobs:
           destination_dir: "app/${{ steps.get_version.outputs.version }}"
 
       - name: Publish to API
-        run: |
-          export HY_API_POST_KEY=${{ secrets.HY2_API_POST_KEY }}
-          uv run python hyperbole.py publish
+        # Secrets reach the shell through env, never through template expansion
+        # into the script body (no shell-injection or log-echo surface).
+        env:
+          HY_API_POST_KEY: ${{ secrets.HY2_API_POST_KEY }}
+        run: uv run python hyperbole.py publish
