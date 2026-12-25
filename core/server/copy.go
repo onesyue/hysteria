@@ -97,18 +97,24 @@ func copyBufferCheck(dst io.Writer, src io.Reader, check func(n uint64) error) e
 }
 
 // copyTwoWayEx proxies with per-chunk traffic logging. stats may be nil, in
-// which case only LogTraffic runs per chunk (see StreamStatsOptOut).
-func copyTwoWayEx(ctx context.Context, id string, serverRw, remoteRw io.ReadWriter, l TrafficLogger, stats *StreamStats) error {
+// which case only LogTraffic runs per chunk (see StreamStatsOptOut). An
+// optional single closeRemote callback (handleTCPStream's sync.OnceFunc target
+// closer) tears down the outbound target at most once when upstream exits first.
+func copyTwoWayEx(ctx context.Context, id string, serverRw, remoteRw io.ReadWriter, l TrafficLogger, stats *StreamStats, closeRemote ...func()) error {
+	var closeFn func()
+	if len(closeRemote) > 0 {
+		closeFn = closeRemote[0]
+	}
 	if serverRw == nil || remoteRw == nil {
 		return errors.New("missing copy endpoint")
 	}
 	if l == nil {
-		return copyTwoWay(serverRw, remoteRw)
+		return copyTwoWayWithClose(serverRw, remoteRw, closeFn)
 	}
 	if vl, ok := l.(TrafficVerdictLogger); ok {
-		return copyTwoWayVerdict(ctx, id, serverRw, remoteRw, vl, stats)
+		return copyTwoWayVerdictWithClose(ctx, id, serverRw, remoteRw, vl, stats, closeFn)
 	}
-	return copyTwoWayChecked(serverRw, remoteRw, stats, func(tx, rx uint64) error {
+	return copyTwoWayCheckedOnExit(serverRw, remoteRw, stats, nil, closeFn, func(tx, rx uint64) error {
 		if !l.LogTraffic(id, tx, rx) {
 			return errDisconnect
 		}
@@ -128,16 +134,60 @@ func streamVerdictError(v TrafficVerdict) error {
 	}
 }
 
+var copyInterruptDeadline = time.Unix(1, 0)
+
+// interruptDownstream unblocks the inline downstream copy (src=remoteRw ->
+// dst=serverRw) after the child upstream goroutine has finished first.
+//
+// Target outbound connections (src) are torn down via Close (using the owner's
+// sync.OnceFunc closeSrc when supplied by handleTCPStream so Close runs at most
+// once, matching Outbound.TCP / mock net.Conn contracts where Read unblocks on
+// Close rather than SetReadDeadline). The QUIC server stream (dst) is woken via
+// SetWriteDeadline first because quic.SendStream.Close must not run
+// concurrently with SendStream.Write; handleTCPStream closes dst after the
+// inline Write has returned.
+func interruptDownstream(dst io.Writer, src io.Reader, closeSrc func()) {
+	if closeSrc != nil {
+		closeSrc()
+	} else if c, ok := src.(io.Closer); ok {
+		_ = c.Close()
+	} else if rd, ok := src.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = rd.SetReadDeadline(copyInterruptDeadline)
+	} else if d, ok := src.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(copyInterruptDeadline)
+	}
+
+	if wd, ok := dst.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if wd.SetWriteDeadline(copyInterruptDeadline) != nil {
+			if c, ok := dst.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	} else if d, ok := dst.(interface{ SetDeadline(time.Time) error }); ok {
+		if d.SetDeadline(copyInterruptDeadline) != nil {
+			if c, ok := dst.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	} else if c, ok := dst.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
 // copyTwoWayVerdict is copyTwoWayEx for a TrafficVerdictLogger (yue fork):
 // TrafficReject ends only this stream (errStreamRejected), TrafficDisconnect
 // the connection (errDisconnect). stats may be nil as in copyTwoWayEx.
 func copyTwoWayVerdict(ctx context.Context, id string, serverRw, remoteRw io.ReadWriter, l TrafficVerdictLogger, stats *StreamStats) error {
+	return copyTwoWayVerdictWithClose(ctx, id, serverRw, remoteRw, l, stats, nil)
+}
+
+func copyTwoWayVerdictWithClose(ctx context.Context, id string, serverRw, remoteRw io.ReadWriter, l TrafficVerdictLogger, stats *StreamStats, closeRemote func()) error {
 	logTraffic := l.LogStreamTraffic
+	var cancel context.CancelFunc
 	if contextual, ok := l.(ContextTrafficVerdictLogger); ok {
 		// The first completed copy causes its caller to close both transports.
 		// Cancel the other direction's limiter wait at that same boundary,
 		// including when only one peer closed and the QUIC connection survives.
-		var cancel context.CancelFunc
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -147,17 +197,32 @@ func copyTwoWayVerdict(ctx context.Context, id string, serverRw, remoteRw io.Rea
 			return contextual.LogStreamTrafficContext(ctx, id, tx, rx)
 		}
 	}
-	return copyTwoWayChecked(serverRw, remoteRw, stats, func(tx, rx uint64) error {
+	return copyTwoWayCheckedOnExit(serverRw, remoteRw, stats, cancel, closeRemote, func(tx, rx uint64) error {
 		return streamVerdictError(logTraffic(id, tx, rx))
 	})
 }
 
 func copyTwoWayChecked(serverRw, remoteRw io.ReadWriter, stats *StreamStats, log func(tx, rx uint64) error) error {
-	var check func(tx, rx uint64) error
+	return copyTwoWayCheckedOnExit(serverRw, remoteRw, stats, nil, nil, log)
+}
+
+func copyTwoWayCheckedOnExit(serverRw, remoteRw io.ReadWriter, stats *StreamStats, onFirstExit, closeRemote func(), log func(tx, rx uint64) error) error {
+	var (
+		check      func(tx, rx uint64) error
+		freezeOnce sync.Once
+		freeze     func()
+	)
 	if stats == nil {
 		// Opting out of stats must not bill late reads either.
 		var stopped atomic.Bool
-		defer stopped.Store(true)
+		freeze = func() {
+			freezeOnce.Do(func() {
+				stopped.Store(true)
+				if onFirstExit != nil {
+					onFirstExit()
+				}
+			})
+		}
 		check = func(tx, rx uint64) error {
 			if stopped.Load() {
 				return io.ErrClosedPipe
@@ -169,11 +234,16 @@ func copyTwoWayChecked(serverRw, remoteRw io.ReadWriter, stats *StreamStats, log
 		// other Read may return after UntraceStream. Freeze the counters
 		// before returning, without waiting on I/O or a blocking logger.
 		var mu sync.Mutex
-		defer func() {
-			mu.Lock()
-			stats = nil
-			mu.Unlock()
-		}()
+		freeze = func() {
+			freezeOnce.Do(func() {
+				mu.Lock()
+				stats = nil
+				mu.Unlock()
+				if onFirstExit != nil {
+					onFirstExit()
+				}
+			})
+		}
 		check = func(tx, rx uint64) error {
 			mu.Lock()
 			if stats == nil {
@@ -190,33 +260,61 @@ func copyTwoWayChecked(serverRw, remoteRw io.ReadWriter, stats *StreamStats, log
 			return log(tx, rx)
 		}
 	}
-	errChan := make(chan error, 2)
+	defer freeze()
+
+	// Run downstream inline on the caller goroutine and spawn only one child
+	// goroutine for upstream, cutting per-stream active goroutines from 3 to 2.
+	var (
+		firstExit atomic.Bool
+		upErr     error
+		upDone    = make(chan struct{})
+	)
 	go func() {
-		errChan <- copyBufferCheck(serverRw, remoteRw, func(n uint64) error {
-			return check(0, n)
-		})
-	}()
-	go func() {
-		errChan <- copyBufferCheck(remoteRw, serverRw, func(n uint64) error {
+		defer close(upDone)
+		err := copyBufferCheck(remoteRw, serverRw, func(n uint64) error {
 			return check(n, 0)
 		})
+		if firstExit.CompareAndSwap(false, true) {
+			upErr = err
+			freeze()
+			interruptDownstream(serverRw, remoteRw, closeRemote)
+		}
 	}()
-	// Block until one of the two goroutines returns
-	return <-errChan
+	downErr := copyBufferCheck(serverRw, remoteRw, func(n uint64) error {
+		return check(0, n)
+	})
+	if firstExit.CompareAndSwap(false, true) {
+		freeze()
+		return downErr
+	}
+	<-upDone
+	return upErr
 }
 
 // copyTwoWay is the "fast-path" version of copyTwoWayEx that does not log traffic or update stream stats.
 // It uses the built-in io.Copy instead of our own copyBufferLog.
 func copyTwoWay(serverRw, remoteRw io.ReadWriter) error {
-	errChan := make(chan error, 2)
+	return copyTwoWayWithClose(serverRw, remoteRw, nil)
+}
+
+func copyTwoWayWithClose(serverRw, remoteRw io.ReadWriter, closeRemote func()) error {
+	var (
+		firstExit atomic.Bool
+		upErr     error
+		upDone    = make(chan struct{})
+	)
 	go func() {
-		_, err := io.Copy(serverRw, remoteRw)
-		errChan <- err
-	}()
-	go func() {
+		defer close(upDone)
 		_, err := io.Copy(remoteRw, serverRw)
-		errChan <- err
+		if firstExit.CompareAndSwap(false, true) {
+			upErr = err
+			interruptDownstream(serverRw, remoteRw, closeRemote)
+		}
 	}()
-	// Block until one of the two goroutines returns
-	return <-errChan
+	_, downErr := io.Copy(serverRw, remoteRw)
+	if firstExit.CompareAndSwap(false, true) {
+		return downErr
+	}
+	<-upDone
+	return upErr
 }

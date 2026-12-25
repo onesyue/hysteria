@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/apernet/hysteria/core/v2/server"
 )
@@ -194,4 +195,14 @@ func (u *udpConnAdapter) WriteTo(b []byte, addr string) (int, error) {
 
 func (u *udpConnAdapter) Close() error {
 	return u.UDPConn.Close()
+}
+
+// SyscallConn forwards raw socket access when the underlying outbound UDPConn
+// is backed by an OS socket (e.g. *net.UDPConn) so server.udpSessionEntry's
+// receiveLoop can wait in the netpoller with zero idle buffer retention.
+func (u *udpConnAdapter) SyscallConn() (syscall.RawConn, error) {
+	if sc, ok := u.UDPConn.(syscall.Conn); ok {
+		return sc.SyscallConn()
+	}
+	return nil, errors.ErrUnsupported
 }

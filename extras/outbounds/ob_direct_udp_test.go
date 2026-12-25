@@ -1,8 +1,10 @@
 package outbounds
 
 import (
+	"errors"
 	"net"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -170,4 +172,22 @@ func TestDirectOutboundUDPReusesResolverResult(t *testing.T) {
 	n, _, err := peer.ReadFrom(buf)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("r"), buf[:n])
+}
+
+func TestUDPConnAdapterForwardsSyscallConn(t *testing.T) {
+	adapter := &PluggableOutboundAdapter{PluggableOutbound: NewDirectOutboundSimple(DirectOutboundModeAuto)}
+	conn, err := adapter.UDP(nil, "127.0.0.1:53")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	sc, ok := conn.(syscall.Conn)
+	require.True(t, ok, "adapted direct UDPConn must implement syscall.Conn")
+	rawConn, err := sc.SyscallConn()
+	require.NoError(t, err)
+	require.NotNil(t, rawConn)
+
+	mockAdapter := &udpConnAdapter{UDPConn: newMockUDPConn(t)}
+	rawMock, err := mockAdapter.SyscallConn()
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+	require.Nil(t, rawMock)
 }

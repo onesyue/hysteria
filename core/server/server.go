@@ -641,7 +641,7 @@ func (h *h3sHandler) handleTCPStream(connCtx context.Context, stream tcpRequestS
 		}
 	}
 	if err == nil {
-		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats)
+		err = copyTwoWayEx(stream.Context(), authID, stream, tConn, trafficLogger, streamStats, closeTarget)
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(clientAddr, authID, reqAddr, err)

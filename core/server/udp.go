@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -300,17 +301,75 @@ var udpMsgBufPool = sync.Pool{
 	},
 }
 
+// udpBufBorrowHook is an optional nil-in-production observer used by unit tests
+// to verify zero pooled buffer retention while UDP sessions sit idle.
+var udpBufBorrowHook atomic.Pointer[func(int)]
+
+func borrowUDPMsgBuf() *[protocol.MaxUDPSize]byte {
+	if h := udpBufBorrowHook.Load(); h != nil {
+		(*h)(1)
+	}
+	return udpMsgBufPool.Get().(*[protocol.MaxUDPSize]byte)
+}
+
+func returnUDPMsgBuf(b *[protocol.MaxUDPSize]byte) {
+	udpMsgBufPool.Put(b)
+	if h := udpBufBorrowHook.Load(); h != nil {
+		(*h)(-1)
+	}
+}
+
 // receiveLoop receives incoming UDP packets, packs them into UDP messages,
 // and sends using the IO.
 // Exit when either the underlying UDP connection returns error (e.g. closed),
 // or the IO returns error when sending.
 func (e *udpSessionEntry) receiveLoop() {
-	udpBuf := make([]byte, protocol.MaxUDPSize)
-	// Reused for every packet, SendMessage does not keep it
-	var msg protocol.UDPMessage
+	if sc, ok := e.conn.(syscall.Conn); ok {
+		if rawConn, err := sc.SyscallConn(); err == nil && rawConn != nil {
+			var state udpRawReadState
+			for {
+				if !e.receiveAndForwardRaw(rawConn, &state) {
+					return
+				}
+			}
+		}
+	}
+	e.receiveLoopFallback()
+}
+
+// receiveAndForwardRaw waits for socket readability via syscall.RawConn.Read
+// holding 0 B of heap/pool buffers across idle periods, borrows pooled 64 KiB
+// buffers only across the non-blocking read + frame serialization, and returns
+// them before the next readability wait.
+func (e *udpSessionEntry) receiveAndForwardRaw(rawConn syscall.RawConn, state *udpRawReadState) bool {
+	udpBufPtr, udpN, rAddr, err := readUDPRaw(e.conn, rawConn, state)
+	if err == nil && (udpN < 0 || udpN > len(udpBufPtr)) {
+		returnUDPMsgBuf(udpBufPtr)
+		err = errors.New("invalid UDP read count")
+	}
+	if err != nil {
+		e.CloseWithErr(err)
+		return false
+	}
+	if !e.touch() {
+		returnUDPMsgBuf(udpBufPtr)
+		return false
+	}
+	err = e.forwardUDPPacket(rAddr, udpBufPtr[:udpN])
+	returnUDPMsgBuf(udpBufPtr)
+	if err != nil {
+		e.CloseWithErr(err)
+		return false
+	}
+	return true
+}
+
+func (e *udpSessionEntry) receiveLoopFallback() {
+	udpBufPtr := borrowUDPMsgBuf()
+	defer returnUDPMsgBuf(udpBufPtr)
 	for {
-		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
-		if err == nil && (udpN < 0 || udpN > len(udpBuf)) {
+		udpN, rAddr, err := e.conn.ReadFrom(udpBufPtr[:])
+		if err == nil && (udpN < 0 || udpN > len(udpBufPtr)) {
 			err = errors.New("invalid UDP read count")
 		}
 		if err != nil {
@@ -320,34 +379,35 @@ func (e *udpSessionEntry) receiveLoop() {
 		if !e.touch() {
 			return
 		}
-
-		if e.OriginalAddr != "" {
-			// Use the original address in the opposite direction,
-			// otherwise the QUIC clients or NAT on the client side
-			// may not treat it as the same UDP session.
-			rAddr = e.OriginalAddr
-		}
-
-		msg = protocol.UDPMessage{
-			SessionID: e.ID,
-			PacketID:  0,
-			FragID:    0,
-			FragCount: 1,
-			Addr:      rAddr,
-			Data:      udpBuf[:udpN],
-		}
-		// Borrow the serialization buffer only across sendMessageAutoFrag:
-		// quic.Conn.SendDatagram copies the serialized frame payload into a new
-		// DatagramFrame synchronously before queueing, so returning msgBufPtr
-		// before blocking in ReadFrom cuts idle per-session buffer retention by 50%.
-		msgBufPtr := udpMsgBufPool.Get().(*[protocol.MaxUDPSize]byte)
-		err = sendMessageAutoFrag(e.IO, msgBufPtr[:], &msg)
-		udpMsgBufPool.Put(msgBufPtr)
-		if err != nil {
+		if err := e.forwardUDPPacket(rAddr, udpBufPtr[:udpN]); err != nil {
 			e.CloseWithErr(err)
 			return
 		}
 	}
+}
+
+func (e *udpSessionEntry) forwardUDPPacket(rAddr string, payload []byte) error {
+	if e.OriginalAddr != "" {
+		// Use the original address in the opposite direction,
+		// otherwise the QUIC clients or NAT on the client side
+		// may not treat it as the same UDP session.
+		rAddr = e.OriginalAddr
+	}
+	msg := protocol.UDPMessage{
+		SessionID: e.ID,
+		PacketID:  0,
+		FragID:    0,
+		FragCount: 1,
+		Addr:      rAddr,
+		Data:      payload,
+	}
+	// Borrow the serialization buffer only across sendMessageAutoFrag:
+	// quic.Conn.SendDatagram copies the serialized frame payload into a new
+	// DatagramFrame synchronously before queueing.
+	msgBufPtr := borrowUDPMsgBuf()
+	err := sendMessageAutoFrag(e.IO, msgBufPtr[:], &msg)
+	returnUDPMsgBuf(msgBufPtr)
+	return err
 }
 
 // sendMessageAutoFrag tries to send a UDP message as a whole first,
