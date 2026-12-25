@@ -192,7 +192,6 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	// so HTTP/3 can release its request cancellation goroutine.
 	_ = resp.Body.Close()
 	if resp.StatusCode != protocol.StatusAuthOK {
-		_ = resp.Body.Close()
 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		_ = tr.Close()
 		_ = pktConn.Close()

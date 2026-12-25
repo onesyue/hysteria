@@ -11,13 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 ERRORS: list[str] = []
-QUIC_GO_VERSION = "v0.65.1-yue.5"
-QUIC_GO_COMMIT = "a78f54481334b6e050ef1bb6768304b112134ae0"
+QUIC_GO_VERSION = "v0.65.1-yue.6"
+QUIC_GO_COMMIT = "dc8973fcd3e665049dc283aecc45b15f9532242d"
 QUIC_GO_MODULES = ("app", "core", "extras")
-GO_VERSION = "1.27.2"
+GO_VERSION = "1.27.5"
 GO_BUILDER_IMAGE = (
-    "golang:1.27.2-alpine3.24@"
-    "sha256:f92b6ef800e499660581efdabdf25d9d817a9d124eaf900924f0504e7e27e12d"
+    "golang:1.27.5-alpine3.24@"
+    "sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868"
 )
 
 
@@ -210,8 +210,8 @@ require(
 
 uv_lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
 require(
-    re.search(r'(?ms)^name = "cryptography"\nversion = "50\.0\.0"$', uv_lock) is not None,
-    "uv.lock: cryptography 50.0.0 security pin missing",
+    re.search(r'(?ms)^name = "cryptography"\nversion = "51\.0\.1"$', uv_lock) is not None,
+    "uv.lock: cryptography 51.0.1 security pin missing",
 )
 for module in ("app", "extras"):
     go_mod = (ROOT / module / "go.mod").read_text(encoding="utf-8")
