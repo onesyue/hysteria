@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/quic-go
-          ref: dc8973fcd3e665049dc283aecc45b15f9532242d
+          ref: 91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb
           path: .ci/quic-go
           ssh-key: ${{ secrets.QUIC_GO_DEPLOY_KEY }}
           persist-credentials: false
