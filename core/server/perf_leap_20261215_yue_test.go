@@ -390,7 +390,7 @@ func TestConcurrentUDPSessionsPooledMsgBufIntegrity(t *testing.T) {
 	}
 
 	// Blast downstream packets concurrently across all 32 receiveLoop goroutines
-	// so they contend heavily on udpMsgBufPool and math/rand/v2 PacketIDs.
+	// so they contend heavily on udpMsgBufPool with independent packet IDs.
 	var feedWG sync.WaitGroup
 	for s := uint32(1); s <= numSessions; s++ {
 		feedWG.Add(1)
@@ -505,6 +505,7 @@ func BenchmarkUDPPooledMsgBufSend(b *testing.B) {
 		AuthID:        "bench-user",
 		TrafficLogger: &meterLogger{optOut: true},
 	}
+	session := &udpSessionEntry{IO: udpIO}
 	payload := make([]byte, 512)
 	var msg protocol.UDPMessage
 
@@ -518,7 +519,7 @@ func BenchmarkUDPPooledMsgBufSend(b *testing.B) {
 			Data:      payload,
 		}
 		bufPtr := udpMsgBufPool.Get().(*[protocol.MaxUDPSize]byte)
-		if err := sendMessageAutoFrag(udpIO, bufPtr[:], &msg); err != nil {
+		if err := session.sendMessageAutoFrag(bufPtr[:], &msg); err != nil {
 			b.Fatal(err)
 		}
 		udpMsgBufPool.Put(bufPtr)

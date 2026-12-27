@@ -7,7 +7,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/apernet/quic-go/congestion"
@@ -81,34 +80,6 @@ const (
 	// the real minimum RTT.
 	bbrModeProbeRtt
 )
-
-// Snapshot counts transitions by destination (excluding initial startup).
-// A mixed sampler batch counts as both an ACK and a loss event. Packet counts
-// include all notifications, even when no timing sample can be recovered.
-// Queue slots include gaps between packet numbers.
-type Snapshot struct {
-	ToStartup, ToDrain, ToProbeBW, ToProbeRTT uint64
-	AckEvents, LossEvents                     uint64
-	AckedPackets, LostPackets                 uint64
-	MaxQueueEntries, MaxQueueSlots            int
-}
-
-// Diagnostics aggregates observations from attached senders. Its zero value
-// is ready to use. Only the send loop needs access to the sender itself.
-type Diagnostics struct {
-	mu    sync.Mutex
-	stats Snapshot
-}
-
-// Snapshot returns a copy safe to read concurrently with the send loop.
-func (d *Diagnostics) Snapshot() Snapshot {
-	if d == nil {
-		return Snapshot{}
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.stats
-}
 
 // Indicates how the congestion control limits the amount of bytes in flight.
 type bbrRecoveryState int
@@ -346,14 +317,6 @@ type bbrSender struct {
 }
 
 var _ congestion.CongestionControl = &bbrSender{}
-
-// NewBbrSenderWithDiagnostics attaches optional aggregate counters at creation.
-// Passing nil disables collection, as in NewBbrSender.
-func NewBbrSenderWithDiagnostics(clock Clock, initialMaxDatagramSize congestion.ByteCount, profile Profile, d *Diagnostics) *bbrSender {
-	b := NewBbrSender(clock, initialMaxDatagramSize, profile)
-	b.sampler.diagnostics = d
-	return b
-}
 
 func NewBbrSender(
 	clock Clock,
@@ -775,24 +738,7 @@ func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Durat
 }
 
 func (b *bbrSender) setMode(mode bbrMode) {
-	if mode == b.mode {
-		return
-	}
 	b.mode = mode
-	if d := b.sampler.diagnostics; d != nil {
-		d.mu.Lock()
-		switch mode {
-		case bbrModeStartup:
-			d.stats.ToStartup++
-		case bbrModeDrain:
-			d.stats.ToDrain++
-		case bbrModeProbeBw:
-			d.stats.ToProbeBW++
-		case bbrModeProbeRtt:
-			d.stats.ToProbeRTT++
-		}
-		d.mu.Unlock()
-	}
 }
 
 // Enters the STARTUP mode.

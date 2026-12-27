@@ -167,44 +167,16 @@ type shortWriter struct{ stubPacketConn }
 
 func (*shortWriter) WriteTo([]byte, net.Addr) (int, error) { return 0, nil }
 
-func TestHopDiagnostics(t *testing.T) {
-	conn := &stubPacketConn{}
-	u := testHopConn(conn)
-	_, err := u.WriteTo(nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, DiagnosticSnapshot{}, Diagnostics())
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
-	conn.readResults = []readResult{{n: 3}, {n: 1}}
-	u.recvLoop(conn, nil)
-	b := make([]byte, 2)
-	n, _, err := u.ReadFrom(b)
-	require.NoError(t, err)
-	require.Equal(t, 2, n)
-	require.Equal(t, "pa", string(b))
-	conn.readResults = []readResult{{err: timeoutError{}}, {err: io.EOF}}
-	go u.recvLoop(conn, nil)
-	_, _, err = u.ReadFrom(nil)
-	require.ErrorIs(t, err, timeoutError{})
-	_, _, err = u.ReadFrom(nil)
-	require.ErrorIs(t, err, io.EOF)
-	_, err = u.WriteTo(nil, nil)
-	require.NoError(t, err)
-	u.ListenUDPFunc = func() (net.PacketConn, error) { return nil, io.EOF }
-	u.hop(time.Second)
-	u.ListenUDPFunc = func() (net.PacketConn, error) { return &shortWriter{}, nil }
-	u.hop(time.Second)
-	_, err = u.WriteTo([]byte{1}, nil)
+func TestHopShortWriteError(t *testing.T) {
+	u := testHopConn(&shortWriter{})
+	_, err := u.WriteTo([]byte{1}, nil)
 	require.ErrorIs(t, err, io.ErrShortWrite)
 	require.NoError(t, u.Close())
 	_, err = u.WriteTo(nil, nil)
 	require.ErrorIs(t, err, net.ErrClosed)
-	require.Equal(t, DiagnosticSnapshot{Queued: 1, QueueFull: 1, ReadTimeouts: 1, ReadErrors: 1, Written: 1, WriteErrors: 2, Hops: 1, HopErrors: 1}, Diagnostics())
 }
 
 func TestHopDatagramLimit(t *testing.T) {
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
 	lengths := []int{udpBufferSize + 1, udpBufferSize}
 	conn := &scriptedConn{read: func(p []byte) (int, net.Addr, error) {
 		if len(lengths) == 0 {
@@ -220,7 +192,6 @@ func TestHopDatagramLimit(t *testing.T) {
 	n, _, err := u.ReadFrom(make([]byte, udpBufferSize+1))
 	require.NoError(t, err)
 	require.Equal(t, udpBufferSize, n)
-	require.Equal(t, DiagnosticSnapshot{Oversized: 1, Queued: 1}, Diagnostics())
 }
 
 func TestHopTimeoutResetAndRetirement(t *testing.T) {

@@ -51,9 +51,9 @@ func copyBufferCheck(dst io.Writer, src io.Reader, check func(n uint64) error) e
 		return errors.New("missing copy endpoint or check")
 	}
 	level := 0
-	bufp := copyBufPools[level].Get().(*[]byte)
+	bufp := borrowCopyBuf(level)
 	buf := *bufp
-	defer func() { copyBufPools[level].Put(bufp) }()
+	defer func() { returnCopyBuf(level, bufp) }()
 	fullReads := 0
 
 	for {
@@ -79,9 +79,9 @@ func copyBufferCheck(dst io.Writer, src io.Reader, check func(n uint64) error) e
 				fullReads = 0
 			}
 			if fullReads >= copyGrowReads && level+1 < len(copyBufPools) {
-				copyBufPools[level].Put(bufp)
+				returnCopyBuf(level, bufp)
 				level++
-				bufp = copyBufPools[level].Get().(*[]byte)
+				bufp = borrowCopyBuf(level)
 				buf = *bufp
 				fullReads = 0
 			}
@@ -136,6 +136,24 @@ func streamVerdictError(v TrafficVerdict) error {
 
 var copyInterruptDeadline = time.Unix(1, 0)
 
+// copyBufBorrowHook is an optional nil-in-production observer used by unit tests
+// to verify adaptive copy buffer borrowing and return before copyTwoWayEx exits.
+var copyBufBorrowHook atomic.Pointer[func(level, delta int)]
+
+func borrowCopyBuf(level int) *[]byte {
+	if h := copyBufBorrowHook.Load(); h != nil {
+		(*h)(level, 1)
+	}
+	return copyBufPools[level].Get().(*[]byte)
+}
+
+func returnCopyBuf(level int, bufp *[]byte) {
+	copyBufPools[level].Put(bufp)
+	if h := copyBufBorrowHook.Load(); h != nil {
+		(*h)(level, -1)
+	}
+}
+
 // interruptDownstream unblocks the inline downstream copy (src=remoteRw ->
 // dst=serverRw) after the child upstream goroutine has finished first.
 //
@@ -170,6 +188,42 @@ func interruptDownstream(dst io.Writer, src io.Reader, closeSrc func()) {
 			}
 		}
 	} else if c, ok := dst.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
+// interruptUpstream unblocks the child upstream copy (src=serverRw ->
+// dst=remoteRw) after the inline downstream copy has finished first.
+//
+// Target outbound connections (dst) are torn down via Close (using the owner's
+// sync.OnceFunc closeDst when supplied by handleTCPStream so Close runs at most
+// once without calling SetWriteDeadline/SetDeadline on target net.Conn). The
+// QUIC server stream (src) is woken via SetReadDeadline first so blocked Reads
+// exit immediately while handleTCPStream owns final stream.Close teardown.
+func interruptUpstream(dst io.Writer, src io.Reader, closeDst func()) {
+	if closeDst != nil {
+		closeDst()
+	} else if c, ok := dst.(io.Closer); ok {
+		_ = c.Close()
+	} else if wd, ok := dst.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = wd.SetWriteDeadline(copyInterruptDeadline)
+	} else if d, ok := dst.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(copyInterruptDeadline)
+	}
+
+	if rd, ok := src.(interface{ SetReadDeadline(time.Time) error }); ok {
+		if rd.SetReadDeadline(copyInterruptDeadline) != nil {
+			if c, ok := src.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	} else if d, ok := src.(interface{ SetDeadline(time.Time) error }); ok {
+		if d.SetDeadline(copyInterruptDeadline) != nil {
+			if c, ok := src.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	} else if c, ok := src.(io.Closer); ok {
 		_ = c.Close()
 	}
 }
@@ -271,11 +325,10 @@ func copyTwoWayCheckedOnExit(serverRw, remoteRw io.ReadWriter, stats *StreamStat
 	)
 	go func() {
 		defer close(upDone)
-		err := copyBufferCheck(remoteRw, serverRw, func(n uint64) error {
+		upErr = copyBufferCheck(remoteRw, serverRw, func(n uint64) error {
 			return check(n, 0)
 		})
 		if firstExit.CompareAndSwap(false, true) {
-			upErr = err
 			freeze()
 			interruptDownstream(serverRw, remoteRw, closeRemote)
 		}
@@ -283,11 +336,18 @@ func copyTwoWayCheckedOnExit(serverRw, remoteRw io.ReadWriter, stats *StreamStat
 	downErr := copyBufferCheck(serverRw, remoteRw, func(n uint64) error {
 		return check(0, n)
 	})
-	if firstExit.CompareAndSwap(false, true) {
+	downFirst := firstExit.CompareAndSwap(false, true)
+	if downFirst {
 		freeze()
-		return downErr
+		interruptUpstream(remoteRw, serverRw, closeRemote)
 	}
 	<-upDone
+	if downErr == errDisconnect || upErr == errDisconnect {
+		return errDisconnect
+	}
+	if downFirst {
+		return downErr
+	}
 	return upErr
 }
 
@@ -305,16 +365,19 @@ func copyTwoWayWithClose(serverRw, remoteRw io.ReadWriter, closeRemote func()) e
 	)
 	go func() {
 		defer close(upDone)
-		_, err := io.Copy(remoteRw, serverRw)
+		_, upErr = io.Copy(remoteRw, serverRw)
 		if firstExit.CompareAndSwap(false, true) {
-			upErr = err
 			interruptDownstream(serverRw, remoteRw, closeRemote)
 		}
 	}()
 	_, downErr := io.Copy(serverRw, remoteRw)
-	if firstExit.CompareAndSwap(false, true) {
-		return downErr
+	downFirst := firstExit.CompareAndSwap(false, true)
+	if downFirst {
+		interruptUpstream(remoteRw, serverRw, closeRemote)
 	}
 	<-upDone
+	if downFirst {
+		return downErr
+	}
 	return upErr
 }

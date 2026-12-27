@@ -90,9 +90,6 @@ func NewServer(config *Config) (Server, error) {
 		quicConfig.InitialPacketSize = config.QUICConfig.InitialPacketSize
 	}
 	preAuth := newPreAuthReceive(config.QUICConfig.PreAuthReceiveLimit)
-	if preAuth != nil {
-		preAuth.diagnostics = config.Diagnostics
-	}
 	preAuth.wrapQUICConfig(quicConfig)
 	s := &serverImpl{
 		config:    config,
@@ -348,9 +345,6 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 		h.authTimer = time.AfterFunc(time.Until(h.authDeadline), func() {
 			defer h.backgroundWG.Done()
 			if !h.closed.Load() && conn.Context().Err() == nil {
-				if d := config.Diagnostics; d != nil {
-					d.authTimeouts.Add(1)
-				}
 				_ = conn.CloseWithError(closeErrCodeOK, "")
 			}
 		})
@@ -361,9 +355,17 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
 		h.authMutex.Lock()
-		defer h.authMutex.Unlock()
+		// Keep the entire authentication decision atomic, but never let a
+		// slow masquerade backend block the unauthenticated timeout.
+		masquerade := false
+		defer func() {
+			h.authMutex.Unlock()
+			if masquerade {
+				h.masqHandler(w, r)
+			}
+		}()
 		if h.authAborted() {
-			h.masqHandler(w, r)
+			masquerade = true
 			return
 		}
 		if h.authenticated {
@@ -382,7 +384,6 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.authAborted() {
 			return
 		}
-		authOK := ok
 		var untrack func()
 		if tracker, tracking := h.config.TrafficLogger.(ConnectionTracker); ok && tracking {
 			// Authorization can change between Authenticate and registration.
@@ -402,9 +403,6 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.authenticated = true
 			h.authID = id
 			h.preAuth.markAuthenticated(h.conn)
-			if d := h.config.Diagnostics; d != nil {
-				d.authSuccesses.Add(1)
-			}
 			if h.config.IgnoreClientBandwidth {
 				// Ignore client bandwidth and use the configured congestion controller.
 				congestion.UseConfigured(h.conn, h.config.CongestionConfig.Type, h.config.CongestionConfig.BBRProfile)
@@ -459,7 +457,6 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						h.config.UDPIdleTimeout,
 						h.config.MaxUDPSessions,
 					)
-					sm.diagnostics = h.config.Diagnostics
 					udpIO.CanAdmitSession = sm.canAdmit
 					_ = sm.Run()
 				}()
@@ -469,14 +466,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if untrack != nil {
 				untrack()
 			}
-			if d := h.config.Diagnostics; d != nil {
-				if authOK {
-					d.connectionTrackerRejections.Add(1)
-				} else {
-					d.authenticatorRejections.Add(1)
-				}
-			}
-			h.masqHandler(w, r)
+			masquerade = true
 		}
 	} else {
 		// Not an auth request, pretend to be a normal HTTP server

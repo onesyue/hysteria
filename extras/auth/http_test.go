@@ -37,7 +37,6 @@ func TestHTTPAuthenticator(t *testing.T) {
 
 	a := NewHTTPAuthenticator(srv.URL+"/auth", false)
 	defer a.Client.CloseIdleConnections()
-	before := Snapshot()
 	addr := &net.UnixAddr{Name: "client"}
 	ok, id := a.Authenticate(addr, "sample", 123)
 	require.False(t, ok)
@@ -50,9 +49,6 @@ func TestHTTPAuthenticator(t *testing.T) {
 	ok, id = a.Authenticate(addr, "sample", math.MaxUint64)
 	require.True(t, ok)
 	require.Equal(t, "maximum", id)
-	before.Accepted += 2
-	before.Rejected++
-	require.Equal(t, before, Snapshot())
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -75,19 +71,20 @@ func (b *trackedBody) Close() error {
 func TestHTTPAuthResponse(t *testing.T) {
 	const valid = `{"ok":true}`
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-		limit  int64
-		want   Diagnostics
+		name      string
+		status    int
+		body      string
+		limit     int64
+		accepted  bool
+		oversized bool
 	}{
-		{"exact", 200, valid, int64(len(valid)), Diagnostics{Accepted: 1}},
-		{"overflow", 200, valid + " ", int64(len(valid)), Diagnostics{Oversized: 1}},
-		{"zero", 200, valid, 0, Diagnostics{Oversized: 1}},
-		{"negative", 200, valid, -1, Diagnostics{Oversized: 1}},
-		{"truncated", 200, "{", 10, Diagnostics{InvalidJSON: 1}},
-		{"second value", 200, valid + "{}", 100, Diagnostics{InvalidJSON: 1}},
-		{"status", 503, valid, 0, Diagnostics{BadStatus: 1}},
+		{"exact", 200, valid, int64(len(valid)), true, false},
+		{"overflow", 200, valid + " ", int64(len(valid)), false, true},
+		{"zero", 200, valid, 0, false, true},
+		{"negative", 200, valid, -1, false, true},
+		{"truncated", 200, "{", 10, false, false},
+		{"second value", 200, valid + "{}", 100, false, false},
+		{"status", 503, valid, 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var body *trackedBody
@@ -96,17 +93,11 @@ func TestHTTPAuthResponse(t *testing.T) {
 				body = &trackedBody{Reader: strings.NewReader(tc.body)}
 				return &http.Response{StatusCode: tc.status, Body: body, ContentLength: -1}, nil
 			})
-			want := Snapshot()
 			ok, id := a.WithResponseLimit(tc.limit).Authenticate(&net.UnixAddr{}, "", 0)
 			require.True(t, body.closed)
-			require.Equal(t, tc.want.Accepted == 1, ok)
+			require.Equal(t, tc.accepted, ok)
 			require.Empty(t, id)
-			want.Accepted += tc.want.Accepted
-			want.Oversized += tc.want.Oversized
-			want.InvalidJSON += tc.want.InvalidJSON
-			want.BadStatus += tc.want.BadStatus
-			require.Equal(t, want, Snapshot())
-			if tc.want.Oversized != 0 {
+			if tc.oversized {
 				ok, _ = a.Authenticate(&net.UnixAddr{}, "", 0)
 				require.True(t, ok)
 			}
@@ -117,7 +108,6 @@ func TestHTTPAuthResponse(t *testing.T) {
 func TestHTTPAuthFailures(t *testing.T) {
 	a := NewHTTPAuthenticator("https://auth.test", false)
 	addr := &net.UnixAddr{}
-	want := Snapshot()
 	for _, err := range []error{context.DeadlineExceeded, context.Canceled, errors.New("unavailable")} {
 		a.Client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, err
@@ -126,10 +116,6 @@ func TestHTTPAuthFailures(t *testing.T) {
 		require.False(t, ok)
 		require.Empty(t, id)
 	}
-	want.Timeouts++
-	want.Canceled++
-	want.BackendErrors++
-	require.Equal(t, want, Snapshot())
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -142,12 +128,9 @@ func TestHTTPAuthFailures(t *testing.T) {
 	require.False(t, ok)
 	ok, _ = a.AuthenticateContext(ctx, addr, "", 0)
 	require.False(t, ok)
-	want.Canceled += 2
-	require.Equal(t, want, Snapshot())
 }
 
-func TestAuthConcurrentSnapshot(t *testing.T) {
-	want := Snapshot()
+func TestAuthConcurrentCalls(t *testing.T) {
 	a := &PasswordAuthenticator{}
 	b := NewUserPassAuthenticator(nil)
 	var wg sync.WaitGroup
@@ -156,11 +139,7 @@ func TestAuthConcurrentSnapshot(t *testing.T) {
 			a.Authenticate(nil, "", 0)
 			b.Authenticate(nil, "", 0)
 			b.Authenticate(nil, ":", 0)
-			_ = Snapshot()
 		})
 	}
 	wg.Wait()
-	want.Accepted += 32
-	want.Rejected += 64
-	require.Equal(t, want, Snapshot())
 }

@@ -38,7 +38,6 @@ func TestKickBody(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewTrafficStatsServer("")
-			want := Snapshot()
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodPost, "/kick", strings.NewReader(tc.payload))
 			r.ContentLength = -1
@@ -46,15 +45,6 @@ func TestKickBody(t *testing.T) {
 			require.Equal(t, tc.status, w.Code)
 			require.Equal(t, tc.status != 200, s.LogTraffic("sample", 1, 0))
 			require.True(t, s.LogTraffic("sample", 1, 0))
-			switch {
-			case tc.oversized:
-				want.Oversized++
-			case tc.status == 200:
-				want.Kicks++
-			default:
-				want.InvalidBodies++
-			}
-			require.Equal(t, want, Snapshot())
 		})
 	}
 }
@@ -63,7 +53,6 @@ func TestCanceledMutations(t *testing.T) {
 	s := NewTrafficStatsServer("")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	want := Snapshot()
 	require.True(t, s.LogTraffic("sample", 1, 0))
 	for _, r := range []*http.Request{
 		httptest.NewRequestWithContext(ctx, http.MethodPost, "/kick", strings.NewReader(`["sample"]`)),
@@ -72,7 +61,6 @@ func TestCanceledMutations(t *testing.T) {
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
 		require.Equal(t, http.StatusRequestTimeout, w.Code)
-		want.Canceled++
 	}
 	require.True(t, s.LogTraffic("sample", 1, 0))
 	for _, expected := range []string{`{"sample":{"tx":2,"rx":0}}`, `{}`} {
@@ -80,7 +68,6 @@ func TestCanceledMutations(t *testing.T) {
 		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/traffic?clear=true", nil))
 		require.JSONEq(t, expected, w.Body.String())
 	}
-	require.Equal(t, want, Snapshot())
 }
 
 type probeWriter struct {
@@ -117,7 +104,6 @@ func (syntheticStream) StreamID() quic.StreamID { return 1 }
 func TestTrafficWriteErrors(t *testing.T) {
 	s := NewTrafficStatsServer("")
 	s.TraceStream(syntheticStream{}, &server.StreamStats{})
-	want := Snapshot()
 	for _, tc := range []struct {
 		name, path, accept string
 		err                error
@@ -138,14 +124,9 @@ func TestTrafficWriteErrors(t *testing.T) {
 			require.Equal(t, 1, writes)
 		})
 	}
-	want.Canceled++
-	want.Timeouts++
-	want.WriteErrors++
-	require.Equal(t, want, Snapshot())
 }
 
-func TestTrafficConcurrentSnapshot(t *testing.T) {
-	want := Snapshot()
+func TestTrafficConcurrentRequests(t *testing.T) {
 	s := NewTrafficStatsServer("")
 	private := NewTrafficStatsServer("sample")
 	var wg sync.WaitGroup
@@ -157,13 +138,9 @@ func TestTrafficConcurrentSnapshot(t *testing.T) {
 				s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
 			}
 			private.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/online", nil))
-			_ = Snapshot()
 		})
 	}
 	wg.Wait()
-	want.NotFound += 32
-	want.Unauthorized += 32
-	require.Equal(t, want, Snapshot())
 }
 
 type readFunc func([]byte) (int, error)

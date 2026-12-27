@@ -62,6 +62,8 @@ type udpSessionEntry struct {
 	closed         atomic.Bool // Also read by admission without taking connLock.
 	dialing        bool
 	closeAfterDial func(UDPConn)
+
+	lastPacketID uint16 // owned by receiveLoop
 }
 
 func newUDPSessionEntry(
@@ -76,9 +78,10 @@ func newUDPSessionEntry(
 		Last: utils.NewAtomicTime(time.Now()),
 		IO:   io,
 
-		DialFunc: dialFunc,
-		ExitFunc: exitFunc,
-		workers:  workers,
+		DialFunc:     dialFunc,
+		ExitFunc:     exitFunc,
+		workers:      workers,
+		lastPacketID: uint16(rand.IntN(0xFFFF)),
 	}
 
 	return e
@@ -405,7 +408,7 @@ func (e *udpSessionEntry) forwardUDPPacket(rAddr string, payload []byte) error {
 	// quic.Conn.SendDatagram copies the serialized frame payload into a new
 	// DatagramFrame synchronously before queueing.
 	msgBufPtr := borrowUDPMsgBuf()
-	err := sendMessageAutoFrag(e.IO, msgBufPtr[:], &msg)
+	err := e.sendMessageAutoFrag(msgBufPtr[:], &msg)
 	returnUDPMsgBuf(msgBufPtr)
 	return err
 }
@@ -413,8 +416,8 @@ func (e *udpSessionEntry) forwardUDPPacket(rAddr string, payload []byte) error {
 // sendMessageAutoFrag tries to send a UDP message as a whole first,
 // but if it fails due to quic.ErrMessageTooLarge, it tries again by
 // fragmenting the message.
-func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
-	err := io.SendMessage(buf, msg)
+func (e *udpSessionEntry) sendMessageAutoFrag(buf []byte, msg *protocol.UDPMessage) error {
+	err := e.IO.SendMessage(buf, msg)
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation
@@ -422,14 +425,17 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 			errTooLarge.MaxDatagramPayloadSize >= int64(msg.Size()) {
 			return err
 		}
-		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
+		// The receiver remembers the last fragmented ID even across whole
+		// packets. Cycle through every nonzero ID before reusing one.
+		e.lastPacketID = e.lastPacketID%0xFFFF + 1
+		msg.PacketID = e.lastPacketID
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		if len(fMsgs) == 0 {
 			// The payload cannot fit in the protocol's fragment count.
 			return err
 		}
 		for _, fMsg := range fMsgs {
-			err := io.SendMessage(buf, &fMsg)
+			err := e.IO.SendMessage(buf, &fMsg)
 			if err != nil {
 				return err
 			}
@@ -446,7 +452,6 @@ func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 // Similar to standard NAT, a UDP session is destroyed when no UDP message is received
 // for a certain period of time (specified by idleTimeout).
 type udpSessionManager struct {
-	diagnostics *Diagnostics
 	workers     sync.WaitGroup
 	io          udpIO
 	eventLogger udpEventLogger
@@ -581,25 +586,9 @@ func (m *udpSessionManager) canAdmit(id uint32) bool {
 	if entry := m.m[id]; entry != nil {
 		// Close can block. Keep its slot reserved until the socket is gone,
 		// but don't bill packets that Feed would discard in the meantime.
-		if entry.closed.Load() {
-			if d := m.diagnostics; d != nil {
-				d.udpClosingDrops.Add(1)
-			}
-			return false
-		}
-		return true
+		return !entry.closed.Load()
 	}
-	if len(m.m) < m.maxSessions {
-		return true
-	}
-	m.recordLimitDrop()
-	return false
-}
-
-func (m *udpSessionManager) recordLimitDrop() {
-	if d := m.diagnostics; d != nil {
-		d.udpSessionLimitDrops.Add(1)
-	}
+	return len(m.m) < m.maxSessions
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
@@ -621,7 +610,6 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 		// cap. A later datagram may retry after idle/error cleanup frees space.
 		if len(m.m) >= m.maxSessions {
 			m.mutex.Unlock()
-			m.recordLimitDrop()
 			return
 		}
 		id := msg.SessionID
@@ -632,17 +620,11 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			}
 			return m.io.UDP(addr)
 		}
-		exitFunc := func(err error, idle bool) {
+		exitFunc := func(err error, _ bool) {
 			// Release capacity before calling an external logger.
 			m.mutex.Lock()
 			if m.m[entry.ID] == entry {
 				delete(m.m, entry.ID)
-				if d := m.diagnostics; d != nil {
-					d.udpSessionsClosed.Add(1)
-					if idle {
-						d.udpIdleCloses.Add(1)
-					}
-				}
 			}
 			m.mutex.Unlock()
 			m.eventLogger.Close(entry.ID, err)
@@ -652,9 +634,6 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 
 		// Insert the session into the map
 		m.m[id] = entry
-		if d := m.diagnostics; d != nil {
-			d.udpSessionsOpened.Add(1)
-		}
 		m.startIdleCleanupLocked()
 	}
 	m.mutex.Unlock()

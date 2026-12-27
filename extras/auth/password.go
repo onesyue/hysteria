@@ -15,8 +15,8 @@ type PasswordAuthenticator struct {
 
 func (a *PasswordAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
 	if auth == a.Password {
-		return decision(true, "user")
+		return true, "user"
 	} else {
-		return decision(false, "")
+		return false, ""
 	}
 }

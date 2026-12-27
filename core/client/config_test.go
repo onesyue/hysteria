@@ -16,6 +16,12 @@ type nilPacketFactory struct{ packet net.PacketConn }
 
 func (f *nilPacketFactory) New(net.Addr) (net.PacketConn, error) { return f.packet, nil }
 
+type unusedFactory struct{}
+
+func (unusedFactory) New(net.Addr) (net.PacketConn, error) {
+	panic("unexpected connection factory call")
+}
+
 func TestNewClientInvalidConfig(t *testing.T) {
 	addr := &net.UDPAddr{}
 	for _, tt := range []struct {
@@ -56,7 +62,8 @@ func TestClientAuthHeaderValidation(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &Config{ServerAddr: &net.UDPAddr{Port: 443}, ConnFactory: unusedFactory{}, Auth: tt.auth}
-			require.Equal(t, tt.valid, cfg.Snapshot().Valid)
+			_, err := cfg.validated()
+			require.Equal(t, tt.valid, err == nil)
 			if !tt.valid {
 				_, _, err := NewClient(cfg)
 				var invalid coreErrs.ConfigError
@@ -143,7 +150,6 @@ func TestClientConfigWindowBounds(t *testing.T) {
 				var invalid coreErrs.ConfigError
 				require.ErrorAs(t, err, &invalid)
 				require.Equal(t, "QUICConfig."+tt.field, invalid.Field)
-				require.False(t, cfg.Snapshot().Valid)
 			} else {
 				got, err := cfg.validated()
 				require.NoError(t, err)

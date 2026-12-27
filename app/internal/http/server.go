@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/apernet/hysteria/app/v2/internal/proxymux"
-	"github.com/apernet/hysteria/app/v2/internal/proxymux/diagnostics"
 	"github.com/apernet/hysteria/core/v2/client"
 )
 
@@ -28,17 +27,10 @@ type Server struct {
 	AuthFunc    func(username, password string) bool // nil = no authentication
 	AuthRealm   string
 	EventLogger EventLogger
-	diag        diagnostics.Recorder
 
 	clientOnce sync.Once
 	httpClient *http.Client
 }
-
-// EnableDiagnostics starts anonymous request counters for this server.
-func (s *Server) EnableDiagnostics() { s.diag.Enable() }
-
-// Snapshot returns a detached copy of the counters, or zeroes if disabled.
-func (s *Server) Snapshot() diagnostics.Snapshot { return s.diag.Snapshot() }
 
 type EventLogger interface {
 	ConnectRequest(addr net.Addr, reqAddr string)
@@ -67,7 +59,6 @@ func (s *Server) dispatch(conn net.Conn) {
 		}
 		req, err := http.ReadRequest(bufReader)
 		if err != nil {
-			s.diag.Malformed()
 			_ = conn.Close()
 			return
 		}
@@ -86,18 +77,12 @@ func (s *Server) dispatch(conn net.Conn) {
 				}
 			}
 			if !authOK {
-				if pAuth != "" && !basic {
-					s.diag.UnsupportedMethod()
-				} else {
-					s.diag.AuthRejected()
-				}
 				_ = sendProxyAuthRequired(conn, req, s.AuthRealm)
 				_ = conn.Close()
 				return
 			}
 		}
 		if req.Method == http.MethodConnect {
-			s.diag.Accepted()
 			// Keep the buffered reader for any pipelined tunnel bytes.
 			var reader io.Reader = conn
 			if bufReader.Buffered() > 0 {
@@ -143,7 +128,6 @@ func (s *Server) handleConnect(conn net.Conn, req *http.Request, localReader io.
 	// Dial
 	rConn, err := s.HyClient.TCP(reqAddr)
 	if err != nil {
-		s.diag.DialError(err)
 		_ = sendSimpleResponse(conn, req, http.StatusBadGateway)
 		closeErr = err
 		return
@@ -152,7 +136,6 @@ func (s *Server) handleConnect(conn net.Conn, req *http.Request, localReader io.
 
 	// Send 200 OK response and start relaying
 	if err := sendSimpleResponse(conn, req, http.StatusOK); err != nil {
-		s.diag.ReplyError()
 		closeErr = err
 		return
 	}
@@ -171,12 +154,9 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request) bool {
 	removeExtraHTTPHostPort(req)
 
 	if req.URL.Scheme == "" || req.URL.Host == "" {
-		s.diag.Malformed()
 		_ = sendSimpleResponse(conn, req, http.StatusBadRequest)
 		return false
 	}
-
-	s.diag.Accepted()
 
 	// Request & error log
 	if s.EventLogger != nil {
@@ -222,12 +202,10 @@ func (s *Server) dialContext(ctx context.Context, network, addr string) (net.Con
 	// returning a canceled dial to the transport's idle pool.
 	conn, err := s.HyClient.TCP(addr)
 	if err != nil {
-		s.diag.DialError(err)
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		_ = conn.Close()
-		s.diag.DialError(err)
 		return nil, err
 	}
 	return conn, nil

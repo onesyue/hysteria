@@ -223,16 +223,10 @@ func sendSTUNRequests(conn net.PacketConn, addrs []*net.UDPAddr) (map[[stun.Tran
 			return nil, err
 		}
 		if err := writePacket(conn, msg.Raw, addr); err != nil {
-			if d := diagnostics.Load(); d != nil {
-				d.stunSendErrors.Add(1)
-			}
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
-		}
-		if d := diagnostics.Load(); d != nil {
-			d.stunSent.Add(1)
 		}
 		transactions[msg.TransactionID] = addr
 	}

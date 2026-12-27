@@ -20,6 +20,20 @@ import (
 	"github.com/apernet/hysteria/extras/v2/utils"
 )
 
+type testStream struct {
+	pipeStream
+	data             io.Reader
+	setErr, resetErr error
+}
+
+func (s *testStream) Read(p []byte) (int, error) { return s.data.Read(p) }
+func (s *testStream) SetReadDeadline(d time.Time) error {
+	if d.IsZero() {
+		return s.resetErr
+	}
+	return s.setErr
+}
+
 func TestSnifferCheck(t *testing.T) {
 	sniffer := &Sniffer{
 		Timeout:       1 * time.Second,
@@ -218,15 +232,12 @@ func TestSnifferTCPTimeout(t *testing.T) {
 		go client.Write([]byte(partial))
 
 		reqAddr := "original.test:80"
-		want := Snapshot()
 		start := time.Now()
 		putback, err := (&Sniffer{Timeout: 500 * time.Millisecond}).TCP(stream, &reqAddr)
 		require.NoError(t, err)
 		require.Equal(t, 500*time.Millisecond, time.Since(start))
 		require.Equal(t, partial, string(putback))
 		require.Equal(t, "original.test:80", reqAddr)
-		want.Timeouts++
-		require.Equal(t, want, Snapshot())
 
 		// A stale deadline would break the first read following inspection.
 		go client.Write([]byte("x"))
@@ -242,10 +253,7 @@ func TestSnifferTCPMaxBytes(t *testing.T) {
 	go client.Write(data)
 
 	reqAddr := "66.66.66.66:80"
-	want := Snapshot()
 	putback, err := (&Sniffer{Timeout: 3 * time.Second}).TCP(stream, &reqAddr)
-	want.Limited++
-	require.Equal(t, want, Snapshot())
 	assert.NoError(t, err)
 	assert.Equal(t, data[:sniffMaxTCPBytes], putback)
 	assert.Equal(t, "66.66.66.66:80", reqAddr)

@@ -157,18 +157,15 @@ func (c *PunchPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	for {
 		n, addr, err := readPacket(c.PacketConn, buf)
-		if err != nil {
-			if d := diagnostics.Load(); d != nil {
-				d.readErrors.Add(1)
+		if err == nil {
+			if ev, ok := c.decodeSTUNPacket(buf[:n]); ok {
+				c.emitSTUN(ev)
+				continue
 			}
-		} else if ev, ok := c.decodeSTUNPacket(buf[:n]); ok {
-			c.emitSTUN(ev)
-			continue
-		} else if ev, ok := c.decodePunchPacket(buf[:n], addr); ok {
-			c.emitPunch(ev)
-			continue
-		} else if d := diagnostics.Load(); d != nil {
-			d.forwarded.Add(1)
+			if ev, ok := c.decodePunchPacket(buf[:n], addr); ok {
+				c.emitPunch(ev)
+				continue
+			}
 		}
 		if len(buf) != len(p) {
 			n = copy(p, buf[:n])
@@ -210,29 +207,15 @@ func (c *PunchPacketConn) decodePunchPacket(packet []byte, from net.Addr) (Punch
 }
 
 func (c *PunchPacketConn) emitPunch(ev PunchPacketEvent) {
-	d := diagnostics.Load()
 	select {
 	case c.events <- ev:
-		if d != nil {
-			d.punchQueued.Add(1)
-		}
 	default:
-		if d != nil {
-			d.punchDropped.Add(1)
-		}
 	}
 }
 
 func (c *PunchPacketConn) emitSTUN(ev STUNPacketEvent) {
-	d := diagnostics.Load()
 	select {
 	case c.stun <- ev:
-		if d != nil {
-			d.stunQueued.Add(1)
-		}
 	default:
-		if d != nil {
-			d.stunDropped.Add(1)
-		}
 	}
 }

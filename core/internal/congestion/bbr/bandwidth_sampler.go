@@ -443,8 +443,6 @@ func newCongestionEventSample() *congestionEventSample {
 }
 
 type bandwidthSampler struct {
-	diagnostics *Diagnostics
-
 	// ACKs can be timestamped on receipt and processed after a later send.
 	// Track send and congestion event times separately.
 	lastSentTime  monotime.Time
@@ -604,18 +602,12 @@ func (b *bandwidthSampler) OnPacketSent(
 		b.lastAckedPacketSentTime = sentTime
 	}
 
-	inserted := b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
+	b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
 		sentTime,
 		bytes,
 		bytesInFlight+bytes,
 		b,
 	))
-	if d := b.diagnostics; d != nil && inserted {
-		d.mu.Lock()
-		d.stats.MaxQueueEntries = max(d.stats.MaxQueueEntries, b.connectionStateMap.NumberOfPresentEntries())
-		d.stats.MaxQueueSlots = max(d.stats.MaxQueueSlots, b.connectionStateMap.EntrySlotsUsed())
-		d.mu.Unlock()
-	}
 }
 
 func (b *bandwidthSampler) OnCongestionEvent(
@@ -627,18 +619,6 @@ func (b *bandwidthSampler) OnCongestionEvent(
 	roundTripCount roundTripCount,
 ) congestionEventSample {
 	b.lastEventTime = max(b.lastEventTime, ackTime)
-	if d := b.diagnostics; d != nil {
-		d.mu.Lock()
-		if len(ackedPackets) > 0 {
-			d.stats.AckEvents++
-			d.stats.AckedPackets += uint64(len(ackedPackets))
-		}
-		if len(lostPackets) > 0 {
-			d.stats.LossEvents++
-			d.stats.LostPackets += uint64(len(lostPackets))
-		}
-		d.mu.Unlock()
-	}
 	eventSample := newCongestionEventSample()
 
 	var lastLostPacketSendState sendTimeState

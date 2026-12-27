@@ -115,7 +115,6 @@ func (a *limitedHTTPAuthenticator) Authenticate(addr net.Addr, auth string, tx u
 
 func (a *HTTPAuthenticator) authenticate(ctx context.Context, addr net.Addr, auth string, tx uint64, limit int64) (bool, string) {
 	if err := ctx.Err(); err != nil {
-		recordFailure(err)
 		return false, ""
 	}
 	req := &httpAuthRequest{
@@ -128,8 +127,7 @@ func (a *HTTPAuthenticator) authenticate(ctx context.Context, addr net.Addr, aut
 		err = ctx.Err()
 	}
 	if err != nil {
-		recordFailure(err)
 		return false, ""
 	}
-	return decision(resp.OK, resp.ID)
+	return resp.OK, resp.ID
 }

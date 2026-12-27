@@ -47,7 +47,6 @@ func TestUDPSessionConcurrentPackets(t *testing.T) {
 	io := &lifecycleIO{conn: &lifecycleConn{idleTestConn: newIdleTestConn()}}
 	events := &idleTestEvents{}
 	sm := newUDPSessionManager(io, events, time.Minute, 1)
-	sm.diagnostics = &Diagnostics{}
 
 	const packets = 32
 	start := make(chan struct{})
@@ -70,9 +69,8 @@ func TestUDPSessionConcurrentPackets(t *testing.T) {
 	if got := io.conn.writes.Load(); got != packets {
 		t.Errorf("got %d writes, want %d", got, packets)
 	}
-	want := DiagnosticsSnapshot{UDPSessionsOpened: 1, UDPSessionsClosed: 1, UDPSessionLimitDrops: 1}
-	if got := sm.diagnostics.Snapshot(); got != want || events.closedCount() != 1 {
-		t.Errorf("unexpected session accounting %+v, close callbacks %d", got, events.closedCount())
+	if events.closedCount() != 1 {
+		t.Errorf("unexpected close callbacks %d", events.closedCount())
 	}
 }
 
@@ -123,7 +121,6 @@ func TestUDPSessionIdleDuringDial(t *testing.T) {
 	io := &lifecycleIO{conn: &lifecycleConn{idleTestConn: newIdleTestConn()}}
 	events := &idleTestEvents{}
 	sm := newUDPSessionManager(io, events, time.Minute, 2)
-	sm.diagnostics = &Diagnostics{}
 	partial := udpMsg(1)
 	partial.FragCount = 2
 	sm.feed(partial)
@@ -158,7 +155,7 @@ func TestUDPSessionIdleDuringDial(t *testing.T) {
 	default:
 		t.Error("late socket was not closed")
 	}
-	if io.conn.writes.Load() != 0 || !sm.canAdmit(4) || sm.diagnostics.Snapshot().UDPIdleCloses != 2 {
+	if io.conn.writes.Load() != 0 || !sm.canAdmit(4) || events.closedCount() != 2 {
 		t.Error("late dial forwarded a packet or failed to release its slot")
 	}
 	sm.cleanup(false)

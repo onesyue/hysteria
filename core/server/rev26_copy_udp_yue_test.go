@@ -3,10 +3,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -14,6 +17,9 @@ import (
 	"time"
 	"weak"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
+	"github.com/apernet/quic-go/quicvarint"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -297,10 +303,12 @@ func (c *strictCloseOnlyTargetConn) SetDeadline(time.Time) error {
 	c.deadlineCalled.Store(true)
 	return errors.New("unexpected SetDeadline on target")
 }
+
 func (c *strictCloseOnlyTargetConn) SetReadDeadline(time.Time) error {
 	c.deadlineCalled.Store(true)
 	return errors.New("unexpected SetReadDeadline on target")
 }
+
 func (c *strictCloseOnlyTargetConn) SetWriteDeadline(time.Time) error {
 	c.deadlineCalled.Store(true)
 	return errors.New("unexpected SetWriteDeadline on target")
@@ -555,4 +563,354 @@ func TestUDPReceiveLoopFallbackForNonSyscallConn(t *testing.T) {
 	sm.cleanup(false)
 	sm.workers.Wait()
 	require.Zero(t, inFlightBorrows.Load(), "fallback receiveLoop leaked pooled buffer after Close")
+}
+
+// blocking32KServerStream feeds 4+8+16 KiB so copyBufferCheck grows to the
+// 32 KiB pool (level 3), then blocks inside the 4th Read until SetReadDeadline
+// interrupts it.
+type blocking32KServerStream struct {
+	prefix        bytes.Reader
+	blockedOn32K  chan struct{}
+	deadlineWoke  chan struct{}
+	blockOnce     sync.Once
+	wokeOnce      sync.Once
+	upReadExited  atomic.Bool
+	deadlineCalls atomic.Int32
+}
+
+func newBlocking32KServerStream() *blocking32KServerStream {
+	// 4 KiB (level 0) + 8 KiB (level 1) + 16 KiB (level 2) = 28 KiB -> grows to 32 KiB (level 3).
+	return &blocking32KServerStream{
+		prefix:       *bytes.NewReader(bytes.Repeat([]byte("U"), (4+8+16)<<10)),
+		blockedOn32K: make(chan struct{}),
+		deadlineWoke: make(chan struct{}),
+	}
+}
+
+func (s *blocking32KServerStream) Read(p []byte) (int, error) {
+	if s.prefix.Len() > 0 {
+		return s.prefix.Read(p)
+	}
+	if len(p) != 32<<10 {
+		return 0, errors.New("expected 32 KiB copy buffer on 4th read")
+	}
+	s.blockOnce.Do(func() { close(s.blockedOn32K) })
+	<-s.deadlineWoke
+	// Pause briefly after deadline wake so an unjoined copyTwoWayEx return
+	// would deterministically observe upReadExited == false and inFlight32K == 1.
+	time.Sleep(15 * time.Millisecond)
+	s.upReadExited.Store(true)
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (s *blocking32KServerStream) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func (s *blocking32KServerStream) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		s.deadlineCalls.Add(1)
+		s.wokeOnce.Do(func() { close(s.deadlineWoke) })
+	}
+	return nil
+}
+
+type gatedEOFRemote struct {
+	allowEOF <-chan struct{}
+	written  atomic.Uint64
+	closes   atomic.Int32
+}
+
+func (r *gatedEOFRemote) Read([]byte) (int, error) {
+	<-r.allowEOF
+	return 0, io.EOF
+}
+
+func (r *gatedEOFRemote) Write(p []byte) (int, error) {
+	r.written.Add(uint64(len(p)))
+	return len(p), nil
+}
+
+func (r *gatedEOFRemote) Close() error {
+	r.closes.Add(1)
+	return nil
+}
+
+func TestCopyTwoWayDownstreamEOFUnblocksUpstreamAndReturns32KiBBuffer(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	t.Run("joins_upDone_and_returns_32kib_buffer_before_return", func(t *testing.T) {
+		var inFlightAll atomic.Int64
+		var inFlight32K atomic.Int64
+		var saw32KBorrow atomic.Bool
+		hook := func(level, delta int) {
+			inFlightAll.Add(int64(delta))
+			if level == 3 { // 32 KiB pool
+				if delta > 0 {
+					saw32KBorrow.Store(true)
+				}
+				inFlight32K.Add(int64(delta))
+			}
+		}
+		copyBufBorrowHook.Store(&hook)
+		t.Cleanup(func() { copyBufBorrowHook.Store(nil) })
+
+		srv := newBlocking32KServerStream()
+		allowEOF := make(chan struct{})
+		rem := &gatedEOFRemote{allowEOF: allowEOF}
+		var closeTargetCalls atomic.Int32
+		closeRemote := sync.OnceFunc(func() {
+			closeTargetCalls.Add(1)
+			_ = rem.Close()
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			done <- copyTwoWayEx(context.Background(), "u-32k", srv, rem, &meterLogger{optOut: true}, nil, closeRemote)
+		}()
+
+		select {
+		case <-srv.blockedOn32K:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream never reached blocked 32 KiB Read")
+		}
+		require.True(t, saw32KBorrow.Load(), "upstream must hold a 32 KiB copyBufPools[3] buffer")
+		require.Equal(t, int64(1), inFlight32K.Load(), "32 KiB buffer must be in flight while serverRw.Read is blocked")
+		require.Equal(t, uint64((4+8+16)<<10), rem.written.Load())
+
+		// Trigger downstream io.EOF while serverRw.Read is blocked with its 32 KiB buffer.
+		close(allowEOF)
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("downstream EOF did not unblock blocked upstream serverRw.Read")
+		}
+
+		// At the exact instant copyTwoWayEx returns, upDone MUST have exited
+		// and returned every pooled buffer (including the 32 KiB buffer).
+		require.True(t, srv.upReadExited.Load(), "copyTwoWayEx returned while upstream Read was still running")
+		require.Positive(t, srv.deadlineCalls.Load(), "interruptUpstream did not set read deadline on serverRw")
+		require.Equal(t, int32(1), closeTargetCalls.Load())
+		require.Equal(t, int32(1), rem.closes.Load())
+		require.Zero(t, inFlight32K.Load(), "32 KiB copyBufPools[3] buffer leaked past copyTwoWayEx return")
+		require.Zero(t, inFlightAll.Load(), "pooled copy buffer leaked past copyTwoWayEx return")
+	})
+
+	t.Run("preserves_concurrent_upstream_disconnect_when_downstream_eof_wins_first_exit", func(t *testing.T) {
+		upChecked := make(chan struct{})
+		releaseUpReturn := make(chan struct{})
+		logger := &concurrentDisconnectLogger{
+			upChecked:       upChecked,
+			releaseUpReturn: releaseUpReturn,
+		}
+		srv := copyEndpoint{Reader: bytes.NewReader([]byte("trigger-disconnect")), Writer: io.Discard}
+		rem := &gatedEOFRemote{allowEOF: upChecked}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- copyTwoWayEx(context.Background(), "u-disc", srv, rem, logger, nil, func() {
+				// Downstream EOF won firstExit and invoked closeRemote; now let
+				// upstream finish returning errDisconnect from LogTraffic.
+				close(releaseUpReturn)
+			})
+		}()
+
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, errDisconnect, "concurrent upstream errDisconnect must not be dropped when downstream EOF exits first")
+		case <-time.After(2 * time.Second):
+			t.Fatal("copyTwoWayEx hung preserving concurrent errDisconnect")
+		}
+	})
+}
+
+type concurrentDisconnectLogger struct {
+	upChecked       chan struct{}
+	releaseUpReturn chan struct{}
+	once            sync.Once
+}
+
+func (l *concurrentDisconnectLogger) LogTraffic(_ string, tx, _ uint64) bool {
+	if tx > 0 {
+		l.once.Do(func() { close(l.upChecked) })
+		<-l.releaseUpReturn
+		return false
+	}
+	return true
+}
+
+func (l *concurrentDisconnectLogger) LogOnlineState(string, bool)        {}
+func (l *concurrentDisconnectLogger) TraceStream(HyStream, *StreamStats) {}
+func (l *concurrentDisconnectLogger) UntraceStream(HyStream)             {}
+func (l *concurrentDisconnectLogger) WantsStreamStats() bool             { return false }
+
+type barrierRaceTrafficLogger struct {
+	// Plain non-atomic field mutated immediately after Server.Close() returns.
+	// Any escaped upstream goroutine or stream handler calling TrafficLogger
+	// after Server.Close() triggers the Go race detector immediately.
+	sealedAfterServerClose bool
+	loggedTx               atomic.Uint64
+	loggedRx               atomic.Uint64
+}
+
+func (l *barrierRaceTrafficLogger) LogTraffic(_ string, tx, rx uint64) bool {
+	if l.sealedAfterServerClose {
+		panic("LogTraffic called after Server.Close() returned")
+	}
+	l.loggedTx.Add(tx)
+	l.loggedRx.Add(rx)
+	return true
+}
+
+func (l *barrierRaceTrafficLogger) LogOnlineState(string, bool) {
+	if l.sealedAfterServerClose {
+		panic("LogOnlineState called after Server.Close() returned")
+	}
+}
+
+func (l *barrierRaceTrafficLogger) TraceStream(HyStream, *StreamStats) {
+	if l.sealedAfterServerClose {
+		panic("TraceStream called after Server.Close() returned")
+	}
+}
+
+func (l *barrierRaceTrafficLogger) UntraceStream(HyStream) {
+	if l.sealedAfterServerClose {
+		panic("UntraceStream called after Server.Close() returned")
+	}
+}
+
+type immediateEOFAfterUploadOutbound struct {
+	Outbound
+	upload32KReady chan struct{}
+	readyOnce      sync.Once
+}
+
+func (o *immediateEOFAfterUploadOutbound) TCP(*RequestInfo, string) (net.Conn, error) {
+	c := &eofAfterUploadConn{
+		allowEOF: make(chan struct{}),
+		onTargetBytes: func(total uint64) {
+			if total >= (4+8+16)<<10 {
+				o.readyOnce.Do(func() { close(o.upload32KReady) })
+			}
+		},
+	}
+	return c, nil
+}
+
+type eofAfterUploadConn struct {
+	allowEOF      chan struct{}
+	eofOnce       sync.Once
+	closed        atomic.Bool
+	written       atomic.Uint64
+	onTargetBytes func(uint64)
+}
+
+func (c *eofAfterUploadConn) Read([]byte) (int, error) {
+	<-c.allowEOF
+	// Pause briefly after upload reaches 28 KiB so serverRw.Read is parked
+	// inside QUIC stream Read holding a 32 KiB buffer when downstream hits EOF.
+	time.Sleep(10 * time.Millisecond)
+	return 0, io.EOF
+}
+
+func (c *eofAfterUploadConn) Write(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	total := c.written.Add(uint64(len(p)))
+	if c.onTargetBytes != nil {
+		c.onTargetBytes(total)
+	}
+	if total >= (4+8+16)<<10 {
+		c.eofOnce.Do(func() { close(c.allowEOF) })
+	}
+	return len(p), nil
+}
+
+func (c *eofAfterUploadConn) Close() error {
+	c.closed.Store(true)
+	c.eofOnce.Do(func() { close(c.allowEOF) })
+	return nil
+}
+
+func (c *eofAfterUploadConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *eofAfterUploadConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *eofAfterUploadConn) SetDeadline(time.Time) error      { return nil }
+func (c *eofAfterUploadConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *eofAfterUploadConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestServerCloseJoinsUpstreamCopyWithoutTrafficLoggerRace(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	cert, err := tls.LoadX509KeyPair("../internal/integration_tests/test.crt", "../internal/integration_tests/test.key")
+	require.NoError(t, err)
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	logger := &barrierRaceTrafficLogger{}
+	ob := &immediateEOFAfterUploadOutbound{upload32KReady: make(chan struct{})}
+	srv, err := NewServer(&Config{
+		Conn:          udp,
+		TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
+		Authenticator: sessionLimitAuth{},
+		TrafficLogger: logger,
+		Outbound:      ob,
+		DisableUDP:    true,
+	})
+	require.NoError(t, err)
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	qConn, err := quic.DialAddr(ctx, udp.LocalAddr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	defer func() { _ = qConn.CloseWithError(0, "") }()
+
+	h3Tr := &http3.Transport{EnableDatagrams: true}
+	h3Client := h3Tr.NewClientConn(qConn)
+	authReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
+	require.NoError(t, err)
+	protocol.AuthRequestToHeader(authReq.Header, protocol.AuthRequest{Auth: "ok"})
+	resp, err := h3Client.RoundTrip(authReq)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, protocol.StatusAuthOK, resp.StatusCode)
+
+	// Open a proxied TCP stream, read the Connected reply, send 28 KiB so
+	// server upDone grows to 32 KiB and blocks in stream.Read while remoteRw
+	// hits io.EOF, and keep the client send side open across srv.Close().
+	st, err := qConn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	var reqBuf bytes.Buffer
+	reqBuf.Write(quicvarint.Append(nil, protocol.FrameTypeTCPRequest))
+	reqBuf.Write(encodeTCPRequestBody("198.51.100.1:443"))
+	_, err = st.Write(reqBuf.Bytes())
+	require.NoError(t, err)
+
+	okReply, _, err := protocol.ReadTCPResponse(st)
+	require.NoError(t, err)
+	require.True(t, okReply)
+
+	_, err = st.Write(bytes.Repeat([]byte("A"), (4+8+16)<<10))
+	require.NoError(t, err)
+	select {
+	case <-ob.upload32KReady:
+	case <-ctx.Done():
+		t.Fatal("outbound target did not receive 28 KiB upload")
+	}
+
+	require.NoError(t, srv.Close())
+	// Mutate plain non-atomic field immediately after Server.Close() returns:
+	// races under -race if any handler or upDone goroutine escaped s.handlerWG.
+	logger.sealedAfterServerClose = true
+	<-serveDone
+	require.Equal(t, uint64((4+8+16)<<10), logger.loggedTx.Load())
 }

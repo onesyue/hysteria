@@ -75,8 +75,8 @@ type clientImpl struct {
 
 	udpSM     *udpSessionManager
 	closeOnce sync.Once
-	stateMu   sync.Mutex // Publishes the close reason and final UDP counts together.
-	reason    CloseReason
+	stateMu   sync.Mutex // Publishes logical detach before transport teardown cancels the context.
+	detached  bool
 }
 
 func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
@@ -287,11 +287,11 @@ func (c *clientImpl) TCP(addr string) (net.Conn, error) {
 	return conn, nil
 }
 
-// Detach publishes a close reason before transport teardown cancels the context.
+// Detach marks the connection closed before transport teardown cancels the context.
 func (c *clientImpl) closedError() error {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	if cause := context.Cause(c.conn.Context()); cause != nil || c.reason != "" {
+	if cause := context.Cause(c.conn.Context()); cause != nil || c.detached {
 		return coreErrs.ClosedError{Err: cause}
 	}
 	return nil
@@ -318,25 +318,19 @@ func (c *clientImpl) UDP() (HyUDPConn, error) {
 }
 
 // stopSessions is also used when detaching a connection before transport I/O.
-// Preserve the first reason even when Close races a reconnect.
-func (c *clientImpl) stopSessions(reason CloseReason) UDPCloseCounts {
+func (c *clientImpl) stopSessions() {
 	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if c.reason == "" {
-		if c.conn.Context().Err() != nil {
-			reason = CloseTransport
-		}
-		c.reason = reason
+	c.detached = true
+	udpSM := c.udpSM
+	c.stateMu.Unlock()
+	if udpSM != nil {
+		udpSM.shutdown()
 	}
-	if c.udpSM != nil {
-		return c.udpSM.shutdown(c.reason)
-	}
-	return UDPCloseCounts{}
 }
 
 func (c *clientImpl) Close() error {
 	c.closeOnce.Do(func() {
-		c.stopSessions(CloseClient)
+		c.stopSessions()
 		_ = c.conn.CloseWithError(closeErrCodeOK, "")
 		_ = c.tr.Close()
 		_ = c.pktConn.Close()
@@ -344,10 +338,8 @@ func (c *clientImpl) Close() error {
 	return nil
 }
 
-// wrapIfConnectionClosed checks if the error returned by quic-go
-// is recoverable (stream limit reached) or permanent.
-// Recoverable errors are returned as-is,
-// permanent ones are wrapped as ClosedError.
+// A reset or invalid reply on a single request stream must not retire
+// the entire connection and tear down unrelated streams.
 func wrapIfConnectionClosed(err error) error {
 	if err == nil {
 		return nil
@@ -355,7 +347,16 @@ func wrapIfConnectionClosed(err error) error {
 	// quic-go returns *StreamLimitReachedError, which errors.Is
 	// does not match against a StreamLimitReachedError{} value.
 	var streamLimitErr *quic.StreamLimitReachedError
-	if errors.As(err, &streamLimitErr) || errors.Is(err, quic.StreamLimitReachedError{}) {
+	var streamErr *quic.StreamError
+	var protocolErr coreErrs.ProtocolError
+	var protocolErrPtr *coreErrs.ProtocolError
+	if errors.As(err, &streamLimitErr) ||
+		errors.Is(err, quic.StreamLimitReachedError{}) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.As(err, &streamErr) ||
+		errors.As(err, &protocolErr) ||
+		errors.As(err, &protocolErrPtr) {
 		return err
 	}
 	return coreErrs.ClosedError{Err: err}

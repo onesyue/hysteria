@@ -7,22 +7,12 @@ import (
 )
 
 func extractIPFamily(ip net.IP) (family string) {
-	d := diagnostics.Load()
 	if len(ip) == 0 {
-		if d != nil {
-			d.wildcard.Add(1)
-		}
 		// real family independent wildcard address, such as ":443"
 		return ""
 	}
 	if p4 := ip.To4(); len(p4) == net.IPv4len {
-		if d != nil {
-			d.ipv4.Add(1)
-		}
 		return "4"
-	}
-	if d != nil {
-		d.ipv6.Add(1)
 	}
 	return "6"
 }

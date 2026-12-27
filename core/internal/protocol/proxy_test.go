@@ -412,7 +412,7 @@ func (s *streamOnlyReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func encodeRawTCPRequestBody(addrLen uint64, addrLenWidth int, addr []byte, padLen uint64, padLenWidth int, pad []byte, tail []byte) []byte {
+func encodeRawTCPRequestBody(addrLen uint64, addrLenWidth int, addr []byte, padLen uint64, padLenWidth int, pad, tail []byte) []byte {
 	var b []byte
 	if addrLenWidth > 0 {
 		b = quicvarint.AppendWithLen(b, addrLen, addrLenWidth)
@@ -430,7 +430,7 @@ func encodeRawTCPRequestBody(addrLen uint64, addrLenWidth int, addr []byte, padL
 	return b
 }
 
-func encodeRawTCPResponse(status byte, msgLen uint64, msgLenWidth int, msg []byte, padLen uint64, padLenWidth int, pad []byte, tail []byte) []byte {
+func encodeRawTCPResponse(status byte, msgLen uint64, msgLenWidth int, msg []byte, padLen uint64, padLenWidth int, pad, tail []byte) []byte {
 	b := []byte{status}
 	if msgLenWidth > 0 {
 		b = quicvarint.AppendWithLen(b, msgLen, msgLenWidth)

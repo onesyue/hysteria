@@ -167,7 +167,6 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	}
 	auth := r.Header.Values("Authorization")
 	if s.secret != "" && (len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte(s.secret)) != 1) {
-		counts.unauthorized.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -178,25 +177,22 @@ func (s *trafficStatsServerImpl) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	case "/kick":
 		method = http.MethodPost
 	default:
-		counts.notFound.Add(1)
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method != method {
-		counts.methodNotAllowed.Add(1)
 		w.Header().Set("Allow", method)
 		http.Error(w, "请求方法不支持", http.StatusMethodNotAllowed)
 		return
 	}
 	clearStats, ok := parseStatsQuery(r.URL)
 	if !ok {
-		counts.invalidQueries.Add(1)
 		http.Error(w, "查询参数无效", http.StatusBadRequest)
 		return
 	}
 	switch r.URL.Path {
 	case "/":
-		writeResponse(w, []byte(indexHTML))
+		_, _ = w.Write([]byte(indexHTML))
 	case "/traffic":
 		s.getTraffic(w, r, clearStats)
 	case "/kick":
@@ -245,7 +241,6 @@ func (s *trafficStatsServerImpl) snapshotTraffic(ctx context.Context, clear bool
 func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Request, clearStats bool) {
 	stats, err := s.snapshotTraffic(r.Context(), clearStats)
 	if err != nil {
-		recordError(err, &counts.canceled)
 		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
@@ -256,7 +251,7 @@ func (s *trafficStatsServerImpl) getTraffic(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	writeResponse(w, jb)
+	_, _ = w.Write(jb)
 }
 
 func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +264,7 @@ func (s *trafficStatsServerImpl) getOnline(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	writeResponse(w, jb)
+	_, _ = w.Write(jb)
 }
 
 type dumpStreamEntry struct {
@@ -403,12 +398,10 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 
 		// Print table header
 		if _, err := fmt.Fprintln(w, formatDumpStreamLine("State", "Auth", "Connection", "Stream", "Req-Addr", "Hooked-Req-Addr", "TX-Bytes", "RX-Bytes", "Lifetime", "Last-Active")); err != nil {
-			recordError(err, &counts.writeErrors)
 			return
 		}
 		for _, entry := range entries {
 			if _, err := fmt.Fprintln(w, entry.String()); err != nil {
-				recordError(err, &counts.writeErrors)
 				return
 			}
 		}
@@ -425,9 +418,7 @@ func (s *trafficStatsServerImpl) getDumpStreams(w http.ResponseWriter, r *http.R
 		Streams []dumpStreamEntry `json:"streams"`
 	}{entries}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if err := json.NewEncoder(w).Encode(&wrapper); err != nil {
-		recordError(err, &counts.writeErrors)
-	}
+	_ = json.NewEncoder(w).Encode(&wrapper)
 }
 
 // Preserve a read error returned alongside the closing bracket. Decode can
@@ -476,20 +467,17 @@ func decodeKick(body io.Reader) ([]string, error) {
 
 func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
 	if err := r.Context().Err(); err != nil {
-		recordError(err, &counts.canceled)
 		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
 	ids, err := decodeKick(r.Body)
 	if err != nil {
-		recordError(err, &counts.invalidBodies)
 		http.Error(w, "踢出请求无效", http.StatusBadRequest)
 		return
 	}
 	s.Mutex.Lock()
 	if err := r.Context().Err(); err != nil {
 		s.Mutex.Unlock()
-		recordError(err, &counts.canceled)
 		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
@@ -497,6 +485,5 @@ func (s *trafficStatsServerImpl) kick(w http.ResponseWriter, r *http.Request) {
 		s.KickMap[id] = struct{}{}
 	}
 	s.Mutex.Unlock()
-	counts.kicks.Add(1)
 	w.WriteHeader(http.StatusOK)
 }

@@ -66,21 +66,12 @@ func TestHopTypedNilListener(t *testing.T) {
 	require.NoError(t, u.Close())
 }
 
-func TestHopConcurrentSnapshotAndClose(t *testing.T) {
-	for _, other := range []net.PacketConn{nil, (*udpHopPacketConn)(nil), &stubPacketConn{}} {
-		_, ok := Snapshot(other)
-		require.False(t, ok)
-	}
+func TestHopConcurrentDeadlineAndClose(t *testing.T) {
 	conn, err := NewUDPHopPacketConn(&UDPHopAddr{Ports: []uint16{1, 65535}}, HopIntervalConfig{},
 		func() (net.PacketConn, error) { return &stubPacketConn{}, nil })
 	require.NoError(t, err)
 	defer conn.Close()
 	u := conn.(*udpHopPacketConn)
-	initial, ok := Snapshot(conn)
-	require.True(t, ok)
-	require.Equal(t, HopIntervalConfig{Min: defaultHopInterval, Max: defaultHopInterval}, initial.HopInterval)
-	require.Equal(t, 2, initial.PortCount)
-	require.Contains(t, []int{1, 65535}, initial.CurrentPort)
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -92,20 +83,10 @@ func TestHopConcurrentSnapshotAndClose(t *testing.T) {
 	wg.Go(func() {
 		for range 64 {
 			_ = conn.SetDeadline(time.Now())
-			s, ok := Snapshot(conn)
-			if !ok || (s.Closed && (s.PortCount != 0 || s.CurrentPort != 0)) ||
-				(!s.Closed && (s.PortCount != 2 || (s.CurrentPort != 1 && s.CurrentPort != 65535))) {
-				t.Errorf("无效快照 %+v", s)
-				return
-			}
+			_ = conn.LocalAddr()
 		}
 	})
 	wg.Wait()
-	s, ok := Snapshot(conn)
-	require.True(t, ok)
-	require.True(t, s.Closed)
-	require.Zero(t, s.PortCount)
-	require.Zero(t, s.CurrentPort)
 	require.ErrorIs(t, conn.SetDeadline(time.Time{}), net.ErrClosed)
 	require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), net.ErrClosed)
 	require.ErrorIs(t, conn.SetWriteDeadline(time.Time{}), net.ErrClosed)

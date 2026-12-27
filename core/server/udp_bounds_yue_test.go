@@ -24,7 +24,8 @@ func TestUDPFragmentPayloadBounds(t *testing.T) {
 			msg := msgOfSize(tc.size)
 			conn := &fakeUDPConn{maxDatagram: msg.HeaderSize() + tc.room}
 			logger := &countingTrafficLogger{allow: true}
-			err := sendMessageAutoFrag(newAccountingIO(conn, logger), make([]byte, msg.Size()), msg)
+			session := &udpSessionEntry{IO: newAccountingIO(conn, logger)}
+			err := session.sendMessageAutoFrag(make([]byte, msg.Size()), msg)
 			if tc.packets == 0 {
 				var tooLarge *quic.DatagramTooLargeError
 				require.ErrorAs(t, err, &tooLarge)

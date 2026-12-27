@@ -122,7 +122,6 @@ func TestUDPSessionManager(t *testing.T) {
 
 	// NewUDP observed the closed manager under the cleanup lock.
 	assert.Zero(t, sm.Count(), "session count should be 0")
-	assert.Equal(t, UDPCloseCounts{Session: 1, Transport: 1}, sm.closes)
 	assert.Nil(t, udpConn1.(*udpConn).session.Load())
 	assert.Nil(t, udpConn2.(*udpConn).session.Load())
 }
@@ -158,7 +157,7 @@ func TestUDPConcurrentIOAndCleanup(t *testing.T) {
 	require.Zero(t, u.session.Load().sendMsg)
 	for range 16 {
 		wg.Go(func() { _ = c.Close() })
-		wg.Go(func() { m.shutdown(CloseClient) })
+		wg.Go(func() { m.shutdown() })
 		wg.Go(func() { m.feed(&protocol.UDPMessage{SessionID: u.ID, FragCount: 1, Addr: "test", Data: []byte{1}}) })
 		wg.Go(func() { _, _ = m.NewUDP() })
 		wg.Go(func() { _ = c.Send([]byte{1}, "example:53") })
@@ -215,12 +214,12 @@ func TestUDPCloseReleasesQueuedPackets(t *testing.T) {
 	require.Nil(t, u.session.Load())
 	_, _, err = c.Receive()
 	require.ErrorIs(t, err, io2.EOF)
-	require.Equal(t, UDPCloseCounts{Session: 1}, m.shutdown(CloseClient))
+	m.shutdown()
 }
 
 func TestUDPSessionIDWrap(t *testing.T) {
 	m := &udpSessionManager{io: &udpIOImpl{}, m: make(map[uint32]*udpConn)}
-	defer m.shutdown(CloseClient)
+	defer m.shutdown()
 	first, err := m.NewUDP()
 	require.NoError(t, err)
 	m.nextID = math.MaxUint32
@@ -235,7 +234,7 @@ func TestUDPSessionIDWrap(t *testing.T) {
 
 func TestUDPInvalidFragmentsDoNotFillQueue(t *testing.T) {
 	m := &udpSessionManager{io: &udpIOImpl{}, m: make(map[uint32]*udpConn)}
-	defer m.shutdown(CloseClient)
+	defer m.shutdown()
 	c, err := m.NewUDP()
 	require.NoError(t, err)
 	u := c.(*udpConn)
@@ -248,4 +247,36 @@ func TestUDPInvalidFragmentsDoNotFillQueue(t *testing.T) {
 	queue := u.session.Load().receiveCh
 	require.Len(t, queue, 1)
 	require.Same(t, valid, <-queue)
+}
+
+func TestUpstreamFragmentIDs(t *testing.T) {
+	seen := make(map[uint16]bool)
+	var first uint16
+	conn := &udpConn{ID: 1}
+	conn.session.Store(&udpSession{
+		lastPacketID: 0xFFFE, // include wraparound
+		sendBuf:      make([]byte, protocol.MaxUDPSize),
+		sendFunc: func(_ []byte, m *protocol.UDPMessage) error {
+			if m.FragCount == 1 {
+				return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 64}
+			}
+			if m.FragID == 0 {
+				first = m.PacketID
+				if first == 0 || seen[first] {
+					t.Fatalf("invalid or reused fragment ID %d after %d packets", first, len(seen))
+				}
+				seen[first] = true
+			} else if m.PacketID != first {
+				t.Fatalf("fragments use IDs %d and %d", first, m.PacketID)
+			}
+			return nil
+		},
+	})
+	payload := make([]byte, 64)
+	for range 2048 {
+		if err := conn.Send(payload, "192.0.2.1:53"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assert.Len(t, seen, 2048)
 }

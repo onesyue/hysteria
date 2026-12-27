@@ -87,7 +87,7 @@ func testPendingOpen(t *testing.T, closeTransport bool) {
 		require.NoError(t, c.Close())
 	} else {
 		// Freeze between logical detach and physical Close, then deliver a late reply.
-		c.stopSessions(CloseClient)
+		c.stopSessions()
 		unblock()
 	}
 	select {
@@ -108,7 +108,7 @@ func testPendingOpen(t *testing.T, closeTransport bool) {
 
 func TestOpenAfterDetach(t *testing.T) {
 	c := streamTestClient(t, true, func() (net.Conn, error) { return nil, errors.New("unexpected dial") })
-	c.stopSessions(CloseClient)
+	c.stopSessions()
 	require.NoError(t, c.conn.Context().Err())
 	conn, err := c.TCP("test:80")
 	if conn != nil {
@@ -224,7 +224,7 @@ func TestStreamCloseInterruptsWrite(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("write remained blocked after stream close")
 	}
-	require.True(t, c.Stats().Connected)
+	require.NoError(t, c.closedError())
 }
 
 type recordingTCPStream struct {

@@ -11,8 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 ERRORS: list[str] = []
-QUIC_GO_VERSION = "v0.65.1-yue.7"
-QUIC_GO_COMMIT = "91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb"
+QUIC_GO_VERSION = "v0.65.1-yue.8"
+QUIC_GO_COMMIT = "740722199693db28d1b34f1d0c6d5858329c5d14"
 QUIC_GO_MODULES = ("app", "core", "extras")
 GO_VERSION = "1.27.5"
 GO_BUILDER_IMAGE = (

@@ -31,14 +31,15 @@ type udpConn struct {
 }
 
 type udpSession struct {
-	manager   *udpSessionManager
-	receiveCh chan *protocol.UDPMessage
-	defragger frag.Defragger
-	sendBuf   []byte
-	sendMsg   protocol.UDPMessage
-	sendFunc  func([]byte, *protocol.UDPMessage) error
+	manager      *udpSessionManager
+	receiveCh    chan *protocol.UDPMessage
+	defragger    frag.Defragger
+	sendBuf      []byte
+	sendMsg      protocol.UDPMessage
+	sendFunc     func([]byte, *protocol.UDPMessage) error
+	lastPacketID uint16 // owned by sendMu
 
-	sendMu sync.Mutex // sendBuf, sendMsg and all fragments of a packet
+	sendMu sync.Mutex // sendBuf, sendMsg, lastPacketID and all fragments of a packet
 	recvMu sync.Mutex // Keep dequeue and reassembly in the same order.
 }
 
@@ -90,8 +91,10 @@ func (u *udpConn) Send(data []byte, addr string) error {
 	err := s.sendFunc(s.sendBuf, msg)
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
-		// Message too large, try fragmentation
-		msg.PacketID = uint16(rand.IntN(0xFFFF)) + 1
+		// The receiver remembers the last fragmented ID even across whole
+		// packets. Cycle through every nonzero ID before reusing one.
+		s.lastPacketID = s.lastPacketID%0xFFFF + 1
+		msg.PacketID = s.lastPacketID
 		fMsgs := frag.FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 		for _, fMsg := range fMsgs {
 			if u.session.Load() == nil {
@@ -112,7 +115,7 @@ func (u *udpConn) Close() error {
 	if s := u.session.Load(); s != nil {
 		m := s.manager
 		m.mutex.Lock()
-		m.close(u, CloseSession)
+		m.close(u)
 		m.mutex.Unlock()
 	}
 	return nil
@@ -126,7 +129,6 @@ type udpSessionManager struct {
 	nextID uint32
 
 	closed bool
-	closes UDPCloseCounts
 }
 
 func newUDPSessionManager(io udpIO) *udpSessionManager {
@@ -140,7 +142,7 @@ func newUDPSessionManager(io udpIO) *udpSessionManager {
 }
 
 func (m *udpSessionManager) run() error {
-	defer m.shutdown(CloseTransport)
+	defer m.shutdown()
 	for {
 		msg, err := m.io.ReceiveMessage()
 		if err != nil {
@@ -150,15 +152,14 @@ func (m *udpSessionManager) run() error {
 	}
 }
 
-func (m *udpSessionManager) shutdown(reason CloseReason) UDPCloseCounts {
+func (m *udpSessionManager) shutdown() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
 	for _, conn := range m.m {
-		m.close(conn, reason)
+		m.close(conn)
 	}
 	m.closed = true
-	return m.closes
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
@@ -200,10 +201,11 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 
 	conn := &udpConn{ID: id}
 	conn.session.Store(&udpSession{
-		manager:   m,
-		receiveCh: make(chan *protocol.UDPMessage, udpMessageChanSize),
-		sendBuf:   make([]byte, protocol.MaxUDPSize),
-		sendFunc:  m.io.SendMessage,
+		manager:      m,
+		receiveCh:    make(chan *protocol.UDPMessage, udpMessageChanSize),
+		sendBuf:      make([]byte, protocol.MaxUDPSize),
+		sendFunc:     m.io.SendMessage,
+		lastPacketID: uint16(rand.IntN(0xFFFF)),
 	})
 	m.m[id] = conn
 
@@ -211,21 +213,13 @@ func (m *udpSessionManager) NewUDP() (HyUDPConn, error) {
 }
 
 // Caller holds mutex exclusively, so feed cannot race the channel close.
-func (m *udpSessionManager) close(conn *udpConn, reason CloseReason) {
+func (m *udpSessionManager) close(conn *udpConn) {
 	s := conn.session.Swap(nil)
 	if s == nil {
 		return
 	}
 	close(s.receiveCh)
 	delete(m.m, conn.ID)
-	switch reason {
-	case CloseSession:
-		m.closes.Session++
-	case CloseClient:
-		m.closes.Client++
-	case CloseTransport:
-		m.closes.Transport++
-	}
 }
 
 func (m *udpSessionManager) Count() int {

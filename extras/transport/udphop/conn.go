@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"os"
 	"reflect"
@@ -112,7 +112,7 @@ func NewUDPHopPacketConn(addr *UDPHopAddr, hopInterval HopIntervalConfig, listen
 		currentConn:   curConn,
 		currentStop:   make(chan struct{}),
 		timeouts:      make(chan readTimeout),
-		addrIndex:     rand.Intn(len(addrs)),
+		addrIndex:     rand.IntN(len(addrs)),
 		recvQueue:     make(chan *udpPacket, packetQueueSize),
 		closeChan:     make(chan struct{}),
 		bufPool: sync.Pool{
@@ -159,7 +159,6 @@ func (u *udpHopPacketConn) recvLoop(conn net.PacketConn, retired <-chan struct{}
 		buf := u.bufPool.Get().([]byte)
 		epoch := u.readEpoch.Load()
 		n, addr, err := conn.ReadFrom(buf)
-		d := diagnostics.Load()
 		if n < 0 || n > len(buf) {
 			if err == nil {
 				err = io.ErrShortBuffer
@@ -168,9 +167,6 @@ func (u *udpHopPacketConn) recvLoop(conn net.PacketConn, retired <-chan struct{}
 		}
 		// The spare byte distinguishes a full packet from a truncated prefix.
 		if n > udpBufferSize {
-			if d != nil {
-				d.oversized.Add(1)
-			}
 			if err == nil {
 				u.bufPool.Put(buf)
 				continue
@@ -187,13 +183,6 @@ func (u *udpHopPacketConn) recvLoop(conn net.PacketConn, retired <-chan struct{}
 			}
 			var netErr net.Error
 			timeout := errors.As(err, &netErr) && netErr.Timeout()
-			if d != nil {
-				if timeout {
-					d.readTimeouts.Add(1)
-				} else {
-					d.readErrors.Add(1)
-				}
-			}
 			if timeout && n == 0 {
 				if epoch != u.readEpoch.Load() {
 					continue
@@ -222,13 +211,7 @@ func (u *udpHopPacketConn) recvLoop(conn net.PacketConn, retired <-chan struct{}
 		}
 		select {
 		case u.recvQueue <- &udpPacket{buf, n, addr, nil}:
-			if d != nil {
-				d.queued.Add(1)
-			}
 		default:
-			if d != nil {
-				d.queueFull.Add(1)
-			}
 			u.bufPool.Put(buf)
 		}
 	}
@@ -255,7 +238,7 @@ func (u *udpHopPacketConn) nextHopInterval() time.Duration {
 	if u.HopInterval.Min == u.HopInterval.Max {
 		return u.HopInterval.Min
 	}
-	return u.HopInterval.Min + time.Duration(rand.Int63n(int64(u.HopInterval.Max-u.HopInterval.Min)+1))
+	return u.HopInterval.Min + time.Duration(rand.Int64N(int64(u.HopInterval.Max-u.HopInterval.Min)+1))
 }
 
 func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
@@ -266,9 +249,6 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	}
 	newConn, err := u.ListenUDPFunc()
 	if err != nil || missingConn(newConn) {
-		if d := diagnostics.Load(); d != nil {
-			d.hopErrors.Add(1)
-		}
 		// Could be temporary, just skip this hop
 		if u.debug {
 			u.debugPrint("Hop skipped: listen failed: %v", err)
@@ -285,9 +265,6 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 	// enforce the caller's deadlines.
 	if err := u.applyDeadlines(newConn); err != nil {
 		_ = newConn.Close()
-		if d := diagnostics.Load(); d != nil {
-			d.hopErrors.Add(1)
-		}
 		return
 	}
 	// We need to keep receiving packets from the previous connection,
@@ -315,12 +292,9 @@ func (u *udpHopPacketConn) hop(hopInterval time.Duration) {
 		_ = trySetWriteBuffer(u.currentConn, u.writeBufferSize)
 	}
 	go u.recvLoop(newConn, u.currentStop)
-	if d := diagnostics.Load(); d != nil {
-		d.hops.Add(1)
-	}
 	// Update addrIndex to a new random value
 	prevRemote := u.Addrs[u.addrIndex]
-	u.addrIndex = rand.Intn(len(u.Addrs))
+	u.addrIndex = rand.IntN(len(u.Addrs))
 	if u.debug {
 		u.debugPrint("Hop after %s: local=%s -> %s remote=%s -> %s",
 			formatHopInterval(hopInterval),
@@ -358,24 +332,27 @@ func (u *udpHopPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	u.connMutex.RLock()
 	if u.closed {
 		u.connMutex.RUnlock()
-		if d := diagnostics.Load(); d != nil {
-			d.writeErrors.Add(1)
-		}
 		return 0, net.ErrClosed
 	}
+	// Snapshot the socket, destination and retirement signal together.
 	// Close and SetWriteDeadline must be able to interrupt a blocked write.
-	conn, target := u.currentConn, u.Addrs[u.addrIndex]
+	conn, target, stop := u.currentConn, u.Addrs[u.addrIndex], u.currentStop
 	u.connMutex.RUnlock()
 	n, err = conn.WriteTo(b, target)
+	if n == 0 && errors.Is(err, net.ErrClosed) {
+		// Two hops can retire this socket while the write is blocked. Retry
+		// once only if that generation was retired and no bytes were sent.
+		u.connMutex.RLock()
+		if u.closed || stop == u.currentStop || stop == u.prevStop {
+			u.connMutex.RUnlock()
+			return n, err
+		}
+		conn, target = u.currentConn, u.Addrs[u.addrIndex]
+		u.connMutex.RUnlock()
+		n, err = conn.WriteTo(b, target)
+	}
 	if err == nil && n != len(b) {
 		err = io.ErrShortWrite
-	}
-	if d := diagnostics.Load(); d != nil {
-		if err != nil {
-			d.writeErrors.Add(1)
-		} else {
-			d.written.Add(1)
-		}
 	}
 	return n, err
 }

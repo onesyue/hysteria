@@ -34,7 +34,6 @@ func TestRedirectPreservesRequestTarget(t *testing.T) {
 }
 
 func TestMasqRejectsMalformedTargets(t *testing.T) {
-	before := Snapshot()
 	check := func(t *testing.T, r *http.Request) {
 		t.Helper()
 		s := MasqTCPServer{Handler: http.NotFoundHandler()}
@@ -77,7 +76,6 @@ func TestMasqRejectsMalformedTargets(t *testing.T) {
 			check(t, r)
 		})
 	}
-	require.Equal(t, before, Snapshot())
 }
 
 func TestAltSvcCaseVariants(t *testing.T) {

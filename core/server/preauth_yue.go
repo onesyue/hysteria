@@ -14,9 +14,8 @@ import (
 // so the process budget keeps its own accounting unchanged; the pre-auth cap
 // is checked first and is purely per connection.
 type preAuthReceive struct {
-	limit       uint64
-	conns       sync.Map // *quic.Conn -> *preAuthConn
-	diagnostics *Diagnostics
+	limit uint64
+	conns sync.Map // *quic.Conn -> *preAuthConn
 }
 
 type preAuthConn struct {
@@ -52,9 +51,6 @@ func (p *preAuthReceive) allow(conn *quic.Conn, delta uint64) bool {
 	for {
 		used := st.unread.Load()
 		if used >= p.limit || delta > p.limit-used {
-			if d := p.diagnostics; d != nil {
-				d.preAuthReceiveRefusals.Add(1)
-			}
 			return false
 		}
 		if st.unread.CompareAndSwap(used, used+delta) {

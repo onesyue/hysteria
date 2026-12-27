@@ -149,15 +149,8 @@ func sendPunchPackets(conn net.PacketConn, addrs []netip.AddrPort, meta PunchMet
 func sendPunchPacket(conn net.PacketConn, addr netip.AddrPort, meta PunchMetadata, packetType PunchPacketType) {
 	packet, err := EncodePunchPacket(packetType, meta)
 	if err == nil {
-		err = writePacket(conn, packet, udpAddrFromAddrPort(addr))
-	}
-	// A single failed candidate must not stop probes to other candidates.
-	if d := diagnostics.Load(); d != nil {
-		if err != nil {
-			d.punchSendErrors.Add(1)
-		} else {
-			d.punchSent.Add(1)
-		}
+		// A single failed candidate must not stop probes to other candidates.
+		_ = writePacket(conn, packet, udpAddrFromAddrPort(addr))
 	}
 }
 

@@ -52,10 +52,6 @@ func TestMuxRouting(t *testing.T) {
 		require.NoError(t, err)
 		defer hl.Close()
 		defer sl.Close()
-		require.Nil(t, mux.diagnostics)
-		require.Equal(t, Snapshot{}, EnableDiagnostics(base).Snapshot())
-		d := EnableDiagnostics(hl)
-		require.Same(t, d, EnableDiagnostics(sl))
 		check := func(target net.Listener, data []byte) {
 			left, right := net.Pipe()
 			defer right.Close()
@@ -63,11 +59,6 @@ func TestMuxRouting(t *testing.T) {
 			go func() { _, _ = right.Write(data) }()
 			conn, err := target.Accept()
 			require.NoError(t, err)
-			if target == hl {
-				require.Equal(t, uint64(1), d.Snapshot().HTTP)
-			} else {
-				require.Equal(t, uint64(1), d.Snapshot().SOCKS)
-			}
 			defer conn.Close()
 			n, err := conn.Read(nil)
 			require.NoError(t, err)
@@ -79,8 +70,6 @@ func TestMuxRouting(t *testing.T) {
 		}
 		check(hl, []byte("CONNECT"))
 		check(sl, []byte{5, 2, 0, 1})
-		first := d.Snapshot()
-		require.Equal(t, Snapshot{HTTP: 1, SOCKS: 1}, first)
 
 		require.NoError(t, sl.Close())
 		_, err = sl.Accept()
@@ -97,8 +86,6 @@ func TestMuxRouting(t *testing.T) {
 			_ = right.Close()
 		}
 		synctest.Wait()
-		require.Equal(t, Snapshot{HTTP: 1, SOCKS: 1, Unavailable: 1, ReadErrors: 1}, d.Snapshot())
-		require.Equal(t, Snapshot{HTTP: 1, SOCKS: 1}, first)
 		require.NoError(t, hl.Close())
 		<-base.stop
 	})
@@ -119,7 +106,6 @@ func TestMuxShutdown(t *testing.T) {
 				synctest.Wait() // no registration when Accept first blocks
 				l, err := mux.ListenHTTP()
 				require.NoError(t, err)
-				d := EnableDiagnostics(l)
 				left, right := net.Pipe()
 				defer right.Close()
 				base.in <- left
@@ -141,7 +127,6 @@ func TestMuxShutdown(t *testing.T) {
 				synctest.Wait()
 				_, err = right.Read(make([]byte, 1))
 				require.ErrorIs(t, err, io.EOF)
-				require.Equal(t, Snapshot{Unavailable: 1}, d.Snapshot())
 				if tc.upstream {
 					_, err = l.Accept()
 					require.ErrorIs(t, err, errStopped)
@@ -184,7 +169,7 @@ func TestMuxDeliveredConnectionSurvivesClose(t *testing.T) {
 	})
 }
 
-func TestMuxListenerSnapshot(t *testing.T) {
+func TestMuxRetiredProtocolPreservesLiveError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		base, mux := testMux()
 		hl, err := mux.ListenHTTP()
@@ -194,25 +179,17 @@ func TestMuxListenerSnapshot(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = sl.Close() }()
 
-		// A connection already waiting for a byte when diagnostics start
-		// must not contribute to any lifecycle or routing counter.
 		for i := range 3 {
 			left, right := net.Pipe()
 			defer func() { _ = right.Close() }()
 			base.in <- left
 			synctest.Wait()
-			if i == 0 {
-				require.Zero(t, SnapshotListener(hl))
-				EnableDiagnostics(sl)
-			}
 			if i == 1 {
 				_, err = right.Write([]byte{5})
 				require.NoError(t, err)
 			}
 		}
 		synctest.Wait()
-		first := SnapshotListener(hl)
-		require.Equal(t, ListenerSnapshot{Accepted: 2, Pending: 2}, first)
 		require.NoError(t, hl.Close())
 		close(base.fail)
 		<-base.stop
@@ -223,11 +200,6 @@ func TestMuxListenerSnapshot(t *testing.T) {
 		}
 		_, err = sl.Accept()
 		require.ErrorIs(t, err, errStopped)
-		require.Equal(t, ListenerSnapshot{
-			Snapshot: Snapshot{Unavailable: 2}, Accepted: 2, AcceptErrors: 1,
-		}, SnapshotListener(sl))
-		require.Equal(t, uint64(2), first.Pending)
-		require.Zero(t, SnapshotListener(base))
 	})
 }
 
@@ -237,8 +209,7 @@ func TestMuxConcurrentAcceptClose(t *testing.T) {
 		sibling, err := mux.ListenSOCKS()
 		require.NoError(t, err)
 		defer func() { _ = sibling.Close() }()
-		d := EnableDiagnostics(sibling)
-		for i := range 32 {
+		for range 32 {
 			l, err := mux.ListenHTTP()
 			require.NoError(t, err)
 			left, right := net.Pipe()
@@ -249,7 +220,6 @@ func TestMuxConcurrentAcceptClose(t *testing.T) {
 
 			var wg sync.WaitGroup
 			wg.Go(func() { _ = l.Close() })
-			wg.Go(func() { _ = SnapshotListener(l) })
 			conn, err := l.Accept()
 			wg.Wait()
 			if err == nil {
@@ -269,9 +239,6 @@ func TestMuxConcurrentAcceptClose(t *testing.T) {
 			_ = right.Close()
 			_, err = l.Accept()
 			require.ErrorIs(t, err, net.ErrClosed)
-			s := d.Snapshot()
-			require.Equal(t, uint64(i+1), s.HTTP+s.Unavailable)
-			require.Zero(t, SnapshotListener(sibling).Pending)
 		}
 	})
 }

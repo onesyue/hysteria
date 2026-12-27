@@ -65,14 +65,11 @@ func (h *Sniffer) TCP(stream server.HyStream, reqAddr *string) ([]byte, error) {
 		timeout = sniffDefaultTimeout
 	}
 	if err := stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		recordReadError(err)
 		return nil, err
 	}
 	// Make sure to reset the deadline after sniffing
 	defer func() {
-		if err := stream.SetReadDeadline(time.Time{}); err != nil {
-			counts.resetErrors.Add(1)
-		}
+		_ = stream.SetReadDeadline(time.Time{})
 	}()
 
 	rec := &recorder{r: io.LimitReader(stream, sniffMaxTCPBytes)}
@@ -80,22 +77,12 @@ func (h *Sniffer) TCP(stream server.HyStream, reqAddr *string) ([]byte, error) {
 	b, err := r.Peek(1)
 	switch {
 	case err != nil:
-		rec.recordMiss(&counts.unknown)
 	case b[0] == 0x16: // TLS handshake record
-		if rewrite(reqAddr, serverName(readClientHello(r))) {
-			counts.tlsHits.Add(1)
-		} else {
-			rec.recordMiss(&counts.tlsMisses)
-		}
+		rewrite(reqAddr, serverName(readClientHello(r)))
 	case isHTTP(r):
-		req, err := http.ReadRequest(r)
-		if err == nil && rewrite(reqAddr, req.Host) {
-			counts.httpHits.Add(1)
-		} else {
-			rec.recordMiss(&counts.httpMisses)
+		if req, err := http.ReadRequest(r); err == nil {
+			rewrite(reqAddr, req.Host)
 		}
-	default:
-		rec.recordMiss(&counts.unknown)
 	}
 	return rec.buf, nil
 }
@@ -107,26 +94,18 @@ func (h *Sniffer) UDP(packets [][]byte, reqAddr *string) (bool, error) {
 	for i, p := range packets {
 		if !c.feed(p) && i == 0 {
 			// Not QUIC
-			counts.unknown.Add(1)
 			return true, nil
 		}
 	}
 	stream, ok := c.stream()
 	if !ok {
-		counts.quicMisses.Add(1)
 		return true, nil
 	}
 	hello, more := clientHello(stream)
 	if more {
-		if len(packets) < sniffMaxUDPPackets {
-			return false, nil
-		}
-		counts.limited.Add(1)
-	} else if rewrite(reqAddr, serverName(hello)) {
-		counts.quicHits.Add(1)
-	} else {
-		counts.quicMisses.Add(1)
+		return len(packets) >= sniffMaxUDPPackets, nil
 	}
+	rewrite(reqAddr, serverName(hello))
 	return true, nil
 }
 

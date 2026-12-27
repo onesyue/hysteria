@@ -207,7 +207,7 @@ func splitIPAddrs(addrs []net.IPAddr) (ipv4, ipv6 net.IP) {
 			break
 		}
 	}
-	return
+	return ipv4, ipv6
 }
 
 // resolve is our built-in DNS resolver for handling the case when

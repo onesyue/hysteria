@@ -132,35 +132,6 @@ func TestSTUNSendFailures(t *testing.T) {
 	}
 }
 
-func TestRealmDiagnostics(t *testing.T) {
-	c := &packetScript{}
-	w, err := NewPunchPacketConn(c, 1)
-	require.NoError(t, err)
-	_, _, err = w.ReadFrom(nil)
-	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, DiagnosticSnapshot{}, Diagnostics())
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
-	meta := testPunchMetadata()
-	require.NoError(t, w.AddPunchAttempt("test", meta))
-	packet, err := EncodePunchPacket(PunchPacketAck, meta)
-	require.NoError(t, err)
-	response := buildSTUNBindingResponse(t, stun.NewTransactionID(), netip.AddrPort{}, fixturePeer)
-	c.packets = [][]byte{packet, packet, response, response, []byte("ok")}
-	_, _, err = w.ReadFrom(make([]byte, 1500))
-	require.NoError(t, err)
-	_, _, err = w.ReadFrom(nil)
-	require.ErrorIs(t, err, io.EOF)
-	c.writes = []error{nil}
-	sendPunchPacket(c, fixturePeer, meta, PunchPacketHello)
-	sendPunchPacket(c, fixturePeer, meta, PunchPacketHello)
-	c.writes = []error{io.ErrClosedPipe}
-	a := udpAddrFromAddrPort(fixturePeer)
-	_, err = sendSTUNRequests(c, []*net.UDPAddr{a, a})
-	require.NoError(t, err)
-	require.Equal(t, DiagnosticSnapshot{PunchQueued: 1, PunchDropped: 1, STUNQueued: 1, STUNDropped: 1, Forwarded: 1, ReadErrors: 1, PunchSent: 1, PunchSendErrors: 1, STUNSent: 1, STUNSendErrors: 1}, Diagnostics())
-}
-
 type testBody struct {
 	io.Reader
 	*packetScript

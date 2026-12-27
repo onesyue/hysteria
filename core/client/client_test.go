@@ -161,66 +161,36 @@ func TestAuthRejectionReleasesRequest(t *testing.T) {
 	require.Nil(t, c)
 }
 
-func TestClientStatsAndClose(t *testing.T) {
-	var callback ClientStats
-	c, err := NewReconnectableClient(loopbackConfig(t), func(c Client, _ *HandshakeInfo, _ int) {
-		callback = c.(StatsProvider).Stats()
+func TestClientConcurrentClose(t *testing.T) {
+	var connected atomic.Bool
+	c, err := NewReconnectableClient(loopbackConfig(t), func(_ Client, info *HandshakeInfo, _ int) {
+		connected.Store(info.UDPEnabled)
 	}, true)
 	require.NoError(t, err)
 	defer c.Close()
-	stats := c.(StatsProvider)
-	require.Zero(t, stats.Stats())
 	u, err := c.UDP()
 	require.NoError(t, err)
-	require.Equal(t, ClientStats{Connected: true, Connections: 1, UDPEnabled: true}, callback)
-	before := stats.Stats()
-	require.Equal(t, 1, before.UDPSessions)
+	require.True(t, connected.Load())
+	raw := c.(*reconnectableClientImpl).client.(*clientImpl)
+	require.Equal(t, 1, raw.udpSM.Count())
 	other, err := c.UDP()
 	require.NoError(t, err)
-	require.Equal(t, 2, stats.Stats().UDPSessions)
-	require.Equal(t, 1, before.UDPSessions)
+	require.Equal(t, 2, raw.udpSM.Count())
 	require.NoError(t, other.Close())
-	require.Equal(t, before, stats.Stats())
+	require.Equal(t, 1, raw.udpSM.Count())
 
 	// A rejected stream must not take the UDP session down with it.
 	_, err = c.TCP("")
 	require.Error(t, err)
-	require.Equal(t, before, stats.Stats())
+	require.Equal(t, 1, raw.udpSM.Count())
 
-	raw := c.(*reconnectableClientImpl).client
-	var opened int
-	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { _ = raw.Close() })
 		wg.Go(func() { _ = c.Close() })
-		wg.Go(func() {
-			d, ok := Snapshot(c)
-			if !ok || d.Closed && (d.Connected || d.UDPEnabled || d.UDPSessions != 0) {
-				t.Errorf("inconsistent snapshot during reconnectable client close: %+v", d)
-			}
-		})
-		wg.Go(func() {
-			d, ok := Snapshot(raw)
-			if !ok || d.LastCloseReason == CloseTransport || (d.UDPClosed.Client > 0 && !d.Closed) {
-				t.Errorf("inconsistent snapshot during client close: %+v", d)
-			}
-		})
-		wg.Go(func() {
-			if _, err := raw.UDP(); err == nil {
-				mu.Lock()
-				opened++
-				mu.Unlock()
-			}
-		})
+		wg.Go(func() { _, _ = raw.UDP() })
 	}
 	wg.Wait()
-	require.Equal(t, ClientStats{Connections: 1, Closed: true}, stats.Stats())
-	require.Equal(t, stats.Stats(), raw.(StatsProvider).Stats())
-	d := c.(DiagnosticsProvider).Diagnostics()
-	require.Equal(t, CloseClient, d.LastCloseReason)
-	require.Equal(t, UDPCloseCounts{Session: 1, Client: uint64(opened + 1)}, d.UDPClosed)
-	require.Equal(t, d, raw.(DiagnosticsProvider).Diagnostics())
 	_, err = raw.UDP()
 	require.ErrorAs(t, err, &coreErrs.ClosedError{})
 	_, _, err = u.Receive()
@@ -245,7 +215,6 @@ func TestCloseCancelsHandshake(t *testing.T) {
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, _, err = peer.ReadFrom(make([]byte, 2048))
 	require.NoError(t, err)
-	require.True(t, c.(StatsProvider).Stats().Connecting)
 	require.NoError(t, c.Close())
 	select {
 	case err := <-done:
@@ -307,8 +276,9 @@ func TestCloseDuringAuthentication(t *testing.T) {
 		}
 	}
 	require.Equal(t, int32(1), p.closes.Load())
-	d := c.(DiagnosticsProvider).Diagnostics()
-	require.True(t, d.Closed)
-	require.Zero(t, d.Connections)
-	require.Equal(t, uint64(1), d.Attempts)
+	rc := c.(*reconnectableClientImpl)
+	rc.m.Lock()
+	defer rc.m.Unlock()
+	require.Error(t, rc.ctx.Err())
+	require.Zero(t, rc.count)
 }

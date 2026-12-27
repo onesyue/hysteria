@@ -69,8 +69,6 @@ func TestCloseDuringReconnect(t *testing.T) {
 		}
 		synctest.Wait()
 		require.Equal(t, 1, attempts)
-		require.Equal(t, ClientStats{Connecting: true}, rc.Stats())
-		require.Equal(t, uint64(1), rc.Diagnostics().Attempts)
 		var wg sync.WaitGroup
 		for range callers {
 			wg.Go(func() { _ = c.Close() })
@@ -85,10 +83,6 @@ func TestCloseDuringReconnect(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 		}
 		require.Equal(t, 1, late.closes)
-		require.Equal(t, ClientStats{Closed: true}, rc.Stats())
-		require.Equal(t, ClientDiagnostics{
-			ClientStats: ClientStats{Closed: true}, Attempts: 1, LastCloseReason: CloseClient,
-		}, rc.Diagnostics())
 		_, err = c.TCP("example:80")
 		require.ErrorAs(t, err, &coreErrs.ClosedError{})
 	})
@@ -174,7 +168,6 @@ func TestReconnectFailureSharedAndRetried(t *testing.T) {
 		}, nil, true)
 		require.NoError(t, err)
 		defer c.Close()
-		require.Zero(t, c.(StatsProvider).Stats())
 		require.Zero(t, attempts)
 		const callers = 12
 		results := make(chan error, callers)
@@ -190,11 +183,9 @@ func TestReconnectFailureSharedAndRetried(t *testing.T) {
 		for range callers {
 			require.ErrorIs(t, <-results, failure)
 		}
-		require.Zero(t, c.(StatsProvider).Stats())
 		_, err = c.UDP()
 		require.ErrorIs(t, err, failure)
 		require.Equal(t, 2, attempts)
-		require.Equal(t, ClientDiagnostics{Attempts: 2, ConsecutiveFailures: 2}, c.(DiagnosticsProvider).Diagnostics())
 	})
 }
 
@@ -202,7 +193,6 @@ func TestCloseInConnectedCallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := NewReconnectableClient(unusedConfig, func(c Client, _ *HandshakeInfo, count int) {
 			require.Equal(t, 1, count)
-			require.Equal(t, 1, c.(StatsProvider).Stats().Connections)
 			require.NoError(t, c.Close())
 		}, true)
 		require.NoError(t, err)
@@ -305,8 +295,7 @@ func TestReconnectBackoffAndReset(t *testing.T) {
 		_, err = rc.clientDo(func(Client) (any, error) { return nil, coreErrs.ClosedError{} })
 		require.ErrorAs(t, err, &coreErrs.ClosedError{})
 		require.Equal(t, 1, first.closes)
-		require.Zero(t, rc.Diagnostics().ConsecutiveFailures)
-		require.Zero(t, rc.Diagnostics().Backoff)
+		require.Zero(t, rc.delay)
 		rc.dial = dial
 		_, err = c.UDP()
 		require.ErrorIs(t, err, failure)
@@ -372,10 +361,8 @@ func TestEagerCallbackPanicClosesClient(t *testing.T) {
 	})
 	require.NotNil(t, retained)
 	defer retained.Close()
-	require.True(t, retained.(StatsProvider).Stats().Closed)
 	_, err := retained.UDP()
 	require.ErrorAs(t, err, &coreErrs.ClosedError{})
-	require.Equal(t, uint64(1), retained.(DiagnosticsProvider).Diagnostics().Attempts)
 }
 
 func TestReconnectPanicReleasesWaiters(t *testing.T) {

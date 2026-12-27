@@ -5,7 +5,6 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/apernet/hysteria/core/v2/internal/protocol"
 )
@@ -64,12 +63,10 @@ func validHeader(m *protocol.UDPMessage) bool {
 		len(m.Addr) > 0 && len(m.Addr) <= protocol.MaxMessageLength && len(m.Data) > 0
 }
 
-// Defragger tracks one fragmented packet at a time. The zero value is ready
-// to use and has neither diagnostics nor an expiration policy.
+// Defragger tracks one fragmented packet at a time. The zero value is ready to use.
 type Defragger struct {
-	mu          sync.Mutex
-	packet      assembly
-	diagnostics *diagnostics
+	mu     sync.Mutex
+	packet assembly
 }
 
 type assembly struct {
@@ -82,48 +79,11 @@ type assembly struct {
 	size      int
 }
 
-// Snapshot contains cumulative counts only. Invalid, Duplicate and Oversize
-// count rejected fragments. Replaced and Timeouts count unfinished packets.
-type Snapshot struct {
-	Invalid, Duplicate, Oversize  uint64
-	Replaced, Timeouts, Completed uint64
-}
-
-type diagnostics struct {
-	stats    Snapshot
-	timeout  time.Duration
-	now      func() time.Time
-	deadline time.Time
-}
-
-// NewDefraggerWithDiagnostics enables counters. A positive timeout expires
-// incomplete packets on the first Feed at or after the deadline, measured
-// from the first fragment. A nil clock selects time.Now. If Feed is called
-// concurrently, the supplied clock must also support concurrent calls.
-func NewDefraggerWithDiagnostics(timeout time.Duration, now func() time.Time) *Defragger {
-	if now == nil {
-		now = time.Now
-	}
-	return &Defragger{diagnostics: &diagnostics{timeout: timeout, now: now}}
-}
-
-// Snapshot returns a copy, or zero counts when disabled. It never expires packets.
-func (d *Defragger) Snapshot() Snapshot {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.diagnostics == nil {
-		return Snapshot{}
-	}
-	return d.diagnostics.stats
-}
-
 func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
-	diag := d.diagnostics
-	valid := ValidMessage(m)
-	var now time.Time
-	if diag != nil && diag.timeout > 0 {
-		now = diag.now()
-	} else if valid && m.FragCount == 1 {
+	if !ValidMessage(m) {
+		return nil
+	}
+	if m.FragCount == 1 {
 		return m
 	}
 
@@ -131,60 +91,23 @@ func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
 	defer d.mu.Unlock()
 
 	p := &d.packet
-	if diag != nil && diag.timeout > 0 && p.parts != nil && !now.Before(diag.deadline) {
-		diag.stats.Timeouts++
-		*p = assembly{}
-	}
-	if !valid {
-		if diag != nil {
-			if validHeader(m) {
-				diag.stats.Oversize++
-			} else {
-				diag.stats.Invalid++
-			}
-		}
-		return nil
-	}
-	if m.FragCount == 1 {
-		return m
-	}
 	if p.parts != nil && m.PacketID == p.packetID && m.FragCount != p.fragCount {
 		// A conflicting count must not replace an in-flight packet.
-		if diag != nil {
-			diag.stats.Invalid++
-		}
 		return nil
 	}
 
 	if m.PacketID != p.packetID || m.FragCount != p.fragCount {
-		if diag != nil {
-			if p.parts != nil {
-				diag.stats.Replaced++
-			}
-			if diag.timeout > 0 {
-				diag.deadline = now.Add(diag.timeout)
-			}
-		}
 		*p = assembly{
 			packetID: m.PacketID, fragCount: m.FragCount, sessionID: m.SessionID,
 			addr: strings.Clone(m.Addr), parts: make([][]byte, m.FragCount),
 		}
 	} else if p.parts == nil || p.parts[m.FragID] != nil {
-		if diag != nil {
-			diag.stats.Duplicate++
-		}
 		return nil
 	} else if p.sessionID != m.SessionID || p.addr != m.Addr {
-		if diag != nil {
-			diag.stats.Invalid++
-		}
 		return nil
 	}
 	missing := len(p.parts) - p.count - 1
 	if len(m.Data) > maxReassembledSize-p.size-missing {
-		if diag != nil {
-			diag.stats.Oversize++
-		}
 		*p = assembly{}
 		return nil
 	}
@@ -205,8 +128,5 @@ func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
 	result.FragID, result.FragCount = 0, 1
 	// Preserve duplicate suppression without retaining the completed payload.
 	*p = assembly{packetID: m.PacketID, fragCount: m.FragCount}
-	if diag != nil {
-		diag.stats.Completed++
-	}
 	return &result
 }

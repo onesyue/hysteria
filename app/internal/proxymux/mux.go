@@ -32,37 +32,8 @@ type muxListener struct {
 
 	socksListener *subListener
 	httpListener  *subListener
-	diagnostics   *Diagnostics
-	accepted      uint64
-	acceptErrors  uint64
 
 	deleteFunc func()
-}
-
-// ListenerSnapshot extends the routing counters with base listener activity.
-// Pending includes both first-byte reads and deliveries waiting for Accept.
-type ListenerSnapshot struct {
-	Snapshot
-	Accepted, Pending, AcceptErrors uint64
-}
-
-// SnapshotListener reports connections accepted since EnableDiagnostics on
-// either protocol. Disabled and unrelated listeners return zeroes.
-func SnapshotListener(listener net.Listener) ListenerSnapshot {
-	sl, ok := listener.(*subListener)
-	if !ok || sl == nil {
-		return ListenerSnapshot{}
-	}
-	m := sl.mux
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	s := m.diagnostics.Snapshot()
-	return ListenerSnapshot{
-		Snapshot:     s,
-		Accepted:     m.accepted,
-		Pending:      m.accepted - s.HTTP - s.SOCKS - s.ReadErrors - s.Unavailable,
-		AcceptErrors: m.acceptErrors,
-	}
 }
 
 func (l *muxListener) acceptLoop() {
@@ -80,9 +51,6 @@ func (l *muxListener) acceptLoop() {
 			if err == nil {
 				err = net.ErrClosed
 			}
-			if l.diagnostics != nil {
-				l.acceptErrors++
-			}
 			l.failed = true
 			l.acceptErr = err
 			l.shutdownLocked()
@@ -91,10 +59,7 @@ func (l *muxListener) acceptLoop() {
 			}
 			return
 		}
-		if l.diagnostics != nil {
-			l.accepted++
-		}
-		c := &connWithOneByte{Conn: conn, diag: l.diagnostics}
+		c := &connWithOneByte{Conn: conn}
 		l.pending[c] = struct{}{}
 		l.lock.Unlock()
 		go l.dispatch(c)
@@ -106,11 +71,6 @@ func (l *muxListener) acceptLoop() {
 func (l *muxListener) shutdownLocked() {
 	pending := l.pending
 	l.pending = nil
-	if l.diagnostics != nil {
-		for c := range pending {
-			c.diag.routeUnavailable()
-		}
-	}
 	close(l.done)
 	l.lock.Unlock()
 
@@ -133,7 +93,6 @@ func (l *muxListener) dispatch(c *connWithOneByte) {
 	}
 	if err != nil {
 		delete(l.pending, c)
-		c.diag.readError()
 		l.lock.Unlock()
 		_ = c.Close()
 		return
@@ -160,7 +119,6 @@ func (l *muxListener) dispatch(c *connWithOneByte) {
 		return
 	}
 	delete(l.pending, c)
-	c.diag.routeUnavailable()
 	l.lock.Unlock()
 	_ = c.Close()
 }
@@ -230,13 +188,10 @@ func (l *subListener) Accept() (net.Conn, error) {
 	}
 	delete(m.pending, conn)
 	if !registered {
-		conn.diag.routeUnavailable()
 		m.lock.Unlock()
 		_ = conn.Close()
 		return nil, net.ErrClosed
 	}
-	conn.diag.routed(conn.b)
-	conn.diag = nil
 	m.lock.Unlock()
 	return conn, nil
 }
@@ -271,7 +226,6 @@ type connWithOneByte struct {
 	net.Conn
 	b     byte
 	bRead atomic.Bool
-	diag  *Diagnostics
 }
 
 func (c *connWithOneByte) Read(bs []byte) (int, error) {

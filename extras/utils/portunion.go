@@ -20,20 +20,7 @@ type PortRange struct {
 // Returns nil if the input is invalid.
 // The returned PortUnion is guaranteed to be normalized.
 func ParsePortUnion(s string) PortUnion {
-	u := parsePortUnion(s)
-	if d := diagnostics.Load(); d != nil {
-		switch {
-		case u == nil:
-			d.invalid.Add(1)
-		case s == "all" || s == "*":
-			d.wildcard.Add(1)
-		case len(u) == 1:
-			d.single.Add(1)
-		default:
-			d.multiple.Add(1)
-		}
-	}
-	return u
+	return parsePortUnion(s)
 }
 
 func parsePortUnion(s string) PortUnion {

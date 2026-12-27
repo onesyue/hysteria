@@ -18,24 +18,16 @@ func TestListenIPRejectsInvalidProtocol(t *testing.T) {
 	}
 }
 
-func TestFamilyDiagnostics(t *testing.T) {
-	if tcpAddrNetwork(nil) != "tcp" || Diagnostics() != (DiagnosticSnapshot{}) {
-		t.Fatal("默认应关闭计数")
-	}
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
-	if udpAddrNetwork(nil) != "udp" || tcpAddrNetwork(&net.TCPAddr{IP: net.IPv4zero}) != "tcp4" ||
-		ipAddrNetwork(&net.IPAddr{IP: net.IPv6loopback}) != "ip6" || udpAddrNetwork(&net.UDPAddr{IP: net.IPv4zero.To16()}) != "udp4" {
+func TestAddressFamilies(t *testing.T) {
+	if tcpAddrNetwork(nil) != "tcp" || udpAddrNetwork(nil) != "udp" ||
+		tcpAddrNetwork(&net.TCPAddr{IP: net.IPv4zero}) != "tcp4" ||
+		ipAddrNetwork(&net.IPAddr{IP: net.IPv6loopback}) != "ip6" ||
+		udpAddrNetwork(&net.UDPAddr{IP: net.IPv4zero.To16()}) != "udp4" {
 		t.Fatal("地址族不匹配")
-	}
-	if Diagnostics() != (DiagnosticSnapshot{Wildcard: 1, IPv4: 2, IPv6: 1}) {
-		t.Fatal("地址族计数不匹配")
 	}
 }
 
 func TestListenResolutionErrors(t *testing.T) {
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
 	for _, network := range []string{"tcp", "udp", "ip:icmp"} {
 		t.Run(network, func(t *testing.T) {
 			var err error
@@ -72,14 +64,9 @@ func TestListenResolutionErrors(t *testing.T) {
 	if err := HTTPListenAndServe("127.0.0.1", nil); !errors.As(err, &op) || op.Net != "tcp" {
 		t.Fatalf("HTTP listener did not propagate the listen error: %v", err)
 	}
-	if got := Diagnostics(); got != (DiagnosticSnapshot{}) {
-		t.Fatalf("resolution errors selected an address family: %+v", got)
-	}
 }
 
 func TestMalformedListenAddresses(t *testing.T) {
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
 	for _, tc := range []struct {
 		name string
 		ip   net.IP
@@ -109,9 +96,6 @@ func TestMalformedListenAddresses(t *testing.T) {
 				checkListenAddrError(t, "udp"+suffix, udp, err)
 			}
 		})
-	}
-	if got := Diagnostics(); got != (DiagnosticSnapshot{}) {
-		t.Fatalf("invalid addresses counted as usable families: %+v", got)
 	}
 }
 
@@ -167,9 +151,7 @@ func TestListenBindFailureReturnsNil(t *testing.T) {
 	}
 }
 
-func TestConcurrentListenDiagnostics(t *testing.T) {
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
+func TestConcurrentListen(t *testing.T) {
 	const workers = 16
 	var wg sync.WaitGroup
 	for range workers {
@@ -180,7 +162,6 @@ func TestConcurrentListenDiagnostics(t *testing.T) {
 				return
 			}
 			defer closeListener(t, l)
-			_ = Diagnostics()
 			c, err := ListenPacket("udp", "127.0.0.1:0")
 			if err != nil {
 				t.Error(err)
@@ -193,14 +174,9 @@ func TestConcurrentListenDiagnostics(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := Diagnostics(); got != (DiagnosticSnapshot{IPv4: 2 * workers}) {
-		t.Fatalf("unexpected family counts: %+v", got)
-	}
 }
 
 func TestUDPDatagramBoundaries(t *testing.T) {
-	SetDiagnosticsEnabled(true)
-	defer SetDiagnosticsEnabled(false)
 	receiver, err := ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -211,9 +187,6 @@ func TestUDPDatagramBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeListener(t, sender)
-	if got := Diagnostics(); got != (DiagnosticSnapshot{IPv4: 1}) {
-		t.Fatalf("only automatic family selection should count: %+v", got)
-	}
 	deadline := time.Now().Add(5 * time.Second)
 	if err := receiver.SetReadDeadline(deadline); err != nil {
 		t.Fatal(err)

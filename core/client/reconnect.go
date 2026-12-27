@@ -37,12 +37,6 @@ type reconnectableClientImpl struct {
 	delay   time.Duration
 	retryAt time.Time
 	lastErr error
-
-	attempts     uint64
-	failures     uint64
-	backoffSkips uint64
-	lastClose    CloseReason
-	udpClosed    UDPCloseCounts // Final totals from detached connections.
 }
 
 // NewReconnectableClient creates a reconnectable client.
@@ -140,14 +134,12 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		}
 	}
 	if rc.lastErr != nil && time.Now().Before(rc.retryAt) {
-		rc.backoffSkips++
 		err := rc.lastErr
 		rc.m.Unlock()
 		return nil, err
 	}
 	a := &connectAttempt{done: make(chan struct{})}
 	rc.pending = a
-	rc.attempts++
 	rc.m.Unlock()
 
 	// A caller may recover a panic from the config or connected callback.
@@ -161,7 +153,7 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		rc.m.Lock()
 		var abandoned Client
 		if a.client != nil && rc.client == a.client {
-			abandoned = rc.detachLocked(CloseClient)
+			abandoned = rc.detachLocked()
 		}
 		rc.finishAttemptLocked(a, coreErrs.ClosedError{})
 		rc.m.Unlock()
@@ -183,7 +175,6 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 		rc.client = c
 		a.client = c
 		rc.count++
-		rc.failures = 0
 		rc.resetBackoff()
 		if rc.connectedFunc != nil {
 			// Keep this generation pending until its callback returns, but
@@ -197,7 +188,6 @@ func (rc *reconnectableClientImpl) acquire() (Client, error) {
 			}
 		}
 	} else {
-		rc.failures++
 		if rc.backoff.Initial > 0 {
 			if rc.delay == 0 {
 				rc.delay = rc.backoff.Initial
@@ -232,14 +222,13 @@ func (rc *reconnectableClientImpl) resetBackoff() {
 	rc.delay, rc.retryAt, rc.lastErr = 0, time.Time{}, nil
 }
 
-// detachLocked freezes UDP counts before another dial can publish its sessions.
+// detachLocked stops active UDP sessions before another dial can publish its own.
 // Lock order is rc.m, client state, session manager. Transport I/O stays outside.
-func (rc *reconnectableClientImpl) detachLocked(reason CloseReason) Client {
+func (rc *reconnectableClientImpl) detachLocked() Client {
 	c := rc.client
 	rc.client = nil
-	rc.lastClose = reason
 	if raw, ok := c.(*clientImpl); ok {
-		rc.udpClosed.add(raw.stopSessions(reason))
+		raw.stopSessions()
 	}
 	return c
 }
@@ -255,7 +244,7 @@ func (rc *reconnectableClientImpl) clientDo(f func(Client) (interface{}, error))
 	// A delayed failure from an old connection must not evict its successor.
 	current := rc.client == client
 	if current && closed {
-		rc.detachLocked(CloseTransport)
+		rc.detachLocked()
 	}
 	rc.m.Unlock()
 	if current && closed {
@@ -293,7 +282,7 @@ func (rc *reconnectableClientImpl) UDP() (HyUDPConn, error) {
 func (rc *reconnectableClientImpl) Close() error {
 	rc.m.Lock()
 	rc.cancel()
-	c := rc.detachLocked(CloseClient)
+	c := rc.detachLocked()
 	rc.resetBackoff()
 	rc.m.Unlock()
 	if c != nil {

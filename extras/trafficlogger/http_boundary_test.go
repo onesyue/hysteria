@@ -38,15 +38,6 @@ func TestRejectedRequestsPreserveStats(t *testing.T) {
 		{"GET", "/online?bad=%zz", 400, ""},
 	} {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
-			want := Snapshot()
-			switch tc.status {
-			case 405:
-				want.MethodNotAllowed++
-			case 400:
-				want.InvalidQueries++
-			case 404:
-				want.NotFound++
-			}
 			r := httptest.NewRequest(tc.method, tc.target, strings.NewReader(`["sample"]`))
 			r.Header.Set("Authorization", secret)
 			w := httptest.NewRecorder()
@@ -54,7 +45,6 @@ func TestRejectedRequestsPreserveStats(t *testing.T) {
 			require.Equal(t, tc.status, w.Code)
 			require.Equal(t, tc.allow, w.Header().Get("Allow"))
 			require.NotContains(t, w.Body.String(), secret)
-			require.Equal(t, want, Snapshot())
 		})
 	}
 	require.True(t, s.LogTraffic("sample", 0, 0))
@@ -94,7 +84,7 @@ func TestTrafficSecrets(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.True(t, s.LogTraffic("sample", 0, 0))
 	require.NotContains(t, w.Body.String(), secret)
-	require.NotContains(t, fmt.Sprintf("%v %+v %#v %+v", s, s, s, Snapshot()), secret)
+	require.NotContains(t, fmt.Sprintf("%v %+v %#v", s, s, s), secret)
 }
 
 func TestConcurrentKickAndClear(t *testing.T) {
@@ -102,7 +92,6 @@ func TestConcurrentKickAndClear(t *testing.T) {
 	s := NewTrafficStatsServer("")
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	before := Snapshot()
 	for i := range users {
 		id := fmt.Sprintf("user-%d", i)
 		wg.Go(func() {
@@ -134,5 +123,4 @@ func TestConcurrentKickAndClear(t *testing.T) {
 		require.Equal(t, uint64(2), first[id].Tx+last[id].Tx, id)
 		require.Equal(t, uint64(4), first[id].Rx+last[id].Rx, id)
 	}
-	require.Equal(t, before.Kicks+users, Snapshot().Kicks)
 }

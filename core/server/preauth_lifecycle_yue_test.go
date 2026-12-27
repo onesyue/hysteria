@@ -100,10 +100,8 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 			require.NoError(t, err)
 			udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
 			require.NoError(t, err)
-			var diagnostics Diagnostics
 			srv, err := NewServer(&Config{
 				Conn:          udp,
-				Diagnostics:   &diagnostics,
 				TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
 				Authenticator: auth,
 				TrafficLogger: traffic,
@@ -144,7 +142,6 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 				require.NoError(t, err)
 				_ = resp.Body.Close()
 				require.Equal(t, http.StatusNotFound, resp.StatusCode)
-				require.Equal(t, DiagnosticsSnapshot{AuthRejections: 1}, diagnostics.Snapshot())
 			}
 			protocol.AuthRequestToHeader(request.Header, protocol.AuthRequest{Auth: "test"})
 			response := make(chan int, 1)
@@ -203,9 +200,6 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 					expectTrafficSignal(t, tracker.untracked, "late registration rollback")
 				}
 				require.False(t, s.preAuth.tracked(serverConn))
-				require.Equal(t, DiagnosticsSnapshotWithReasons{
-					DiagnosticsSnapshot: DiagnosticsSnapshot{AuthTimeouts: 1},
-				}, diagnostics.SnapshotWithReasons())
 				return
 			}
 			switch order {
@@ -235,24 +229,65 @@ func TestPreAuthStateReleasedAfterDelayedAuthentication(t *testing.T) {
 			require.False(t, s.preAuth.tracked(serverConn), "late authentication recreated closed receive state")
 			finishClosed()
 			require.NoError(t, s.Close())
-			var want DiagnosticsSnapshotWithReasons
-			if order == "authenticated_before_close" {
-				want.AuthSuccesses = 1
-				want.AuthRejections = 1
-				want.AuthenticatorRejections = 1
-			} else {
+			if order != "authenticated_before_close" {
 				select {
 				case <-logger.online:
 					t.Fatal("published authentication after teardown or rejection")
 				default:
 				}
 			}
-			if order == "tracker_rejected" {
-				want.AuthRejections = 1
-				want.ConnectionTrackerRejections = 1
-			}
-			require.Equal(t, want, diagnostics.SnapshotWithReasons())
 			require.False(t, s.preAuth.tracked(serverConn), "completed HTTP/3 handlers must not retain a closed QUIC connection")
 		})
+	}
+}
+
+// A rejected login may reach a slow HTTP backend. It must not keep the
+// connection alive by blocking the authentication timeout decision.
+func TestAuthTimeoutDuringRejectedRequest(t *testing.T) {
+	cert, err := tls.LoadX509KeyPair("../internal/integration_tests/test.crt", "../internal/integration_tests/test.key")
+	require.NoError(t, err)
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv, err := NewServer(&Config{
+		Conn:          udp,
+		TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
+		Authenticator: noopAuthenticator{},
+		AuthTimeout:   time.Second,
+		MasqHandler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(entered)
+			<-release
+		}),
+	})
+	require.NoError(t, err)
+	defer srv.Close()
+	defer close(release)
+	go srv.Serve()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, udp.LocalAddr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	defer conn.CloseWithError(0, "")
+	tr := &http3.Transport{EnableDatagrams: true}
+	httpClient := tr.NewClientConn(conn)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := httpClient.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	expectTrafficSignal(t, entered, "rejected request in masquerade handler")
+	select {
+	case <-conn.Context().Done():
+		expectTrafficSignal(t, done, "rejected request shutdown")
+	case <-ctx.Done():
+		t.Fatal("masquerade handler blocked the authentication timeout")
 	}
 }

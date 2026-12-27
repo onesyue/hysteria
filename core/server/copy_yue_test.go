@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -98,6 +99,18 @@ type copyEndpoint struct {
 	io.Writer
 }
 
+type deadlineCopyEndpoint struct {
+	copyEndpoint
+	onReadDeadline func(time.Time) error
+}
+
+func (e deadlineCopyEndpoint) SetReadDeadline(t time.Time) error {
+	if e.onReadDeadline != nil {
+		return e.onReadDeadline(t)
+	}
+	return nil
+}
+
 func TestCopyStatsFreezeAtReturn(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -111,18 +124,29 @@ func TestCopyStatsFreezeAtReturn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				// Hold the last upstream read until downstream EOF has
-				// already released the handler to untrace the stream.
+				// Hold the last upstream read until downstream EOF triggers
+				// freeze() and interruptUpstream wakes serverRw via SetReadDeadline,
+				// delivering a late buffered chunk before upDone joins.
 				release := make(chan struct{})
+				unblock := func(time.Time) error {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+					return nil
+				}
 				up := readFunc(func(p []byte) (int, error) {
 					<-release
 					return copy(p, "late"), io.EOF
 				})
 				var forwarded bytes.Buffer
-				server := copyEndpoint{up, io.Discard}
+				server := deadlineCopyEndpoint{
+					copyEndpoint:   copyEndpoint{up, io.Discard},
+					onReadDeadline: unblock,
+				}
 				remote := copyEndpoint{bytes.NewReader(nil), &forwarded}
 				err := copyTwoWayEx(context.Background(), "u", server, remote, tc.logger, tc.stats)
-				close(release)
 				synctest.Wait()
 				require.NoError(t, err)
 				if tc.stats != nil {

@@ -8,7 +8,6 @@ import (
 	"github.com/txthinking/socks5"
 
 	"github.com/apernet/hysteria/app/v2/internal/proxymux"
-	"github.com/apernet/hysteria/app/v2/internal/proxymux/diagnostics"
 	"github.com/apernet/hysteria/core/v2/client"
 )
 
@@ -20,14 +19,7 @@ type Server struct {
 	AuthFunc    func(username, password string) bool // nil = no authentication
 	DisableUDP  bool
 	EventLogger EventLogger
-	diag        diagnostics.Recorder
 }
-
-// EnableDiagnostics starts anonymous request counters for this server.
-func (s *Server) EnableDiagnostics() { s.diag.Enable() }
-
-// Snapshot returns a detached copy of the counters, or zeroes if disabled.
-func (s *Server) Snapshot() diagnostics.Snapshot { return s.diag.Snapshot() }
 
 type EventLogger interface {
 	TCPRequest(addr net.Addr, reqAddr string)
@@ -55,25 +47,20 @@ func (s *Server) dispatch(conn net.Conn) {
 	// Negotiation ok, get and handle the request
 	req, err := socks5.NewRequestFrom(conn)
 	if err != nil {
-		s.diag.Malformed()
 		_ = conn.Close()
 		return
 	}
 	switch req.Cmd {
 	case socks5.CmdConnect: // TCP
-		s.diag.Accepted()
 		s.handleTCP(conn, req)
 	case socks5.CmdUDP: // UDP
 		if s.DisableUDP {
-			s.diag.UnsupportedCommand()
 			_ = sendSimpleReply(conn, socks5.RepCommandNotSupported)
 			_ = conn.Close()
 			return
 		}
-		s.diag.Accepted()
 		s.handleUDP(conn, req)
 	default:
-		s.diag.UnsupportedCommand()
 		_ = sendSimpleReply(conn, socks5.RepCommandNotSupported)
 		_ = conn.Close()
 	}
@@ -82,7 +69,6 @@ func (s *Server) dispatch(conn net.Conn) {
 func (s *Server) negotiate(conn net.Conn) (bool, error) {
 	req, err := socks5.NewNegotiationRequestFrom(conn)
 	if err != nil {
-		s.diag.Malformed()
 		return false, err
 	}
 	var serverMethod byte
@@ -100,7 +86,6 @@ func (s *Server) negotiate(conn net.Conn) (bool, error) {
 		}
 	}
 	if !supported {
-		s.diag.UnsupportedMethod()
 		// No supported method found, reject the client
 		rep := socks5.NewNegotiationReply(socks5.MethodUnsupportAll)
 		_, err := rep.WriteTo(conn)
@@ -110,14 +95,12 @@ func (s *Server) negotiate(conn net.Conn) (bool, error) {
 	rep := socks5.NewNegotiationReply(serverMethod)
 	_, err = rep.WriteTo(conn)
 	if err != nil {
-		s.diag.ReplyError()
 		return false, err
 	}
 	// If we chose the username/password method, authenticate the client
 	if serverMethod == socks5.MethodUsernamePassword {
 		req, err := socks5.NewUserPassNegotiationRequestFrom(conn)
 		if err != nil {
-			s.diag.Malformed()
 			return false, err
 		}
 		ok := s.AuthFunc(string(req.Uname), string(req.Passwd))
@@ -125,11 +108,9 @@ func (s *Server) negotiate(conn net.Conn) (bool, error) {
 			rep := socks5.NewUserPassNegotiationReply(socks5.UserPassStatusSuccess)
 			_, err := rep.WriteTo(conn)
 			if err != nil {
-				s.diag.ReplyError()
 				return false, err
 			}
 		} else {
-			s.diag.AuthRejected()
 			rep := socks5.NewUserPassNegotiationReply(socks5.UserPassStatusFailure)
 			_, err := rep.WriteTo(conn)
 			return false, err
@@ -157,7 +138,6 @@ func (s *Server) handleTCP(conn net.Conn, req *socks5.Request) {
 	// Dial
 	rConn, err := s.HyClient.TCP(addr)
 	if err != nil {
-		s.diag.DialError(err)
 		_ = sendSimpleReply(conn, socks5.RepHostUnreachable)
 		closeErr = err
 		return
@@ -166,7 +146,6 @@ func (s *Server) handleTCP(conn net.Conn, req *socks5.Request) {
 
 	// Send reply and start relaying
 	if err := sendSimpleReply(conn, socks5.RepSuccess); err != nil {
-		s.diag.ReplyError()
 		closeErr = err
 		return
 	}
@@ -214,7 +193,6 @@ func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
 	// HyClient UDP session
 	hyUDP, err := s.HyClient.UDP()
 	if err != nil {
-		s.diag.DialError(err)
 		_ = sendSimpleReply(conn, socks5.RepServerFailure)
 		closeErr = err
 		return
@@ -223,7 +201,6 @@ func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
 
 	// Send reply
 	if err := sendUDPReply(conn, udpConn.LocalAddr().(*net.UDPAddr)); err != nil {
-		s.diag.ReplyError()
 		closeErr = err
 		return
 	}

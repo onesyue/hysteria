@@ -75,23 +75,24 @@ func TestIdleTimeoutReleasesClientSocket(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, int32(1), p.closes.Load())
-	require.Equal(t, CloseTransport, raw.Diagnostics().LastCloseReason)
-	require.Equal(t, UDPCloseCounts{Transport: 1}, raw.Diagnostics().UDPClosed)
 }
 
-func TestIdleSnapshotMatchesTransport(t *testing.T) {
+func TestIdleTransportConfig(t *testing.T) {
 	newConfig := loopbackConfig(t)
 	for _, disable := range []bool{false, true} {
 		cfg, err := newConfig()
 		require.NoError(t, err)
 		cfg.QUICConfig = QUICConfig{MaxIdleTimeout: 4 * time.Second, KeepAlivePeriod: 60 * time.Second, DisableChromeParrot: disable}
-		snapshot := cfg.Snapshot()
 		c, _, err := NewClient(cfg)
 		require.NoError(t, err)
 		transport := c.(*clientImpl).conn.Config()
 		require.NoError(t, c.Close())
-		require.Equal(t, transport.MaxIdleTimeout, snapshot.MaxIdleTimeout)
-		require.Equal(t, transport.KeepAlivePeriod, snapshot.KeepAlivePeriod)
+		wantIdle := 30 * time.Second
+		if disable {
+			wantIdle = 4 * time.Second
+		}
+		require.Equal(t, wantIdle, transport.MaxIdleTimeout)
+		require.Equal(t, 60*time.Second, transport.KeepAlivePeriod)
 		require.Equal(t, 4*time.Second, cfg.QUICConfig.MaxIdleTimeout)
 	}
 }

@@ -29,7 +29,6 @@ type MasqTCPServer struct {
 func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
-			counts.connectRejected.Add(1)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
@@ -44,7 +43,6 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			counts.redirected.Add(1)
 			http.Redirect(w, r, location, http.StatusMovedPermanently)
 			return
 		}
@@ -57,7 +55,6 @@ func (s *MasqTCPServer) handler(redirect bool) http.HandlerFunc {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		counts.handled.Add(1)
 		rw := newAltSvcHijackResponseWriter(w, s.QUICPort)
 		s.Handler.ServeHTTP(rw, r)
 		rw.finish()
@@ -121,9 +118,7 @@ func (s *MasqTCPServer) redirectURL(host string, u *url.URL) (string, bool) {
 }
 
 func (s *MasqTCPServer) ListenAndServeHTTP(addr string) error {
-	err := correctnet.HTTPListenAndServe(addr, s.handler(s.ForceHTTPS))
-	recordError(err)
-	return err
+	return correctnet.HTTPListenAndServe(addr, s.handler(s.ForceHTTPS))
 }
 
 func (s *MasqTCPServer) ListenAndServeHTTPS(addr string) error {
@@ -134,13 +129,10 @@ func (s *MasqTCPServer) ListenAndServeHTTPS(addr string) error {
 	}
 	listener, err := correctnet.Listen("tcp", addr)
 	if err != nil {
-		recordError(err)
 		return err
 	}
 	defer listener.Close()
-	err = server.ServeTLS(listener, "", "")
-	recordError(err)
-	return err
+	return server.ServeTLS(listener, "", "")
 }
 
 type altSvcWriter interface {
@@ -223,9 +215,7 @@ func (w *altSvcHijackResponseWriter) WriteHeader(statusCode int) {
 
 func (w *altSvcHijackResponseWriter) Write(p []byte) (int, error) {
 	w.prepareImplicitHeader()
-	n, err := w.ResponseWriter.Write(p)
-	recordError(err)
-	return n, err
+	return w.ResponseWriter.Write(p)
 }
 
 var _ http.Hijacker = (*altSvcHijackResponseWriterHijacker)(nil)
@@ -242,7 +232,6 @@ func (w *altSvcHijackResponseWriterHijacker) Hijack() (net.Conn, *bufio.ReadWrit
 		w.committed = true
 		w.hijacked = true
 	}
-	recordError(err)
 	return conn, rw, err
 }
 
