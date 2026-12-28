@@ -408,6 +408,16 @@ type EventLogger interface {
 	UDPError(addr net.Addr, id string, sessionID uint32, err error)
 }
 
+// QUICConnLogger is an optional extension of EventLogger (yue fork).
+// When the configured EventLogger implements it, the server calls
+// AuthenticatedQUICConn instead of Connect upon successful authentication,
+// passing the authenticated *quic.Conn directly in O(1) so the embedder need
+// not scan an external connection table by remote address.
+type QUICConnLogger interface {
+	EventLogger
+	AuthenticatedQUICConn(addr net.Addr, id string, tx uint64, conn *quic.Conn)
+}
+
 type HyStream interface {
 	StreamID() quic.StreamID
 	Read(p []byte) (n int, err error)

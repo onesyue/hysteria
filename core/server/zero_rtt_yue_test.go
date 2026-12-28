@@ -575,4 +575,215 @@ func TestServer0RTTListenEarly(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, wantReply, string(reply))
 	})
+
+	t.Run("masq_0rtt_rfc8470_safe_methods_immediate_while_unsafe_waits_or_rejects_replay", func(t *testing.T) {
+		rawUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		tap := newZeroRTTTapConn(rawUDP)
+
+		var safeCalls, unsafeCalls atomic.Int32
+		srv, err := NewServer(&Config{
+			Conn:          tap,
+			TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
+			Authenticator: &counting0RTTAuth{},
+			DisableUDP:    true,
+			MasqHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				early := r.TLS != nil && !r.TLS.HandshakeComplete
+				if r.Method == http.MethodGet || r.Method == http.MethodHead {
+					safeCalls.Add(1)
+				} else {
+					unsafeCalls.Add(1)
+				}
+				w.Header().Set("X-Early-Data", strconv.FormatBool(early))
+				w.Header().Set("X-Masq-Method", r.Method)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = io.WriteString(w, "masq-method-ok")
+				}
+			}),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = srv.Close() })
+		go func() { _ = srv.Serve() }()
+
+		cache := newNotifyingSessionCache()
+		baseTLS := &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         "localhost",
+			NextProtos:         []string{http3.NextProtoH3},
+			ClientSessionCache: cache,
+		}
+		clientQConf := &quic.Config{
+			EnableDatagrams:   true,
+			InitialPacketSize: 1200,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// 1. Warm 0-RTT session ticket.
+		cUDP1, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		cTr1 := &quic.Transport{Conn: cUDP1}
+		t.Cleanup(func() {
+			_ = cTr1.Close()
+			_ = cUDP1.Close()
+		})
+		conn1, err := cTr1.DialEarly(ctx, tap.LocalAddr(), baseTLS, clientQConf)
+		require.NoError(t, err)
+		h3Client1 := (&http3.Transport{EnableDatagrams: true}).NewClientConn(conn1)
+		warmReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/warm", nil)
+		require.NoError(t, err)
+		warmResp, err := h3Client1.RoundTrip(warmReq)
+		require.NoError(t, err)
+		_ = warmResp.Body.Close()
+		select {
+		case <-cache.stored:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for session ticket")
+		}
+		require.NoError(t, conn1.CloseWithError(0, ""))
+		safeCalls.Store(0)
+		unsafeCalls.Store(0)
+
+		// 2. Connection 2 (aborted before TLS Finished — simulates replayed 0-RTT flight):
+		// safe HEAD is served immediately in 0.5-RTT, while 0-RTT POST never reaches MasqHandler!
+		tap.gateHandshake.Store(true)
+
+		cUDP2, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		cTr2 := &quic.Transport{Conn: cUDP2}
+		t.Cleanup(func() {
+			_ = cTr2.Close()
+			_ = cUDP2.Close()
+		})
+		conn2, err := cTr2.DialEarly(ctx, tap.LocalAddr(), baseTLS, clientQConf)
+		require.NoError(t, err)
+		h3Client2 := (&http3.Transport{EnableDatagrams: true}).NewClientConn(conn2)
+
+		// 0-RTT HEAD must succeed immediately while Handshake Finished is gated!
+		headStream, err := h3Client2.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://localhost/safe-head", nil)
+		require.NoError(t, err)
+		require.NoError(t, headStream.SendRequestHeader(headReq))
+		require.NoError(t, headStream.Close())
+		headResp, err := headStream.ReadResponse()
+		require.NoError(t, err)
+		_ = headResp.Body.Close()
+		require.Equal(t, http.StatusOK, headResp.StatusCode)
+		require.Equal(t, "true", headResp.Header.Get("X-Early-Data"), "0-RTT HEAD must execute immediately before HandshakeComplete")
+		require.Equal(t, int32(1), safeCalls.Load())
+
+		// 0-RTT POST on the same gated connection must NOT reach MasqHandler before HandshakeComplete.
+		postReplayStream, err := h3Client2.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		postReplayReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://localhost/api/mutate", nil)
+		require.NoError(t, err)
+		require.NoError(t, postReplayStream.SendRequestHeader(postReplayReq))
+		require.NoError(t, postReplayStream.Close())
+
+		select {
+		case <-tap.handshakeHeldCh:
+		case <-ctx.Done():
+			t.Fatal("client Handshake Finished did not reach gate")
+		}
+		time.Sleep(35 * time.Millisecond)
+		require.Zero(t, unsafeCalls.Load(), "0-RTT POST must never reach MasqHandler before HandshakeComplete")
+
+		// Abort connection without ever delivering client TLS Finished (exact replay scenario):
+		// MasqHandler must still record 0 unsafe calls!
+		require.NoError(t, conn2.CloseWithError(0, "abort-replay"))
+		time.Sleep(25 * time.Millisecond)
+		require.Zero(t, unsafeCalls.Load(), "aborted/replayed 0-RTT POST must never execute on MasqHandler")
+
+		// Reset tap gate for Connection 3.
+		tap.gateMu.Lock()
+		tap.heldHandshakes = nil
+		tap.handshakeReleased = false
+		tap.gateMu.Unlock()
+		for len(tap.handshakeHeldCh) > 0 {
+			<-tap.handshakeHeldCh
+		}
+
+		// 3. Connection 3: legitimate 0-RTT POST waits for HandshakeComplete, then succeeds once with HandshakeComplete=true!
+		cUDP3, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		cTr3 := &quic.Transport{Conn: cUDP3}
+		t.Cleanup(func() {
+			_ = cTr3.Close()
+			_ = cUDP3.Close()
+		})
+		conn3, err := cTr3.DialEarly(ctx, tap.LocalAddr(), baseTLS, clientQConf)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn3.CloseWithError(0, "") })
+		h3Client3 := (&http3.Transport{EnableDatagrams: true}).NewClientConn(conn3)
+
+		postStream, err := h3Client3.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://localhost/api/mutate", nil)
+		require.NoError(t, err)
+		require.NoError(t, postStream.SendRequestHeader(postReq))
+		require.NoError(t, postStream.Close())
+
+		select {
+		case <-tap.handshakeHeldCh:
+		case <-ctx.Done():
+			t.Fatal("connection 3 Handshake Finished did not reach gate")
+		}
+		time.Sleep(30 * time.Millisecond)
+		require.Zero(t, unsafeCalls.Load(), "0-RTT POST must wait for HandshakeComplete")
+
+		tap.releaseHandshake()
+		postResp, err := postStream.ReadResponse()
+		require.NoError(t, err)
+		postBody, err := io.ReadAll(postResp.Body)
+		_ = postResp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, postResp.StatusCode)
+		require.Equal(t, "masq-method-ok", string(postBody))
+		require.Equal(t, "false", postResp.Header.Get("X-Early-Data"), "MasqHandler must observe HandshakeComplete=true after wait")
+		require.Equal(t, int32(1), unsafeCalls.Load())
+	})
+
+	t.Run("masq_early_tls_without_quic_conn_returns_425_for_unsafe_methods", func(t *testing.T) {
+		var backendCalls atomic.Int32
+		h := &h3sHandler{
+			config: &Config{
+				MasqHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					backendCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}),
+			},
+		}
+
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions} {
+			rec := &statusRecorder{header: make(http.Header)}
+			req, reqErr := http.NewRequest(method, "https://localhost/unsafe", nil)
+			require.NoError(t, reqErr)
+			req.TLS = &tls.ConnectionState{HandshakeComplete: false}
+			h.masqHandler(rec, req)
+			require.Equal(t, http.StatusTooEarly, rec.code, "method %s in early TLS without live QUIC wait must fail closed with 425", method)
+		}
+		require.Zero(t, backendCalls.Load())
+
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			rec := &statusRecorder{header: make(http.Header)}
+			req, reqErr := http.NewRequest(method, "https://localhost/safe", nil)
+			require.NoError(t, reqErr)
+			req.TLS = &tls.ConnectionState{HandshakeComplete: false}
+			h.masqHandler(rec, req)
+			require.Equal(t, http.StatusOK, rec.code, "safe method %s must pass through in 0-RTT", method)
+		}
+		require.Equal(t, int32(2), backendCalls.Load())
+	})
 }
+
+type statusRecorder struct {
+	header http.Header
+	code   int
+}
+
+func (r *statusRecorder) Header() http.Header         { return r.header }
+func (r *statusRecorder) Write(b []byte) (int, error) { return len(b), nil }
+func (r *statusRecorder) WriteHeader(statusCode int)  { r.code = statusCode }

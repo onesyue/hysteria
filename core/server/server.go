@@ -481,7 +481,11 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				tl.LogOnlineState(id, true)
 			}
 			if el := h.config.EventLogger; el != nil {
-				el.Connect(h.conn.RemoteAddr(), id, actualTx)
+				if qel, ok := el.(QUICConnLogger); ok {
+					qel.AuthenticatedQUICConn(h.conn.RemoteAddr(), id, actualTx, h.conn)
+				} else {
+					el.Connect(h.conn.RemoteAddr(), id, actualTx)
+				}
 			}
 			// Initialize UDP session manager (if UDP is enabled)
 			// We use sync.Once to make sure that only one goroutine is started,
@@ -698,6 +702,33 @@ func (h *h3sHandler) masqHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
+	}
+	// RFC 8470 0-RTT replay safety: under ListenEarly (Allow0RTT), only safe
+	// idempotent methods (GET, HEAD) may reach the masquerade backend before
+	// TLS 1.3 Finished proves client liveness. Non-safe methods (POST, PUT,
+	// DELETE, PATCH, etc.) wait for HandshakeComplete (matching POST /auth
+	// timing so active probers observe no timing or status-code oracle), or
+	// fail closed with 425 Too Early when no live QUIC connection is attached.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		early := (r.TLS != nil && !r.TLS.HandshakeComplete) ||
+			(h.conn != nil && !h.conn.ConnectionState().TLS.HandshakeComplete)
+		if early {
+			if h.conn == nil {
+				w.WriteHeader(http.StatusTooEarly)
+				return
+			}
+			select {
+			case <-h.conn.HandshakeComplete():
+				if r.TLS != nil {
+					tlsState := h.conn.ConnectionState().TLS
+					r.TLS = &tlsState
+				}
+			case <-r.Context().Done():
+				return
+			case <-h.conn.Context().Done():
+				return
+			}
+		}
 	}
 	if h.config.MasqHandler != nil {
 		h.config.MasqHandler.ServeHTTP(w, r)

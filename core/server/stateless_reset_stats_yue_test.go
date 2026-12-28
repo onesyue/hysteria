@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,4 +211,194 @@ func TestServerActiveConnectionStats(t *testing.T) {
 
 	require.NoError(t, srv.Close())
 	require.Empty(t, srv.ActiveConnectionStats())
+}
+
+type quicConnEventRecorder struct {
+	mu                 sync.Mutex
+	connectCalls       int
+	authenticatedCalls int
+	disconnectCalls    int
+	lastAddr           net.Addr
+	lastID             string
+	lastTx             uint64
+	lastConn           *quic.Conn
+	disconnectedCh     chan struct{}
+}
+
+func (r *quicConnEventRecorder) Connect(net.Addr, string, uint64) {
+	r.mu.Lock()
+	r.connectCalls++
+	r.mu.Unlock()
+}
+
+func (r *quicConnEventRecorder) AuthenticatedQUICConn(addr net.Addr, id string, tx uint64, conn *quic.Conn) {
+	r.mu.Lock()
+	r.authenticatedCalls++
+	r.lastAddr = addr
+	r.lastID = id
+	r.lastTx = tx
+	r.lastConn = conn
+	r.mu.Unlock()
+}
+
+func (r *quicConnEventRecorder) Disconnect(net.Addr, string, error) {
+	r.mu.Lock()
+	r.disconnectCalls++
+	r.mu.Unlock()
+	select {
+	case r.disconnectedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (*quicConnEventRecorder) TCPRequest(net.Addr, string, string)         {}
+func (*quicConnEventRecorder) TCPError(net.Addr, string, string, error)    {}
+func (*quicConnEventRecorder) UDPRequest(net.Addr, string, uint32, string) {}
+func (*quicConnEventRecorder) UDPError(net.Addr, string, uint32, error)    {}
+
+var _ QUICConnLogger = (*quicConnEventRecorder)(nil)
+
+type legacyEventRecorder struct {
+	connectCalls atomic.Int32
+}
+
+func (r *legacyEventRecorder) Connect(net.Addr, string, uint64)          { r.connectCalls.Add(1) }
+func (*legacyEventRecorder) Disconnect(net.Addr, string, error)          {}
+func (*legacyEventRecorder) TCPRequest(net.Addr, string, string)         {}
+func (*legacyEventRecorder) TCPError(net.Addr, string, string, error)    {}
+func (*legacyEventRecorder) UDPRequest(net.Addr, string, uint32, string) {}
+func (*legacyEventRecorder) UDPError(net.Addr, string, uint32, error)    {}
+
+func TestServerQUICConnLoggerO1AuthenticatedHook(t *testing.T) {
+	cert, err := tls.LoadX509KeyPair("../internal/integration_tests/test.crt", "../internal/integration_tests/test.key")
+	require.NoError(t, err)
+
+	serverUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	recorder := &quicConnEventRecorder{disconnectedCh: make(chan struct{}, 2)}
+	srv, err := NewServer(&Config{
+		Conn:          serverUDP,
+		TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
+		Authenticator: &counting0RTTAuth{},
+		EventLogger:   recorder,
+		DisableUDP:    true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+	go func() { _ = srv.Serve() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Failed authentication must NOT invoke AuthenticatedQUICConn or Connect.
+	badUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	badTr := &quic.Transport{Conn: badUDP}
+	t.Cleanup(func() {
+		_ = badTr.Close()
+		_ = badUDP.Close()
+	})
+	badConn, err := badTr.DialEarly(ctx, serverUDP.LocalAddr(), &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "localhost",
+		NextProtos:         []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true, InitialPacketSize: 1200})
+	require.NoError(t, err)
+	badH3 := (&http3.Transport{EnableDatagrams: true}).NewClientConn(badConn)
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
+	require.NoError(t, err)
+	protocol.AuthRequestToHeader(badReq.Header, protocol.AuthRequest{Auth: "wrong-secret"})
+	badResp, err := badH3.RoundTrip(badReq)
+	require.NoError(t, err)
+	_ = badResp.Body.Close()
+	require.Equal(t, http.StatusNotFound, badResp.StatusCode)
+	_ = badConn.CloseWithError(0, "")
+
+	recorder.mu.Lock()
+	require.Zero(t, recorder.authenticatedCalls)
+	require.Zero(t, recorder.connectCalls)
+	recorder.mu.Unlock()
+
+	// 2. Valid authentication invokes AuthenticatedQUICConn once in O(1) with the live *quic.Conn,
+	// without double-calling Connect.
+	goodUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	goodTr := &quic.Transport{Conn: goodUDP}
+	t.Cleanup(func() {
+		_ = goodTr.Close()
+		_ = goodUDP.Close()
+	})
+	goodConn, err := goodTr.DialEarly(ctx, serverUDP.LocalAddr(), &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "localhost",
+		NextProtos:         []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true, InitialPacketSize: 1200})
+	require.NoError(t, err)
+	goodH3 := (&http3.Transport{EnableDatagrams: true}).NewClientConn(goodConn)
+	goodReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
+	require.NoError(t, err)
+	protocol.AuthRequestToHeader(goodReq.Header, protocol.AuthRequest{Auth: "valid-0rtt-secret", Rx: 123456})
+	goodResp, err := goodH3.RoundTrip(goodReq)
+	require.NoError(t, err)
+	_ = goodResp.Body.Close()
+	require.Equal(t, protocol.StatusAuthOK, goodResp.StatusCode)
+
+	recorder.mu.Lock()
+	require.Equal(t, 1, recorder.authenticatedCalls)
+	require.Zero(t, recorder.connectCalls, "QUICConnLogger replaces Connect rather than double-calling it")
+	require.Equal(t, "user-0rtt", recorder.lastID)
+	require.Equal(t, uint64(123456), recorder.lastTx)
+	require.NotNil(t, recorder.lastConn)
+	require.Equal(t, goodUDP.LocalAddr().String(), recorder.lastConn.RemoteAddr().String())
+	require.Equal(t, recorder.lastAddr.String(), recorder.lastConn.RemoteAddr().String())
+	require.NoError(t, recorder.lastConn.Context().Err())
+	recorder.mu.Unlock()
+
+	// Closing the client triggers Disconnect cleanly.
+	require.NoError(t, goodConn.CloseWithError(0, ""))
+	select {
+	case <-recorder.disconnectedCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Disconnect callback")
+	}
+
+	// 3. Verify backward compatibility: an EventLogger without QUICConnLogger still receives Connect.
+	legacyUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	legacyRec := &legacyEventRecorder{}
+	legacySrv, err := NewServer(&Config{
+		Conn:          legacyUDP,
+		TLSConfig:     TLSConfig{Certificates: []tls.Certificate{cert}},
+		Authenticator: &counting0RTTAuth{},
+		EventLogger:   legacyRec,
+		DisableUDP:    true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = legacySrv.Close() })
+	go func() { _ = legacySrv.Serve() }()
+
+	cUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	cTr := &quic.Transport{Conn: cUDP}
+	t.Cleanup(func() {
+		_ = cTr.Close()
+		_ = cUDP.Close()
+	})
+	cConn, err := cTr.DialEarly(ctx, legacyUDP.LocalAddr(), &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "localhost",
+		NextProtos:         []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true, InitialPacketSize: 1200})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cConn.CloseWithError(0, "") })
+	cH3 := (&http3.Transport{EnableDatagrams: true}).NewClientConn(cConn)
+	cReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+protocol.URLHost+protocol.URLPath, nil)
+	require.NoError(t, err)
+	protocol.AuthRequestToHeader(cReq.Header, protocol.AuthRequest{Auth: "valid-0rtt-secret"})
+	cResp, err := cH3.RoundTrip(cReq)
+	require.NoError(t, err)
+	_ = cResp.Body.Close()
+	require.Equal(t, protocol.StatusAuthOK, cResp.StatusCode)
+	require.Equal(t, int32(1), legacyRec.connectCalls.Load())
 }
