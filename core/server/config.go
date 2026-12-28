@@ -28,18 +28,19 @@ const (
 )
 
 type Config struct {
-	TLSConfig             TLSConfig
-	QUICConfig            QUICConfig
-	Conn                  net.PacketConn
-	StatelessResetKey     *quic.StatelessResetKey
-	Cleanup               io.Closer
-	RequestHook           RequestHook
-	Outbound              Outbound
-	CongestionConfig      CongestionConfig
-	BandwidthConfig       BandwidthConfig
-	IgnoreClientBandwidth bool
-	DisableUDP            bool
-	UDPIdleTimeout        time.Duration
+	TLSConfig                TLSConfig
+	QUICConfig               QUICConfig
+	Conn                     net.PacketConn
+	StatelessResetKey        *quic.StatelessResetKey
+	StatelessResetPeerFilter func(net.Addr) bool
+	Cleanup                  io.Closer
+	RequestHook              RequestHook
+	Outbound                 Outbound
+	CongestionConfig         CongestionConfig
+	BandwidthConfig          BandwidthConfig
+	IgnoreClientBandwidth    bool
+	DisableUDP               bool
+	UDPIdleTimeout           time.Duration
 	// MaxUDPSessions bounds live UDP sessions per authenticated QUIC connection,
 	// including incomplete fragments. Zero selects 256; negative values are
 	// invalid. At capacity, new session IDs are dropped and existing sessions

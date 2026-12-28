@@ -31,6 +31,7 @@ const (
 type Server interface {
 	Serve() error
 	Close() error
+	ActiveConnectionStats() []quic.ConnectionStats
 }
 
 func convertToStdTLSConfig(config *Config) *tls.Config {
@@ -112,8 +113,9 @@ func NewServer(config *Config) (Server, error) {
 		}
 	}
 	tr := &quic.Transport{
-		Conn:       config.Conn,
-		DisableGSO: config.QUICConfig.DisableGSO,
+		Conn:                     config.Conn,
+		DisableGSO:               config.QUICConfig.DisableGSO,
+		StatelessResetPeerFilter: config.StatelessResetPeerFilter,
 	}
 	// A nil key means quic-go never sends stateless resets. Clients then have to
 	// wait for the idle timeout to notice the server is gone, so keep them on
@@ -249,6 +251,33 @@ func (s *serverImpl) Close() error {
 	})
 	<-s.closeDone
 	return s.closeErr
+}
+
+func (s *serverImpl) ActiveConnectionStats() []quic.ConnectionStats {
+	s.mutex.Lock()
+	if s.closing || len(s.conns) == 0 {
+		s.mutex.Unlock()
+		return nil
+	}
+	conns := make([]*quic.Conn, 0, len(s.conns))
+	for conn, handler := range s.conns {
+		if conn != nil && (handler == nil || !handler.closed.Load()) {
+			conns = append(conns, conn)
+		}
+	}
+	s.mutex.Unlock()
+
+	if len(conns) == 0 {
+		return nil
+	}
+	stats := make([]quic.ConnectionStats, 0, len(conns))
+	for _, conn := range conns {
+		if conn.Context().Err() != nil {
+			continue
+		}
+		stats = append(stats, conn.ConnectionStats())
+	}
+	return stats
 }
 
 func (s *serverImpl) serveClient(handler *h3sHandler) {
