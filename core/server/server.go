@@ -129,7 +129,15 @@ func NewServer(config *Config) (Server, error) {
 		}
 		tr.StatelessResetKey = srk
 	}
-	listener, err := tr.Listen(tlsConfig, quicConfig)
+	var (
+		listener http3.QUICListener
+		err      error
+	)
+	if quicConfig.Allow0RTT {
+		listener, err = tr.ListenEarly(tlsConfig, quicConfig)
+	} else {
+		listener, err = tr.Listen(tlsConfig, quicConfig)
+	}
 	if err != nil {
 		err = errors.Join(err, tr.Close(), config.Conn.Close())
 		if config.Cleanup != nil {
@@ -145,7 +153,7 @@ func NewServer(config *Config) (Server, error) {
 type serverImpl struct {
 	config   *Config
 	tr       *quic.Transport
-	listener *quic.Listener
+	listener http3.QUICListener
 
 	mutex     sync.Mutex
 	closing   bool
@@ -354,6 +362,17 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+		// ListenEarly accepts 0-RTT streams before TLS Finished proves client
+		// liveness or completes optional mTLS client-certificate verification.
+		// Wait for handshake completion before authenticating or mutating session
+		// state so replayed 0-RTT POST /auth packets cannot spoof peer state.
+		select {
+		case <-h.conn.HandshakeComplete():
+		case <-r.Context().Done():
+			return
+		case <-h.conn.Context().Done():
+			return
+		}
 		h.authMutex.Lock()
 		// Keep the entire authentication decision atomic, but never let a
 		// slow masquerade backend block the unauthenticated timeout.
