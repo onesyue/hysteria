@@ -541,8 +541,11 @@ func TestPostHopFirstRequestLatencyAndUDPSessionContinuity(t *testing.T) {
 
 		t.Logf("40ms RTT with 1st-packet drop on new 5-tuple: preHop=%s postHopDrop=%s betweenHop=%s",
 			preHopDur, postHopDropDur, betweenHopDur)
-		// PTO recovery adds ~1 PTO (~100-350ms at 40ms RTT), well under 2s and far below 12s probe timeout.
-		require.Greater(t, postHopDropDur, preHopDur)
+		// The first datagram of the new post-hop 5-tuple is not always the one
+		// carrying the request (a PTO probe or ACK can absorb the drop), so the
+		// post-hop latency is not reliably above the pre-hop baseline. Assert only
+		// the recovery bound: well under 2s and far below the 12s probe timeout.
 		require.Less(t, postHopDropDur, 2*time.Second)
+		require.Less(t, betweenHopDur, 2*time.Second)
 	})
 }
