@@ -99,6 +99,9 @@ func (c *Config) fill() error {
 	if c.QUICConfig.MaxIdleTimeout == 0 {
 		c.QUICConfig.MaxIdleTimeout = defaultMaxIdleTimeout
 	}
+	if c.QUICConfig.HandshakeIdleTimeout == 0 {
+		c.QUICConfig.HandshakeIdleTimeout = defaultHandshakeIdleTimeout
+	}
 	if c.QUICConfig.MaxIncomingStreams == 0 {
 		c.QUICConfig.MaxIncomingStreams = defaultMaxIncomingStreams
 	} else if c.QUICConfig.MaxIncomingStreams < 8 {
@@ -167,6 +170,12 @@ func (c *Config) fill() error {
 	return nil
 }
 
+const (
+	minHandshakeIdleTimeout     = 4 * time.Second
+	defaultHandshakeIdleTimeout = 10 * time.Second
+	maxHandshakeIdleTimeout     = 30 * time.Second
+)
+
 // TLSConfig contains the TLS configuration fields that we want to expose to the user.
 type TLSConfig struct {
 	Certificates   []tls.Certificate
@@ -178,6 +187,9 @@ type TLSConfig struct {
 
 // ValidateIdleSettings checks the configured durations before a caller opens a socket.
 func (q QUICConfig) ValidateIdleSettings() error {
+	if h := q.HandshakeIdleTimeout; h != 0 && (h < minHandshakeIdleTimeout || h > maxHandshakeIdleTimeout) {
+		return errors.ConfigError{Field: "QUICConfig.HandshakeIdleTimeout", Reason: "must be zero or between 4s and 30s"}
+	}
 	if idle := q.MaxIdleTimeout; idle != 0 && (idle < 4*time.Second || idle > 120*time.Second) {
 		return errors.ConfigError{Field: "QUICConfig.MaxIdleTimeout", Reason: "must be between 4s and 120s"}
 	}
@@ -214,6 +226,10 @@ type QUICConfig struct {
 	// forgotten at authentication: from then on only AllowConnectionReceive
 	// decides.
 	PreAuthReceiveLimit uint64
+	// HandshakeIdleTimeout bounds inactivity before the QUIC handshake completes.
+	// Zero selects 10s, longer than the 8s client handshake window, so delayed
+	// retransmissions on lossy links are not dropped prematurely.
+	HandshakeIdleTimeout time.Duration
 }
 
 type CongestionConfig struct {

@@ -75,6 +75,7 @@ func NewServer(config *Config) (Server, error) {
 		ReleaseConnectionReceive:       config.QUICConfig.ReleaseConnectionReceive,
 		NotifyConnectionClosed:         config.QUICConfig.NotifyConnectionClosed,
 		MaxIdleTimeout:                 config.QUICConfig.MaxIdleTimeout,
+		HandshakeIdleTimeout:           config.QUICConfig.HandshakeIdleTimeout,
 		KeepAlivePeriod:                config.QUICConfig.KeepAlivePeriod,
 		MaxIncomingStreams:             config.QUICConfig.MaxIncomingStreams,
 		DisablePathMTUDiscovery:        config.QUICConfig.DisablePathMTUDiscovery,
